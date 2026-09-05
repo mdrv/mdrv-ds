@@ -3,12 +3,14 @@ use crate::chords;
 use crate::config::{self, Settings};
 use crate::deadzone;
 use crate::ffi;
+use crate::jack;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::slice;
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 const DLL_PROCESS_ATTACH: u32 = 1;
 const HANDLE_SLOTS: usize = 8;
@@ -22,6 +24,8 @@ static ORIG: OnceLock<OrigFns> = OnceLock::new();
 static SETTINGS: OnceLock<Settings> = OnceLock::new();
 static ENGINE: OnceLock<Mutex<chords::Engine>> = OnceLock::new();
 static PENDING: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+static JACK: OnceLock<Mutex<jack::JackLatch>> = OnceLock::new();
+static JACK_LATCHED: AtomicBool = AtomicBool::new(false);
 static TRANSFORM_COUNT: AtomicU64 = AtomicU64::new(0);
 static DIAG: AtomicU64 = AtomicU64::new(0);
 
@@ -30,6 +34,7 @@ struct OrigFns {
     CreateFileW: unsafe extern "system" fn(*const u16, u32, u32, *mut c_void, u32, u32, *mut c_void) -> isize,
     CreateFileA: unsafe extern "system" fn(*const u8, u32, u32, *mut c_void, u32, u32, *mut c_void) -> isize,
     ReadFile: unsafe extern "system" fn(isize, *mut c_void, u32, *mut u32, *mut c_void) -> i32,
+    WriteFile: unsafe extern "system" fn(isize, *const c_void, u32, *mut u32, *mut c_void) -> i32,
     GetOverlappedResult: unsafe extern "system" fn(isize, *mut c_void, *mut u32, i32) -> i32,
     GetOverlappedResultEx: unsafe extern "system" fn(isize, *mut c_void, *mut u32, u32, i32) -> i32,
     CloseHandle: unsafe extern "system" fn(isize) -> i32,
@@ -40,6 +45,7 @@ struct OrigFns {
 type CreateFileW_t = unsafe extern "system" fn(*const u16, u32, u32, *mut c_void, u32, u32, *mut c_void) -> isize;
 type CreateFileA_t = unsafe extern "system" fn(*const u8, u32, u32, *mut c_void, u32, u32, *mut c_void) -> isize;
 type ReadFile_t = unsafe extern "system" fn(isize, *mut c_void, u32, *mut u32, *mut c_void) -> i32;
+type WriteFile_t = unsafe extern "system" fn(isize, *const c_void, u32, *mut u32, *mut c_void) -> i32;
 type GetOverlappedResult_t = unsafe extern "system" fn(isize, *mut c_void, *mut u32, i32) -> i32;
 type GetOverlappedResultEx_t = unsafe extern "system" fn(isize, *mut c_void, *mut u32, u32, i32) -> i32;
 type CloseHandle_t = unsafe extern "system" fn(isize) -> i32;
@@ -102,12 +108,13 @@ unsafe fn install() {
     let cfw = resolve(kernel32, b"CreateFileW\0");
     let cfa = resolve(kernel32, b"CreateFileA\0");
     let rf = resolve(kernel32, b"ReadFile\0");
+    let wf = resolve(kernel32, b"WriteFile\0");
     let gor = resolve(kernel32, b"GetOverlappedResult\0");
     let gorex = resolve(kernel32, b"GetOverlappedResultEx\0");
     let ch = resolve(kernel32, b"CloseHandle\0");
     let hdir = resolve(hid, b"HidD_GetInputReport\0");
     let ntrf = resolve(ntdll, b"NtReadFile\0");
-    if cfw == 0 || rf == 0 || gor == 0 || ch == 0 || hdir == 0 || ntrf == 0 {
+    if cfw == 0 || rf == 0 || wf == 0 || gor == 0 || ch == 0 || hdir == 0 || ntrf == 0 {
         ffi::debug_str("mdrv-ds: could not resolve originals, bailing");
         return;
     }
@@ -116,6 +123,7 @@ unsafe fn install() {
         CreateFileW: std::mem::transmute::<usize, CreateFileW_t>(cfw),
         CreateFileA: std::mem::transmute::<usize, CreateFileA_t>(if cfa == 0 { cfw } else { cfa }),
         ReadFile: std::mem::transmute::<usize, ReadFile_t>(rf),
+        WriteFile: std::mem::transmute::<usize, WriteFile_t>(wf),
         GetOverlappedResult: std::mem::transmute::<usize, GetOverlappedResult_t>(gor),
         GetOverlappedResultEx: std::mem::transmute::<usize, GetOverlappedResultEx_t>(if gorex == 0 { gor } else { gorex }),
         CloseHandle: std::mem::transmute::<usize, CloseHandle_t>(ch),
@@ -130,6 +138,7 @@ unsafe fn install() {
         "CreateFileW",
         "CreateFileA",
         "ReadFile",
+        "WriteFile",
         "GetOverlappedResult",
         "GetOverlappedResultEx",
         "CloseHandle",
@@ -138,6 +147,7 @@ unsafe fn install() {
         hook_create_file_w as usize,
         hook_create_file_a as usize,
         hook_read_file as usize,
+        hook_write_file as usize,
         hook_gor as usize,
         hook_gor_ex as usize,
         hook_close_handle as usize,
@@ -246,6 +256,19 @@ unsafe fn transform(handle: isize, buf: *mut u8, len: usize) {
         buttons::neutralize(data, shape);
         TRANSFORM_COUNT.fetch_add(1, Ordering::Relaxed);
         return;
+    }
+    // Jack-detect feeds the sticky path rewriter (hook_write_file); the
+    // daemon independently drives engage/re-assert reports from its own
+    // read handle — same input stream, same integrator, so they agree.
+    if let Some(high) = jack::detect_bit(data, shape) {
+        let mut jl = JACK.get_or_init(|| Mutex::new(jack::JackLatch::default()));
+        let mut jl = jl.lock().unwrap();
+        if let Some(j) = jl.feed(high, Instant::now()) {
+            JACK_LATCHED.store(j, Ordering::Release);
+            ffi::debug_str(&format!(
+                "mdrv-ds: jack latch -> {j} (sticky path on game outputs)"
+            ));
+        }
     }
     let mut changed = false;
     {
@@ -377,6 +400,43 @@ unsafe extern "system" fn hook_read_file(
         }
     }
     ok
+}
+
+/// Sticky jack path on the game's own USB `0x02` output reports: games
+/// hardcode the speaker path (`0x30`), which would fight the physical
+/// jack routing every report. The rewrite happens IN PLACE on the game's
+/// buffer — the only safe option for overlapped writes (a stack copy
+/// would die before completion; the pad never echoes the buffer back, and
+/// report buffers are caller-writable by construction). USB only: BT game
+/// writes carry a CRC over the payload that a byte patch would break.
+unsafe extern "system" fn hook_write_file(
+    handle: isize,
+    buffer: *const c_void,
+    bytes_to_write: u32,
+    bytes_written: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    diag_set(5);
+    if is_tracked(handle)
+        && !buffer.is_null()
+        && bytes_to_write >= 9
+        && bytes_to_write <= 64
+        && *(buffer as *const u8) == 0x02
+    {
+        let data = slice::from_raw_parts_mut(buffer as *mut u8, bytes_to_write as usize);
+        let jack_on = JACK_LATCHED.load(Ordering::Acquire);
+        if jack::sticky_path(data, jack_on) {
+            diag_set(6);
+            TRANSFORM_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    ((*ORIG.get().unwrap()).WriteFile)(
+        handle,
+        buffer,
+        bytes_to_write,
+        bytes_written,
+        overlapped,
+    )
 }
 
 unsafe extern "system" fn hook_gor(

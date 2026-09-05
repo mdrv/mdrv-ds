@@ -6,6 +6,7 @@ pub mod chords;
 pub mod config;
 pub mod deadzone;
 pub mod ffi;
+pub mod jack;
 pub mod mouse;
 pub mod opusenc;
 pub mod pad;

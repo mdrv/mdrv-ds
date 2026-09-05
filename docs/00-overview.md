@@ -6,6 +6,7 @@ the Linux mdrv-ds docs at `E:\@\x\m\v270\mdrv-ds\`. Date: 2026-09-05.
 | File                                      | Topic                                                       |
 | ----------------------------------------- | ----------------------------------------------------------- |
 | [10-bt-audio-bthenum.md](10-bt-audio-bthenum.md) | Native-Bluetooth audio: protocol, rate model, the 0xFE fix |
+| [15-usb-jack-routing.md](15-usb-jack-routing.md) | USB 3.5 mm jack routing: detect, engage/re-assert, sticky path |
 | [20-dead-ends.md](20-dead-ends.md)        | Everything tried that failed, and why (do not re-try blind) |
 | [30-shim-and-input.md](30-shim-and-input.md)   | FF16 in-process shim: IAT hooking, report layouts, selftest |
 
@@ -58,6 +59,10 @@ Deployed and verified end-to-end:
 6. **Never fire BT output traffic at a pad someone is playing on** without
    asking. Audio sessions belong to the daemon (single writer, own seq
    family).
+7. **Daemon-side USB reports must never claim rumble/trigger authority**
+   (valid bits 0x01–0x08): RE Engine issues trigger effects once per
+   session, and we are a second writer beside the game. Volume/audio-
+   control bits only (see [15-usb-jack-routing.md](15-usb-jack-routing.md)).
 
 ## Config
 

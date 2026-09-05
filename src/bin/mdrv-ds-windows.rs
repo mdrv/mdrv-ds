@@ -388,6 +388,39 @@ fn run_action(action: &chords::Action) {
     }
 }
 
+/// USB jack-routing writer: engage on (re)connect and latch edges, minimal
+/// re-assert every 2 s (which doubles as the USB keep-alive). Re-asserts
+/// never claim rumble/trigger authority, so interleaved game haptics
+/// reports are untouched.
+fn usb_routing_loop(path: &str, rx: std::sync::mpsc::Receiver<bool>) {
+    use std::io::Write;
+    let mut jack = false;
+    loop {
+        if let Ok(mut f) = std::fs::OpenOptions::new().read(true).write(true).open(path) {
+            let _ = f.write_all(&mdrv_ds::jack::usb_engage_report(jack));
+            loop {
+                std::thread::sleep(Duration::from_secs(2));
+                let mut edge = None;
+                while let Ok(j) = rx.try_recv() {
+                    edge = Some(j);
+                }
+                if let Some(j) = edge {
+                    jack = j;
+                    if f.write_all(&mdrv_ds::jack::usb_engage_report(jack)).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                let report = mdrv_ds::jack::usb_reassert_report(jack);
+                if f.write_all(&report).is_err() {
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
 fn daemon() -> i32 {
     let (cfg_path, cfg) = load_settings();
     let engine = chords::Engine::new(&cfg.chords);
@@ -448,18 +481,39 @@ fn daemon() -> i32 {
             }
         };
         println!("[daemon] pad connected: {}", p.path);
-        pad::spawn_keepalive(&p.path);
+        let usb = mdrv_ds::bt::Transport::from_path(&p.path) == mdrv_ds::bt::Transport::Usb;
+        // USB: the routing thread doubles as the keep-alive (its 2 s
+        // re-asserts are output traffic). The pad drops its audio-config
+        // when the UAC stream re-opens (game launch), so the heartbeat is
+        // mandatory, not an optimization.
+        let jack_tx = if usb {
+            let (tx, rx) = std::sync::mpsc::channel::<bool>();
+            let path = p.path.clone();
+            std::thread::spawn(move || usb_routing_loop(&path, rx));
+            Some(tx)
+        } else {
+            pad::spawn_keepalive(&p.path);
+            None
+        };
+        let mut latch = mdrv_ds::jack::JackLatch::default();
         loop {
             match file.read(&mut buf) {
                 Ok(n) if n > 0 => {
-                    if mode_check.elapsed() > Duration::from_millis(500) {
-                        mode_check = Instant::now();
-                    }
+                    let now = Instant::now();
                     let Some(shape) = buttons::shape_of(&buf[..n]) else {
                         continue;
                     };
                     if !buttons::is_input_frame(&buf[..n], shape) {
                         continue;
+                    }
+                    if let Some(j) = mdrv_ds::jack::feed_report(&mut latch, &buf[..n], shape, now) {
+                        println!("[daemon] jack: latch -> {j}");
+                        if let Some(tx) = &jack_tx {
+                            let _ = tx.send(j);
+                        }
+                    }
+                    if mode_check.elapsed() > Duration::from_millis(500) {
+                        mode_check = Instant::now();
                     }
                     for (btn, action) in engine.step(&buf[..n], shape) {
                         println!("[daemon] chord PS+{} fired", btn.name());
