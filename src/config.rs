@@ -71,16 +71,43 @@ pub struct CalibrationCfg {
     pub block: Option<[u16; 12]>,
 }
 
+/// Touchpad interaction style for touchpad-as-mouse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TouchMode {
+    /// Laptop-style: finger movement moves the cursor relatively;
+    /// surface tap = left click; long physical press = right click;
+    /// press + move = drag.
+    #[default]
+    Relative,
+    /// Legacy: the pad surface maps 1:1 onto the desktop.
+    Absolute,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct DaemonCfg {
-    /// Touchpad-as-mouse active area margin in pad pixels.
+    /// Touchpad-as-mouse active area margin in pad pixels (absolute mode).
     pub margin: u16,
+    /// Touchpad interaction style (see [TouchMode]).
+    pub touch_mode: TouchMode,
+    /// Relative-mode gain (pad pixels -> cursor pixels).
+    pub touch_sens: f64,
+    /// Surface tap shorter than this (ms) = left click.
+    pub tap_ms: u64,
+    /// Physical touchpad press held this long (ms) = right click.
+    pub long_ms: u64,
 }
 
 impl Default for DaemonCfg {
     fn default() -> Self {
-        Self { margin: 24 }
+        Self {
+            margin: 24,
+            touch_mode: TouchMode::Relative,
+            touch_sens: 1.5,
+            tap_ms: 200,
+            long_ms: 450,
+        }
     }
 }
 

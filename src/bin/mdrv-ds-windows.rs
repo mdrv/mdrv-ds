@@ -617,6 +617,13 @@ fn daemon() -> i32 {
             None
         };
         let mut latch = mdrv_ds::jack::JackLatch::default();
+        let mut touch_engine = mdrv_ds::mouse::TouchState::default();
+        let tcfg = mdrv_ds::mouse::TouchCfg {
+            sens: cfg.daemon.touch_sens,
+            tap_ms: cfg.daemon.tap_ms,
+            long_ms: cfg.daemon.long_ms,
+            ..Default::default()
+        };
         loop {
             match file.read(&mut buf) {
                 Ok(n) if n > 0 => {
@@ -642,10 +649,21 @@ fn daemon() -> i32 {
                         run_action(&action);
                     }
                     if mouse_mode_on() {
-                        if let Some((touching, x, y)) = buttons::touch0(&buf[..n], shape) {
-                            if touching {
-                                let (nx, ny) = mdrv_ds::mouse::map_touch(x, y, margin);
-                                mdrv_ds::mouse::move_normalized(nx, ny);
+                        let ps = buttons::down(&buf[..n], shape, buttons::Btn::Ps);
+                        let t0 = buttons::touch0(&buf[..n], shape).and_then(|(t, x, y)| {
+                            if t { Some((x, y)) } else { None }
+                        });
+                        let bd = buttons::down(&buf[..n], shape, buttons::Btn::Touchpad);
+                        match cfg.daemon.touch_mode {
+                            mdrv_ds::config::TouchMode::Relative => {
+                                let acts = touch_engine.step(t0, bd, ps, Instant::now(), &tcfg);
+                                mdrv_ds::mouse::apply(&acts);
+                            }
+                            mdrv_ds::config::TouchMode::Absolute => {
+                                if let Some((x, y)) = t0 {
+                                    let (nx, ny) = mdrv_ds::mouse::map_touch(x, y, margin);
+                                    mdrv_ds::mouse::move_normalized(nx, ny);
+                                }
                             }
                         }
                     }

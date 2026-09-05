@@ -287,7 +287,12 @@ pub fn dump(buf: &[u8], shape: Shape) -> String {
 
 /// Touchpad finger 0: (touching, x, y) in pad units (x 0..1919, y 0..1079).
 pub fn touch0(buf: &[u8], shape: Shape) -> Option<(bool, u16, u16)> {
-    let off = 33;
+    // BT common block sits one byte later than USB (no report-id prefix
+    // shift relative to USB here: touch is USB [33], BT [34]).
+    let off = match shape {
+        Shape::Usb => 33,
+        Shape::Bt => 34,
+    };
     let p = buf.get(off..off + 4)?;
     let touching = p[0] & 0x80 == 0;
     let x = p[1] as u16 | (((p[2] & 0x0F) as u16) << 8);
