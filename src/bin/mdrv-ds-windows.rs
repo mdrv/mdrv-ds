@@ -28,6 +28,24 @@ fn main() {
         "calibrate" => calibrate(&args[1..]),
         "bt" => bt_verb(&args[1..]),
         "loopback-probe" => loopback_probe(&args[1..]),
+        "devices" => match mdrv_ds::wasapi::describe_render_endpoints() {
+            Ok(list) => {
+                for (name, is_default, ch, rate) in list {
+                    println!(
+                        "{} {:<28} mix {} ch @ {} Hz",
+                        if is_default { "*" } else { " " },
+                        name,
+                        ch,
+                        rate
+                    );
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("enum failed: {e}");
+                1
+            }
+        },
         "help" | "-h" | "--help" => {
             usage();
             0
@@ -507,6 +525,7 @@ fn daemon() -> i32 {
     if cfg.bt.audio {
         println!("  bt-audio: ENABLED ({} , vol {}, Opus {})", if cfg.bt.jack { "jack" } else { "speaker" }, cfg.bt.volume, cfg.bt.bitrate);
         let cfg_bt = cfg.bt.clone();
+        let cfg_path_bt = cfg_path.clone();
         // Retry loop re-checks the transport every cycle so the sink
         // starts/stops as the pad moves between USB and Bluetooth — the
         // spawn decision must not be fixed at daemon start.
@@ -527,6 +546,7 @@ fn daemon() -> i32 {
                 no_mic: cfg_bt.no_mic,
                 haptics: cfg_bt.haptics,
                 haptic_gain: cfg_bt.haptic_gain,
+                cfg_path: Some(cfg_path_bt.clone()),
             };
             sc.jack = cfg_bt.jack;
             sc.hp_volume = mdrv_ds::config::vol_byte(cfg_bt.volume, cfg_bt.curve);
@@ -783,6 +803,7 @@ fn bt_verb(args: &[String]) -> i32 {
                 no_mic: false,
                 haptics: false,
                 haptic_gain: 1.0,
+                cfg_path: None,
             };
             cfg.jack = !args.contains(&"--speaker".to_string());
             cfg.no_mic = args.contains(&"--no-mic".to_string());

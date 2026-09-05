@@ -345,3 +345,25 @@ pub fn find_process_pid(name: &str) -> Option<u32> {
     }
     None
 }
+
+/// Render endpoints: (friendly name, is default, mix-format channels,
+/// mix-format rate). The shared-mix channel count decides whether the
+/// game's quad stream survives (channels beyond the mix get folded).
+pub fn describe_render_endpoints() -> Result<Vec<(String, bool, u16, u32)>, Box<dyn std::error::Error>> {
+    wasapi::initialize_mta().ok();
+    let collection = DeviceCollection::new(&Direction::Render)?;
+    let default = wasapi::get_default_device(&Direction::Render)?;
+    let default_name = default.get_friendlyname()?;
+    let mut out = Vec::new();
+    for i in 0..collection.get_nbr_devices()? {
+        let d = collection.get_device_at_index(i)?;
+        let name = d.get_friendlyname()?;
+        let is_default = name == default_name;
+        let (ch, rate) = match d.get_iaudioclient().and_then(|c| c.get_mixformat()) {
+            Ok(fmt) => (fmt.get_nchannels(), fmt.get_samplespersec()),
+            Err(_) => (0, 0),
+        };
+        out.push((name, is_default, ch, rate));
+    }
+    Ok(out)
+}

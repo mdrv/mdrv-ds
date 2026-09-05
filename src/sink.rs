@@ -24,6 +24,10 @@ pub struct SinkConfig {
     pub haptics: bool,
     /// Haptics PCM gain (1.0 = direct RL/RR average).
     pub haptic_gain: f32,
+    /// Config path for live reload: `[bt] volume` (curve-mapped) and
+    /// `haptic_gain` re-apply at each ~2.7 s volume re-assert. None = no
+    /// reload (CLI runs are flag-driven).
+    pub cfg_path: Option<std::path::PathBuf>,
 }
 
 pub struct SinkStats {
@@ -161,6 +165,10 @@ trait AudioSource {
     fn sample_rate(&self) -> u32;
     fn channels(&self) -> usize;
     fn describe(&self) -> String;
+    /// `Some(data)` = block (possibly empty: drained for now);
+    /// `None` = source CLOSED (capture thread died, e.g. the game
+    /// process exited) — the sink must stop so the daemon can re-target
+    /// a fresh pid.
     fn next_block(&mut self) -> Option<Vec<f32>>;
     fn stop(&mut self);
 }
@@ -176,7 +184,11 @@ impl AudioSource for LoopbackCapture {
         "CABLE Output endpoint".to_string()
     }
     fn next_block(&mut self) -> Option<Vec<f32>> {
-        self.rx.try_recv().ok()
+        match self.rx.try_recv() {
+            Ok(v) => Some(v),
+            Err(std::sync::mpsc::TryRecvError::Empty) => Some(Vec::new()),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        }
     }
     fn stop(&mut self) {
         LoopbackCapture::stop(self);
@@ -194,7 +206,11 @@ impl AudioSource for crate::wasapi::ProcessCapture {
         "process loopback".to_string()
     }
     fn next_block(&mut self) -> Option<Vec<f32>> {
-        self.rx.try_recv().ok()
+        match self.rx.try_recv() {
+            Ok(v) => Some(v),
+            Err(std::sync::mpsc::TryRecvError::Empty) => Some(Vec::new()),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        }
     }
     fn stop(&mut self) {
         crate::wasapi::ProcessCapture::stop(self);
@@ -243,6 +259,14 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
     let mut vol = StateBlock::new();
     vol.volumes(cfg.hp_volume, !cfg.jack);
     writer.write_state(&vol)?;
+    let mut haptic_gain = cfg.haptic_gain;
+    // Live reload: refresh volume/haptics gain from the config file.
+    let reload = |vol: &mut StateBlock, gain: &mut f32| {
+        let Some(p) = &cfg.cfg_path else { return };
+        let bt = crate::config::Settings::load_or_default(p).bt;
+        *gain = bt.haptic_gain;
+        vol.volumes(crate::config::vol_byte(bt.volume, bt.curve), !cfg.jack);
+    };
 
     let state = StateBlock::new();
     let mut opus_frame = vec![0u8; frame_bytes];
@@ -259,20 +283,31 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
         if Instant::now() >= deadline {
             break;
         }
-        // Drain whatever capture produced so far.
-        while let Some(block) = capture.next_block() {
-            let ch = capture.channels();
-            for f in 0..block.len() / ch {
-                let (l, r) = (block[f * ch], block[f * ch + 1]);
-                if ch >= 4 {
-                    // RL/RR haptic intent, averaged to mono (Linux parity).
-                    hap_in.push((block[f * ch + 2] + block[f * ch + 3]) * 0.5);
+        // Drain whatever capture produced so far. None = source closed
+        // (game exited) — stop the stream so the daemon re-targets.
+        let source_alive = loop {
+            match capture.next_block() {
+                Some(block) if !block.is_empty() => {
+                    let ch = capture.channels();
+                    for f in 0..block.len() / ch {
+                        let (l, r) = (block[f * ch], block[f * ch + 1]);
+                        if ch >= 4 {
+                            // RL/RR haptic intent, averaged to mono (Linux parity).
+                            hap_in.push((block[f * ch + 2] + block[f * ch + 3]) * 0.5);
+                        }
+                        for (ol, or_) in resampler.push(l, r) {
+                            accum.push(ol);
+                            accum.push(or_);
+                        }
+                    }
                 }
-                for (ol, or_) in resampler.push(l, r) {
-                    accum.push(ol);
-                    accum.push(or_);
-                }
+                Some(_) => break true, // drained for now
+                None => break false, // capture thread died
             }
+        };
+        if !source_alive {
+            println!("sink: source closed (game process exited?) — ending stream");
+            break;
         }
         // Backlog guard: keep at most ~100 ms of resampled audio / haptics.
         if accum.len() > 9600 {
@@ -292,7 +327,7 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
             }
             accum.drain(..960);
             if !hap_in.is_empty() {
-                hap = hap_from_window(&hap_in, cfg.haptic_gain);
+                hap = hap_from_window(&hap_in, haptic_gain);
                 if hap.iter().any(|&v| v != 0) {
                     haptic_frames += 1;
                 }
@@ -326,7 +361,9 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
         frames += 1;
         since_volume += 1;
         if since_volume >= 256 {
-            // ~2.7 s: re-assert the volume unlock (cheap, idempotent).
+            // ~2.7 s: re-assert the volume unlock (cheap, idempotent) and
+            // pick up live [bt] volume / haptic_gain edits.
+            reload(&mut vol, &mut haptic_gain);
             writer.write_state(&vol)?;
             since_volume = 0;
         }
