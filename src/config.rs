@@ -81,14 +81,26 @@ impl Default for DaemonCfg {
     }
 }
 
+/// BT audio output route. "auto" (default) follows the physical 3.5 mm
+/// jack (daemon-fed detect latch): headset plugged -> jack, else the
+/// internal speaker. "jack"/"speaker" force a fixed route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Route {
+    #[default]
+    Auto,
+    Jack,
+    Speaker,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct BtCfg {
     /// Experimental: stream system audio (CABLE Output capture) to the pad
     /// over Bluetooth as 0x36 reports. Keep false unless testing.
     pub audio: bool,
-    /// Route to the 3.5 mm jack (true) or the internal speaker (false).
-    pub jack: bool,
+    /// Output route for the BT audio stream (see [Route]).
+    pub route: Route,
     /// Headphone/speaker volume percent (mapped through `curve`).
     pub volume: u8,
     /// Volume-curve semantics for `volume` (same values as `[usb] curve`;
@@ -112,7 +124,7 @@ impl Default for BtCfg {
     fn default() -> Self {
         Self {
             audio: false,
-            jack: true,
+            route: Route::Auto,
             volume: 100,
             curve: VolumeCurve::Perceptual,
             bitrate: 160_000,

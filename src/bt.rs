@@ -176,6 +176,30 @@ impl StateBlock {
         self.0[O_AUDIO_CONTROL2] = if speaker { 5 } else { 0 };
         self
     }
+
+    /// Full audio-routing state for the sink (vds set_audio_out_stream_
+    /// active table): one-sided volume enables + path bits + preamp, so
+    /// the pad routes the Opus TLV to the live transducer. `vol` drives
+    /// whichever amp the route enables (the other byte is inert).
+    pub fn audio_route(&mut self, vol: u8, jack: bool) -> &mut Self {
+        let vol = vol.min(0x7F);
+        self.0[0] |= VF0_MIC_VOLUME | VF0_AUDIO_CONTROL;
+        self.0[O_HP_VOLUME] = vol;
+        self.0[O_SPEAKER_VOLUME] = vol;
+        self.0[O_MIC_VOLUME] = 0x20;
+        if jack {
+            self.0[0] = (self.0[0] | VF0_HP_VOLUME) & !VF0_SPEAKER_VOLUME;
+            self.0[1] &= !VF1_AUDIO_CONTROL2;
+            self.0[O_AUDIO_CONTROL] = 0x00 & !0x30; // path bits 00 = jack
+            self.0[O_AUDIO_CONTROL2] = 0;
+        } else {
+            self.0[0] = (self.0[0] | VF0_SPEAKER_VOLUME) & !VF0_HP_VOLUME;
+            self.0[1] |= VF1_AUDIO_CONTROL2;
+            self.0[O_AUDIO_CONTROL] = 0x30 | 0x09; // path bits 11 = speaker
+            self.0[O_AUDIO_CONTROL2] = 1;
+        }
+        self
+    }
 }
 
 // ---- Reports (BT dialect, mdrv-ds audio.rs parity) -----------------------

@@ -28,7 +28,18 @@
 //! the session. Our reports claim only volume/audio-control authority.
 
 use crate::buttons::{self, Shape};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// Live jack state shared between the daemon's read loop (which runs the
+/// latch) and the BT sink (which auto-routes audio). Updated on latch
+/// transitions only.
+pub static JACK_STATE: AtomicBool = AtomicBool::new(false);
+
+/// Current jack state (convenience read).
+pub fn jack_plugged() -> bool {
+    JACK_STATE.load(Ordering::Relaxed)
+}
 
 /// USB input `0x01`: jack-detect byte (bit 0; bit 1 = mic plugged).
 pub const USB_JACK_BYTE: usize = 54;

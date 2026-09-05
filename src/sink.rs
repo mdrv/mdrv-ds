@@ -13,7 +13,7 @@ use crate::wasapi::LoopbackCapture;
 use std::time::{Duration, Instant};
 
 pub struct SinkConfig {
-    pub jack: bool,
+    pub route: crate::config::Route,
     pub hp_volume: u8,
     pub bitrate: i32,
     pub seconds: u64,
@@ -24,10 +24,21 @@ pub struct SinkConfig {
     pub haptics: bool,
     /// Haptics PCM gain (1.0 = direct RL/RR average).
     pub haptic_gain: f32,
-    /// Config path for live reload: `[bt] volume` (curve-mapped) and
-    /// `haptic_gain` re-apply at each ~2.7 s volume re-assert. None = no
-    /// reload (CLI runs are flag-driven).
+    /// Config path for live reload: `[bt] volume` (curve-mapped),
+    /// `haptic_gain` and route re-apply at each ~2.7 s re-assert.
+    /// None = no reload (CLI runs are flag-driven).
     pub cfg_path: Option<std::path::PathBuf>,
+}
+
+impl SinkConfig {
+    /// Effective jack route right now (Auto follows the physical jack).
+    fn jack_now(&self) -> bool {
+        match self.route {
+            crate::config::Route::Auto => crate::jack::jack_plugged(),
+            crate::config::Route::Jack => true,
+            crate::config::Route::Speaker => false,
+        }
+    }
 }
 
 pub struct SinkStats {
@@ -255,20 +266,24 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
         frame_bytes
     );
 
-    // Volume unlock first (jack stays silent without it on PC-paired pads).
+    // Volume unlock + routing first (jack stays silent without the unlock
+    // on PC-paired pads). The route is re-evaluated every frame (Auto
+    // follows the physical jack) and re-engaged on every transition.
+    let mut cur_vol = cfg.hp_volume;
     let mut vol = StateBlock::new();
-    vol.volumes(cfg.hp_volume, !cfg.jack);
+    vol.audio_route(cur_vol, cfg.jack_now());
     writer.write_state(&vol)?;
+    let mut last_route = cfg.jack_now();
     let mut haptic_gain = cfg.haptic_gain;
     // Live reload: refresh volume/haptics gain from the config file.
-    let reload = |vol: &mut StateBlock, gain: &mut f32| {
+    let reload = |cfg: &SinkConfig, vol: &mut StateBlock, cur_vol: &mut u8, gain: &mut f32, jack: bool| {
         let Some(p) = &cfg.cfg_path else { return };
         let bt = crate::config::Settings::load_or_default(p).bt;
         *gain = bt.haptic_gain;
-        vol.volumes(crate::config::vol_byte(bt.volume, bt.curve), !cfg.jack);
+        *cur_vol = crate::config::vol_byte(bt.volume, bt.curve);
+        vol.audio_route(*cur_vol, jack);
     };
 
-    let state = StateBlock::new();
     let mut opus_frame = vec![0u8; frame_bytes];
     let mut pcm = [0i16; 480 * 2];
     let mut accum: Vec<f32> = Vec::with_capacity(4800 * 2);
@@ -347,13 +362,25 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
                 format!("opus CBR violated: {n} != {frame_bytes}"),
             ));
         }
+        // Route: Auto follows the physical jack latch; transitions
+        // re-engage the routing state immediately.
+        let route_now = cfg.jack_now();
+        if route_now != last_route {
+            println!(
+                "sink: route -> {}",
+                if route_now { "jack" } else { "speaker" }
+            );
+            vol.audio_route(cur_vol, route_now);
+            let _ = writer.write_state(&vol);
+            last_route = route_now;
+        }
         let report = bt::audio_report_036_flags(
             writer.seq(),
             counter,
-            &state,
+            &vol, // routing state rides every report (mdrv-ds sink_merge63 parity)
             &hap,
             &opus_frame,
-            cfg.jack,
+            route_now,
             if cfg.no_mic { 0xFE } else { 0xFF },
         );
         writer.write_raw(&report)?;
@@ -361,9 +388,9 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
         frames += 1;
         since_volume += 1;
         if since_volume >= 256 {
-            // ~2.7 s: re-assert the volume unlock (cheap, idempotent) and
-            // pick up live [bt] volume / haptic_gain edits.
-            reload(&mut vol, &mut haptic_gain);
+            // ~2.7 s: re-assert the volume/routing unlock (cheap,
+            // idempotent) and pick up live [bt] config edits.
+            reload(cfg, &mut vol, &mut cur_vol, &mut haptic_gain, last_route);
             writer.write_state(&vol)?;
             since_volume = 0;
         }
@@ -390,6 +417,25 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_route_flag_table() {
+        let mut s = bt::StateBlock::new();
+        s.audio_route(100, true);
+        assert_eq!(s.0[0] & 0x10, 0x10, "hp enable set on jack");
+        assert_eq!(s.0[0] & 0x20, 0x00, "speaker enable CLEAR on jack");
+        assert_eq!(s.0[7] & 0x30, 0x00, "path bits = jack");
+        assert_eq!(s.0[1] & 0x80, 0x00, "audio2 off on jack");
+        let mut s = bt::StateBlock::new();
+        s.audio_route(100, false);
+        assert_eq!(s.0[0] & 0x10, 0x00, "hp enable CLEAR on speaker");
+        assert_eq!(s.0[0] & 0x20, 0x20, "speaker enable set");
+        assert_eq!(s.0[7] & 0x30, 0x30, "path bits = speaker");
+        assert_eq!(s.0[1] & 0x80, 0x80, "audio2 on for speaker");
+        // neither route claims rumble/trigger authority
+        assert_eq!(s.0[0] & 0x0F, 0x00);
+    }
+
 
     #[test]
     fn haptics_window_maps_to_64_buckets() {

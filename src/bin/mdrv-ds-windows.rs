@@ -523,7 +523,7 @@ fn daemon() -> i32 {
     }
     println!("  touchpad-as-mouse: {} (toggle via chord or `mouse` verb)", if mouse_mode_on() { "on" } else { "off" });
     if cfg.bt.audio {
-        println!("  bt-audio: ENABLED ({} , vol {}, Opus {})", if cfg.bt.jack { "jack" } else { "speaker" }, cfg.bt.volume, cfg.bt.bitrate);
+        println!("  bt-audio: ENABLED ({} , vol {}, Opus {})", match cfg.bt.route { mdrv_ds::config::Route::Auto => "auto", mdrv_ds::config::Route::Jack => "jack", mdrv_ds::config::Route::Speaker => "speaker" }, cfg.bt.volume, cfg.bt.bitrate);
         let cfg_bt = cfg.bt.clone();
         let cfg_path_bt = cfg_path.clone();
         // Retry loop re-checks the transport every cycle so the sink
@@ -539,7 +539,7 @@ fn daemon() -> i32 {
                 continue;
             }
             let mut sc = mdrv_ds::sink::SinkConfig {
-                jack: true,
+                route: mdrv_ds::config::Route::Auto,
                 hp_volume: 100,
                 bitrate: 160_000,
                 seconds: 3600,
@@ -548,7 +548,7 @@ fn daemon() -> i32 {
                 haptic_gain: cfg_bt.haptic_gain,
                 cfg_path: Some(cfg_path_bt.clone()),
             };
-            sc.jack = cfg_bt.jack;
+            sc.route = cfg_bt.route;
             sc.hp_volume = mdrv_ds::config::vol_byte(cfg_bt.volume, cfg_bt.curve);
             sc.bitrate = cfg_bt.bitrate;
             // With haptics on, wait for the game before streaming: the
@@ -617,6 +617,7 @@ fn daemon() -> i32 {
                     }
                     if let Some(j) = mdrv_ds::jack::feed_report(&mut latch, &buf[..n], shape, now) {
                         println!("[daemon] jack: latch -> {j}");
+                        mdrv_ds::jack::JACK_STATE.store(j, std::sync::atomic::Ordering::Relaxed);
                         if let Some(tx) = &jack_tx {
                             let _ = tx.send(j);
                         }
@@ -796,7 +797,7 @@ fn bt_verb(args: &[String]) -> i32 {
                 };
             }
             let mut cfg = mdrv_ds::sink::SinkConfig {
-                jack: false,
+                route: mdrv_ds::config::Route::Auto,
                 hp_volume: 0x64,
                 bitrate: 160_000,
                 seconds: 60,
@@ -805,7 +806,13 @@ fn bt_verb(args: &[String]) -> i32 {
                 haptic_gain: 1.0,
                 cfg_path: None,
             };
-            cfg.jack = !args.contains(&"--speaker".to_string());
+            cfg.route = if args.contains(&"--speaker".to_string()) {
+                mdrv_ds::config::Route::Speaker
+            } else if args.contains(&"--jack".to_string()) {
+                mdrv_ds::config::Route::Jack
+            } else {
+                mdrv_ds::config::Route::Auto
+            };
             cfg.no_mic = args.contains(&"--no-mic".to_string());
             let game_pid = if args.contains(&"--game".to_string()) {
                 match mdrv_ds::wasapi::find_process_pid("ffxvi.exe") {
@@ -833,7 +840,7 @@ fn bt_verb(args: &[String]) -> i32 {
             }
             println!(
                 "streaming system audio -> pad {} for {}s (Ctrl+C skips the clean shutdown - let it finish)",
-                if cfg.jack { "jack" } else { "speaker" },
+                if matches!(cfg.route, mdrv_ds::config::Route::Jack) { "jack" } else if matches!(cfg.route, mdrv_ds::config::Route::Speaker) { "speaker" } else { "auto (follows the 3.5mm jack)" },
                 cfg.seconds
             );
             match mdrv_ds::sink::run(&mut w, &cfg, game_pid) {
