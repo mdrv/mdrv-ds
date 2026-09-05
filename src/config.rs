@@ -173,11 +173,19 @@ pub struct UsbCfg {
     /// How `volume` maps to the amp byte: "perceptual" (default — 50
     /// really sounds like half) or "linear" (raw byte semantics).
     pub curve: VolumeCurve,
+    /// Output route over USB (see [Route]); "auto" (default) follows the
+    /// physical 3.5 mm jack. The shim's sticky-path rewrite honors the
+    /// same value (game-dir config wins there).
+    pub route: Route,
 }
 
 impl Default for UsbCfg {
     fn default() -> Self {
-        Self { volume: 100, curve: VolumeCurve::Perceptual }
+        Self {
+            volume: 100,
+            curve: VolumeCurve::Perceptual,
+            route: Route::Auto,
+        }
     }
 }
 

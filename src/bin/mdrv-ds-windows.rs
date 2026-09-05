@@ -467,31 +467,41 @@ fn run_action(action: &chords::Action) {
 }
 
 /// Current USB amp byte from the (hot-reloaded) config, curve-mapped.
+#[allow(dead_code)]
 fn usb_vol(cfg_path: &std::path::Path) -> u8 {
     let s = mdrv_ds::config::Settings::load_or_default(cfg_path);
     mdrv_ds::config::vol_byte(s.usb.volume, s.usb.curve)
 }
 
-/// USB jack-routing writer: engage on (re)connect and latch edges, minimal
-/// re-assert every 2 s (which doubles as the USB keep-alive). Re-asserts
-/// never claim rumble/trigger authority, so interleaved game haptics
-/// reports are untouched. The config file is re-read every heartbeat, so
-/// `[usb] volume` changes apply live within 2 s (no daemon restart).
+/// USB jack-routing writer: engage on (re)connect and effective-route
+/// changes, minimal re-assert every 2 s (which doubles as the USB
+/// keep-alive). Re-asserts never claim rumble/trigger authority, so
+/// interleaved game haptics reports are untouched. The config is re-read
+/// every heartbeat: `[usb] volume` AND `[usb] route` apply live within
+/// 2 s. "auto" follows the physical jack (latch edges arrive on `rx`);
+/// "jack"/"speaker" override it.
 fn usb_routing_loop(path: &str, rx: std::sync::mpsc::Receiver<bool>, cfg_path: std::path::PathBuf) {
     use std::io::Write;
-    let mut jack = false;
+    let mut latched = false; // physical jack state
+    let mut engaged: Option<bool> = None; // effective route last engaged
     loop {
         if let Ok(mut f) = std::fs::OpenOptions::new().read(true).write(true).open(path) {
-            let _ = f.write_all(&mdrv_ds::jack::usb_engage_report(jack, usb_vol(&cfg_path)));
+            engaged = None; // force a fresh engage after (re)connect
             loop {
                 std::thread::sleep(Duration::from_secs(2));
-                let mut edge = None;
                 while let Ok(j) = rx.try_recv() {
-                    edge = Some(j);
+                    latched = j;
                 }
-                if let Some(j) = edge {
-                    jack = j;
-                    let vol = usb_vol(&cfg_path);
+                let s = mdrv_ds::config::Settings::load_or_default(&cfg_path);
+                let jack = match s.usb.route {
+                    mdrv_ds::config::Route::Auto => latched,
+                    mdrv_ds::config::Route::Jack => true,
+                    mdrv_ds::config::Route::Speaker => false,
+                };
+                let vol = mdrv_ds::config::vol_byte(s.usb.volume, s.usb.curve);
+                if engaged != Some(jack) {
+                    engaged = Some(jack);
+                    println!("[daemon] usb route -> {} (vol {vol})", if jack { "jack" } else { "speaker" });
                     if f.write_all(&mdrv_ds::jack::usb_engage_report(jack, vol)).is_err() {
                         break;
                     }

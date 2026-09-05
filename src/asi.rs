@@ -424,7 +424,14 @@ unsafe extern "system" fn hook_write_file(
         && *(buffer as *const u8) == 0x02
     {
         let data = slice::from_raw_parts_mut(buffer as *mut u8, bytes_to_write as usize);
-        let jack_on = JACK_LATCHED.load(Ordering::Acquire);
+        // Effective route: auto follows the physical jack; forced routes
+        // (config [usb] route) override it so the game's hardcoded path
+        // never fights the daemon's engage reports.
+        let jack_on = match settings().usb.route {
+            config::Route::Auto => JACK_LATCHED.load(Ordering::Acquire),
+            config::Route::Jack => true,
+            config::Route::Speaker => false,
+        };
         if jack::sticky_path(data, jack_on) {
             diag_set(6);
             TRANSFORM_COUNT.fetch_add(1, Ordering::Relaxed);
