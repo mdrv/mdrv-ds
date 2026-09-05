@@ -167,22 +167,30 @@ impl Default for TouchCfg {
 
 /// Laptop-style touchpad state: relative movement, tap-to-click,
 /// press-drag, long-press right click. Feed one frame per report.
+///
+/// Drag/right-click decisions use displacement FROM THE PRESS POSITION
+/// (not accumulated path length) — sensor noise while holding still must
+/// never turn a long-press into a drag.
 #[derive(Default)]
 pub struct TouchState {
     last: Option<(f64, f64)>,
     resid: (f64, f64),
     down_since: Option<Instant>,
     moved: f64,
+    press_pos: Option<(f64, f64)>,
+    press_disp: f64,
     btn_since: Option<Instant>,
     btn_drag: bool,
     btn_right_fired: bool,
     held_left: bool,
+    ps_right_fired: bool,
 }
 
 impl TouchState {
     /// Feed one report. `t0` = finger position when touching.
-    /// `btn` = physical touchpad-button state. `ps` held => inert
-    /// (chords own the pad then).
+    /// `btn` = physical touchpad-button state. While PS is held the pad
+    /// belongs to chords EXCEPT the button: PS + press = right click
+    /// (one per press).
     pub fn step(
         &mut self,
         t0: Option<(u16, u16)>,
@@ -192,22 +200,41 @@ impl TouchState {
         cfg: &TouchCfg,
     ) -> Vec<TouchAction> {
         let mut out = Vec::new();
-        if ps {
-            // chords own the pad while PS is held; reset motion context
-            self.last = None;
-            self.down_since = None;
-            self.btn_since = None;
-            if self.held_left {
-                self.held_left = false;
-                out.push(TouchAction::LeftUp);
-            }
-            return out;
-        }
         let btn_was = self.btn_since.is_some();
         if btn && self.btn_since.is_none() {
             self.btn_since = Some(now);
             self.btn_drag = false;
             self.btn_right_fired = false;
+            self.ps_right_fired = false;
+            self.press_disp = 0.0;
+            self.press_pos = self.last;
+        }
+        if ps {
+            // chords own movement while PS is held; reset motion context
+            self.last = None;
+            self.down_since = None;
+            if self.held_left {
+                self.held_left = false;
+                out.push(TouchAction::LeftUp);
+                self.btn_drag = false;
+            }
+            if let Some(t) = self.btn_since {
+                if !self.ps_right_fired
+                    && !self.btn_right_fired
+                    && now.duration_since(t) >= Duration::from_millis(30)
+                {
+                    // PS + press = right click, once per press
+                    self.ps_right_fired = true;
+                    out.push(TouchAction::RightClick);
+                }
+            }
+            if !btn && btn_was {
+                self.btn_since = None;
+            }
+            return out;
+        }
+        if btn && !btn_was {
+            // (non-PS path already handled above on the edge)
         }
         if !btn && btn_was {
             // physical release
@@ -216,7 +243,10 @@ impl TouchState {
                 out.push(TouchAction::LeftUp);
             } else if let Some(t) = self.btn_since {
                 let dur = now.duration_since(t);
-                if !self.btn_right_fired && dur < Duration::from_millis(cfg.long_ms) {
+                if !self.btn_right_fired
+                    && !self.ps_right_fired
+                    && dur < Duration::from_millis(cfg.long_ms)
+                {
                     out.push(TouchAction::LeftClick);
                 }
             }
@@ -227,7 +257,7 @@ impl TouchState {
             if !self.btn_right_fired
                 && !self.btn_drag
                 && dur >= Duration::from_millis(cfg.long_ms)
-                && self.moved < cfg.drag_move
+                && self.press_disp < cfg.drag_move
             {
                 self.btn_right_fired = true;
                 out.push(TouchAction::RightClick);
@@ -237,7 +267,14 @@ impl TouchState {
             (Some((px, py)), Some((x, y))) => {
                 let (dx, dy) = ((x as f64 - px), (y as f64 - py));
                 self.moved += dx.abs() + dy.abs();
-                if self.btn_since.is_some() && !self.btn_drag && self.moved >= cfg.drag_move {
+                if self.press_pos.is_some() {
+                    if let Some((ppx, ppy)) = self.press_pos {
+                        let ddx = x as f64 - ppx;
+                        let ddy = y as f64 - ppy;
+                        self.press_disp = (ddx * ddx + ddy * ddy).sqrt();
+                    }
+                }
+                if self.btn_since.is_some() && !self.btn_drag && self.press_disp >= cfg.drag_move {
                     // press + move = drag: left goes down and stays
                     self.btn_drag = true;
                     self.held_left = true;
@@ -257,6 +294,10 @@ impl TouchState {
                 self.last = Some((x as f64, y as f64));
                 self.down_since = Some(now);
                 self.moved = 0.0;
+                // press began on/before this frame: anchor the drag origin
+                if self.press_pos.is_none() && self.btn_since.is_some() {
+                    self.press_pos = Some((x as f64, y as f64));
+                }
             }
             (Some(_), None) => {
                 // finger lift: tap-to-click (no physical press involved)
@@ -271,6 +312,7 @@ impl TouchState {
                 self.last = None;
                 self.down_since = None;
                 self.moved = 0.0;
+                self.press_pos = None;
             }
             (None, None) => {}
         }
@@ -360,12 +402,46 @@ mod tests {
     }
 
     #[test]
+    fn pre_press_drift_does_not_break_long_press() {
+        // regression: accumulated path length (incl. pre-press noise)
+        // used to turn long-presses into drags; decisions now use
+        // displacement from the press position
+        let mut s = TouchState::default();
+        let t0 = Instant::now();
+        let c = cfg();
+        let _ = s.step(Some((500, 500)), false, false, t0, &c);
+        // wander 60 px total before pressing
+        let _ = s.step(Some((530, 500)), false, false, t0 + Duration::from_millis(10), &c);
+        let _ = s.step(Some((530, 530)), false, false, t0 + Duration::from_millis(20), &c);
+        let _ = s.step(Some((530, 530)), true, false, t0 + Duration::from_millis(30), &c);
+        let acts = s.step(Some((530, 530)), true, false, t0 + Duration::from_millis(500), &c);
+        assert_eq!(acts, vec![TouchAction::RightClick], "still finger = right click");
+    }
+
+    #[test]
+    fn ps_plus_press_right_clicks_once() {
+        let mut s = TouchState::default();
+        let t0 = Instant::now();
+        let c = cfg();
+        // PS already held, press arrives
+        let acts = s.step(Some((500, 500)), true, true, t0, &c);
+        assert!(acts.is_empty(), "30 ms guard, no fire on press frame");
+        let acts = s.step(Some((500, 500)), true, true, t0 + Duration::from_millis(50), &c);
+        assert_eq!(acts, vec![TouchAction::RightClick]);
+        // fires once per press; no left-click on release
+        let acts = s.step(Some((500, 500)), true, true, t0 + Duration::from_millis(100), &c);
+        assert!(acts.is_empty());
+        let acts = s.step(Some((500, 500)), false, true, t0 + Duration::from_millis(150), &c);
+        assert!(acts.is_empty());
+    }
+
+    #[test]
     fn press_and_move_drags() {
         let mut s = TouchState::default();
         let t0 = Instant::now();
         let c = cfg();
         let _ = s.step(Some((500, 500)), true, false, t0, &c);
-        // big movement while held -> left goes down (drag)
+        // big displacement while held -> left goes down (drag)
         let acts = s.step(Some((600, 500)), true, false, t0 + Duration::from_millis(30), &c);
         assert!(acts.contains(&TouchAction::LeftDown));
         // release after drag -> left up, NO click
@@ -374,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn ps_held_is_inert() {
+    fn ps_held_is_inert_for_movement() {
         let mut s = TouchState::default();
         let t0 = Instant::now();
         let c = cfg();
