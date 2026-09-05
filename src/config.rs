@@ -89,8 +89,11 @@ pub struct BtCfg {
     pub audio: bool,
     /// Route to the 3.5 mm jack (true) or the internal speaker (false).
     pub jack: bool,
-    /// Headphone/speaker volume byte (0-127).
+    /// Headphone/speaker volume percent (mapped through `curve`).
     pub volume: u8,
+    /// Volume-curve semantics for `volume` (same values as `[usb] curve`;
+    /// default perceptual).
+    pub curve: VolumeCurve,
     /// Opus CBR bitrate; multiples of 800, max 160000.
     pub bitrate: i32,
     /// Use 0xFE in the 0x36 control TLV — suppresses the mic uplink and
@@ -104,8 +107,34 @@ impl Default for BtCfg {
             audio: false,
             jack: true,
             volume: 100,
+            curve: VolumeCurve::Perceptual,
             bitrate: 160_000,
             no_mic: true,
+        }
+    }
+}
+
+/// Volume-curve semantics for the pad's amp bytes: the byte is linear in
+/// attenuation while perceived loudness is roughly a cube law (byte 50/100
+/// sounds like ~10-12%), so "percent" inputs get a cbrt mapping by default.
+/// Note the Windows endpoint (mixer) volume stacks multiplicatively on top
+/// of this byte — keep the mixer at 100% and tune here (or vice versa).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum VolumeCurve {
+    Linear,
+    #[default]
+    Perceptual,
+}
+
+/// Map a user-facing volume percent to the amp byte under a curve.
+/// Perceptual: byte = 100 * cbrt(pct/100) — 50 -> 79, 25 -> 63, 100 -> 100.
+pub fn vol_byte(pct: u8, curve: VolumeCurve) -> u8 {
+    match curve {
+        VolumeCurve::Linear => pct.min(0x7F),
+        VolumeCurve::Perceptual => {
+            let p = f64::from(pct.min(100)) / 100.0;
+            (100.0 * p.cbrt()).round() as u8
         }
     }
 }
@@ -113,16 +142,20 @@ impl Default for BtCfg {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct UsbCfg {
-    /// Main-audio volume over USB, in percent (0-127 byte range): scales
-    /// the audible FL/FR pair via the HID headphone/speaker volume bytes.
-    /// The RL/RR haptic pair is NOT affected — separate transducers with
-    /// their own amp path — so haptics always stay at 100%.
+    /// Main-audio volume over USB, in percent of perceived loudness
+    /// (mapped through `curve`): scales the audible FL/FR pair via the HID
+    /// headphone/speaker volume bytes. The RL/RR haptic pair is NOT
+    /// affected — separate transducers with their own amp path — so
+    /// haptics always stay at 100%.
     pub volume: u8,
+    /// How `volume` maps to the amp byte: "perceptual" (default — 50
+    /// really sounds like half) or "linear" (raw byte semantics).
+    pub curve: VolumeCurve,
 }
 
 impl Default for UsbCfg {
     fn default() -> Self {
-        Self { volume: 100 }
+        Self { volume: 100, curve: VolumeCurve::Perceptual }
     }
 }
 
@@ -235,4 +268,36 @@ pub fn write_default_config(path: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(path, DEFAULT_CONFIG)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vol_byte_perceptual() {
+        assert_eq!(vol_byte(0, VolumeCurve::Perceptual), 0);
+        assert_eq!(vol_byte(100, VolumeCurve::Perceptual), 100);
+        assert_eq!(vol_byte(50, VolumeCurve::Perceptual), 79);
+        assert_eq!(vol_byte(25, VolumeCurve::Perceptual), 63);
+        assert_eq!(vol_byte(75, VolumeCurve::Perceptual), 91);
+        assert_eq!(vol_byte(200, VolumeCurve::Perceptual), 100); // clamped
+    }
+
+    #[test]
+    fn vol_byte_linear() {
+        assert_eq!(vol_byte(50, VolumeCurve::Linear), 50);
+        assert_eq!(vol_byte(100, VolumeCurve::Linear), 100);
+        assert_eq!(vol_byte(200, VolumeCurve::Linear), 0x7F); // clamped
+    }
+
+    #[test]
+    fn config_parses_curve() {
+        let s: Settings = toml::from_str("[usb]\nvolume = 50\ncurve = 'linear'").unwrap();
+        assert_eq!(s.usb.volume, 50);
+        assert_eq!(s.usb.curve, VolumeCurve::Linear);
+        let d: Settings = toml::from_str("").unwrap();
+        assert_eq!(d.usb.curve, VolumeCurve::Perceptual);
+        assert_eq!(d.bt.curve, VolumeCurve::Perceptual);
+    }
 }

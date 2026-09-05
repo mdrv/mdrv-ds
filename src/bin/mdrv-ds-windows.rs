@@ -388,6 +388,12 @@ fn run_action(action: &chords::Action) {
     }
 }
 
+/// Current USB amp byte from the (hot-reloaded) config, curve-mapped.
+fn usb_vol(cfg_path: &std::path::Path) -> u8 {
+    let s = mdrv_ds::config::Settings::load_or_default(cfg_path);
+    mdrv_ds::config::vol_byte(s.usb.volume, s.usb.curve)
+}
+
 /// USB jack-routing writer: engage on (re)connect and latch edges, minimal
 /// re-assert every 2 s (which doubles as the USB keep-alive). Re-asserts
 /// never claim rumble/trigger authority, so interleaved game haptics
@@ -398,15 +404,14 @@ fn usb_routing_loop(path: &str, rx: std::sync::mpsc::Receiver<bool>, cfg_path: s
     let mut jack = false;
     loop {
         if let Ok(mut f) = std::fs::OpenOptions::new().read(true).write(true).open(path) {
-                let vol = mdrv_ds::config::Settings::load_or_default(&cfg_path).usb.volume;
-            let _ = f.write_all(&mdrv_ds::jack::usb_engage_report(jack, vol));
+            let _ = f.write_all(&mdrv_ds::jack::usb_engage_report(jack, usb_vol(&cfg_path)));
             loop {
                 std::thread::sleep(Duration::from_secs(2));
                 let mut edge = None;
                 while let Ok(j) = rx.try_recv() {
                     edge = Some(j);
                 }
-            let vol = mdrv_ds::config::Settings::load_or_default(&cfg_path).usb.volume;
+                let vol = usb_vol(&cfg_path);
                 if let Some(j) = edge {
                     jack = j;
                     if f.write_all(&mdrv_ds::jack::usb_engage_report(jack, vol)).is_err() {
@@ -455,7 +460,7 @@ fn daemon() -> i32 {
                         no_mic: cfg_bt.no_mic,
                     };
                     sc.jack = cfg_bt.jack;
-                    sc.hp_volume = cfg_bt.volume;
+                    sc.hp_volume = mdrv_ds::config::vol_byte(cfg_bt.volume, cfg_bt.curve);
                     sc.bitrate = cfg_bt.bitrate;
                     let Ok(mut w) = mdrv_ds::bt::PadWriter::open(&info.path, info.output_report_len as usize) else {
                         std::thread::sleep(std::time::Duration::from_secs(5));
@@ -703,7 +708,8 @@ fn bt_verb(args: &[String]) -> i32 {
                 cfg.seconds = v;
             }
             if let Some(v) = flag_value(args, "--volume").and_then(|v| v.parse().ok()) {
-                cfg.hp_volume = v;
+                // percent -> amp byte, perceptual (matches the daemon)
+                cfg.hp_volume = mdrv_ds::config::vol_byte(v, mdrv_ds::config::VolumeCurve::Perceptual);
             }
             if let Some(v) = flag_value(args, "--bitrate").and_then(|v| v.parse().ok()) {
                 cfg.bitrate = v;
