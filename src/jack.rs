@@ -43,8 +43,12 @@ pub fn jack_plugged() -> bool {
 
 /// USB input `0x01`: jack-detect byte (bit 0; bit 1 = mic plugged).
 pub const USB_JACK_BYTE: usize = 54;
-/// BT input `0x31`: jack-detect byte (full frame incl. report id).
-pub const BT_JACK_BYTE: usize = 56;
+/// BT input `0x31`: jack-detect byte. Common-block offset 53 + 2 — the
+/// Windows BTHENUM frame has NO `A1` HIDP prefix, so every Linux-frame
+/// index (56 there) shifts down by one. Byte 56 here is a constant 00:
+/// reading it makes the pad look permanently unplugged (dead-ends doc
+/// §5, the off-by-one graveyard).
+pub const BT_JACK_BYTE: usize = 55;
 
 /// Path-selector bits (5:4) of `audio_control` (state byte 7): `0x00` = L+R
 /// to the headphone jack, `0x30` = X-X-R to the internal speaker.
