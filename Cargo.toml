@@ -1,0 +1,25 @@
+[package]
+name = "mdrv-ds-windows"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "mdrv_ds"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "mdrv-ds-windows"
+path = "src/bin/mdrv-ds-windows.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+audiopus_sys = { version = "0.2", features = ["static"] }
+wasapi = "0.15"
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+
+[profile.dev]
+panic = "abort"

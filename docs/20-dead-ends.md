@@ -1,0 +1,90 @@
+# Dead ends — everything that did not work
+
+Date: 2026-09-05. Do not re-try blind. Companion: [00-overview.md](00-overview.md).
+
+1. **Virtualizing the pad (ViGEm/HidHide)** — rejected at design time:
+   FF16 must see a genuine DualSense or audio-haptics and adaptive
+   triggers die. Everything since avoids emulation by construction.
+
+2. **Zero-padded HID writes (547 B) over BT** — hidclass reports the
+   padded byte count for BT collections, which panics `write_all`
+   (`range start 547 out of range for slice of length 78`). Initially
+   "fixed" by padding to OutputReportByteLength; later found exact-size
+   `write()` works fine and avoids transmitting oversized reports at all.
+   The padding itself was never proven harmful — the panic was real, the
+   corruption theory was not.
+
+3. **CRC-less keep-alive 0x31 over BT** — genuinely disruptive to the
+   pad's input stream (buttons misbehaving in-game). All BT outputs must
+   carry the CRC-32 (seed 0xA2). Fixed; keep this rule.
+
+4. **VB-CABLE render-endpoint loopback** — delivers exactly one stale
+   silent 480-frame packet, then endless `GetBuffer` failures
+   (`AUDCLNT_E_OUT_OF_ORDER` spiral in the hand-rolled client). Capture
+   from **CABLE Output** (the cable's capture endpoint) instead. A
+   loopback retry loop with no escape hatch also pegged a CPU core and
+   hung the sink join — capture threads need error budgets and stop-flag
+   checks in every loop.
+
+5. **Hand-rolled WASAPI COM FFI** — worked for enumeration and init, then
+   tripped on `IAudioCaptureClient::ReleaseBuffer` semantics
+   (`AUDCLNT_E_INVALID_SIZE` where the docs say the method has no such
+   error) and `Start()` failing with `AUDCLNT_E_EVENTHANDLE_NOT_SET`
+   (event-driven flag without a handle). Replaced wholesale with the
+   `wasapi` crate. Lesson: COM-by-hand is a time sink; use the crate.
+
+6. **audiopus_sys without CMake on PATH** — its "static" feature builds
+   libopus via CMake; VS Build Tools ships CMake but not on PATH. Fix:
+   put `...Common7\IDE\CommonExtensions\Microsoft\CMake\{CMake\bin,Ninja}`
+   on PATH (also persisted in the user PATH).
+
+7. **INIT 0x32 over BTHENUM** — sent by default in early tone tests (vds
+   parity). Never proven necessary or harmful on Windows; the real
+   ghost-input cause turned out to be r[4]=0xFF (see
+   [10-bt-audio-bthenum.md](10-bt-audio-bthenum.md) §4). INIT remains
+   available (`bt tone` sends it; `--no-init` skips) but is unverified.
+
+8. **BT trigger offsets at bytes 12/13** — the costliest misparse of the
+   session: those bytes are a **firmware timestamp** (sawtooth on [12],
+   carry counter on [13]) and ramping them as "R2" produced phantom
+   trigger sweeps that derailed the ghost-input investigation for a day.
+   Correct layout per the Linux proxy's `layout_for`: trig0=6.
+   Corollary: **always dump raw hex before trusting a parser.**
+
+9. **"The pad firmware is corrupted" theory** — after ghosts persisted
+   across daemon-stop and game-close, this was the working theory; even
+   power-cycle "didn't help" (it did — the observation tool was broken,
+   see #8). The pad was fine; the diagnostic was lying. Two lessons:
+   (a) validate instruments before validating theories, (b) recurring
+   *identical* byte values across power cycles are a parser bug until
+   proven otherwise.
+
+10. **`buttons --raw` misclassification of stick resting offsets** —
+    filtering "non-neutral" with a ±0.03 tolerance flagged the pad's
+    natural LY≈+0.05 rest as anomalies. Tighten tolerance or compare
+    against a captured baseline.
+
+11. **0x35 ladder tone on the speaker route** — silent (jack route
+    worked). The fuller 0x36 combined shape engages the audio path on
+    this firmware everywhere. The tone remains useful for jack + rate
+    experiments; use 0x36 for real audio.
+
+12. **Probe subcommand arg parsing** — `args.first()` instead of
+    `args.get(1)` made `bt audio probe` silently run the full sink (with
+    pad writes). Off-by-one in CLI dispatch; now guarded.
+
+13. **Interleaving `write_all` on the shim's NtReadFile path** — not
+    applicable (read-only transform), but noted while auditing: the shim
+    must never write to the pad; it only rewrites read buffers in place.
+
+14. **Em-dash in a .ps1 saved BOM-less** — PowerShell 5.1 read it as
+    ANSI, string literals broke, whole script unparseable. Keep .ps1
+    files pure ASCII.
+
+## Confirmed-good (for contrast)
+
+- Exact-size `write()` reports + CRC + recovery bursts + 0xFE control
+  TLV: clean input AND working audio simultaneously (validated in-game).
+- `wasapi` crate + CABLE Output capture; `audiopus_sys` static build.
+- IAT hooking with kernel32 + ntdll!NtReadFile coverage (see
+  [30-shim-and-input.md](30-shim-and-input.md)).

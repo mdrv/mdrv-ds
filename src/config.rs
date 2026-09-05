@@ -1,0 +1,221 @@
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+
+pub const CONFIG_DIR: &str = ".config\\mdrv-ds";
+pub const CONFIG_FILE_NAME: &str = "config.toml";
+pub const GAME_CONFIG_FILE_NAME: &str = "mdrv-ds.toml";
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct PsCfg {
+    /// "pass" (games see PS) or "swallow" (only mdrv-ds chords see PS).
+    pub mode: String,
+}
+
+impl Default for PsCfg {
+    fn default() -> Self {
+        Self { mode: "pass".into() }
+    }
+}
+
+impl PsCfg {
+    pub fn swallow(&self) -> bool {
+        self.mode.eq_ignore_ascii_case("swallow")
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct ChordsCfg {
+    /// button name -> action string (`shell:<command>` or `mdrv:mouse-toggle`).
+    pub map: std::collections::BTreeMap<String, String>,
+}
+
+impl ChordsCfg {
+    /// Accept both `[chords]` inline keys (toml table) and explicit usage.
+    pub fn from_table(t: std::collections::BTreeMap<String, String>) -> Self {
+        Self { map: t }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct InputCfg {
+    pub enabled: bool,
+    pub inner_dz: f64,
+    pub outer_dz: f64,
+    pub curve: f64,
+}
+
+impl Default for InputCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            inner_dz: 0.08,
+            outer_dz: 0.04,
+            curve: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct CalibrationCfg {
+    /// Manual finetune block, 12 u16 ADC values in pad block order:
+    /// LL LT RL RT LR LB RR RB LX LY RX RY
+    /// (left/right stick L(eft)/T(op)/R(ight)/B(ottom) bounds + centers).
+    /// Applied by `calibrate apply`; absent = leave pad untouched.
+    pub block: Option<[u16; 12]>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct DaemonCfg {
+    /// Touchpad-as-mouse active area margin in pad pixels.
+    pub margin: u16,
+}
+
+impl Default for DaemonCfg {
+    fn default() -> Self {
+        Self { margin: 24 }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct BtCfg {
+    /// Experimental: stream system audio (CABLE Output capture) to the pad
+    /// over Bluetooth as 0x36 reports. Keep false unless testing.
+    pub audio: bool,
+    /// Route to the 3.5 mm jack (true) or the internal speaker (false).
+    pub jack: bool,
+    /// Headphone/speaker volume byte (0-127).
+    pub volume: u8,
+    /// Opus CBR bitrate; multiples of 800, max 160000.
+    pub bitrate: i32,
+    /// Use 0xFE in the 0x36 control TLV — suppresses the mic uplink and
+    /// the per-report echo frames that flood HID readers over BTHENUM.
+    pub no_mic: bool,
+}
+
+impl Default for BtCfg {
+    fn default() -> Self {
+        Self {
+            audio: false,
+            jack: true,
+            volume: 100,
+            bitrate: 160_000,
+            no_mic: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct Settings {
+    pub ps: PsCfg,
+    pub chords: ChordsCfg,
+    pub input: InputCfg,
+    pub calibration: CalibrationCfg,
+    pub daemon: DaemonCfg,
+    pub bt: BtCfg,
+}
+
+impl Settings {
+    pub fn load(path: &Path) -> std::io::Result<Settings> {
+        let raw = std::fs::read_to_string(path)?;
+        let s: Settings =
+            toml::from_str(&raw).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        Ok(s)
+    }
+
+    pub fn load_or_default(path: &Path) -> Settings {
+        Self::load(path).unwrap_or_default()
+    }
+}
+
+/// Primary config root on Windows: %USERPROFILE%\.config\mdrv-ds\config.toml
+/// (mirrors the Linux layout).
+pub fn home_config_path() -> PathBuf {
+    let home = std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\Administrator".into());
+    Path::new(&home).join(CONFIG_DIR).join(CONFIG_FILE_NAME)
+}
+
+/// Resolution order for the in-game shim: game-dir mdrv-ds.toml override,
+/// then the home config, then defaults.
+pub fn resolve_for_shim(exe_dir: &Path) -> (PathBuf, Settings) {
+    let game = exe_dir.join(GAME_CONFIG_FILE_NAME);
+    if game.exists() {
+        let s = Settings::load_or_default(&game);
+        return (game, s);
+    }
+    let home = home_config_path();
+    let s = Settings::load_or_default(&home);
+    (home, s)
+}
+
+pub const DEFAULT_CONFIG: &str = r#"# mdrv-ds-windows configuration
+# Copy to %USERPROFILE%\.config\mdrv-ds\config.toml
+#
+# Chords: hold PS, press a bound button -> action. The chord button press
+# (and PS, in swallow mode) is masked from the game's report copy until
+# PS is released, so FF16 never sees them.
+# Apply changes by restarting the game (shim) / the daemon.
+
+[ps]
+# "pass" (default) = games see PS presses; "swallow" = PS bit stripped —
+# only mdrv-ds chords see the PS button.
+mode = 'pass'
+
+[chords]
+# Button names: south|cross, east|circle, west|square, north|triangle,
+#   l1, r1, l3, r3, l2, r2 (analog, fires past ~25% press),
+#   share|create, options|start, touchpad
+# Actions: 'shell:<command>' runs via powershell;
+#          'mdrv:mouse-toggle' toggles touchpad-as-mouse (daemon).
+# Examples:
+# touchpad = 'mdrv:mouse-toggle'
+# r3 = 'mdrv:mouse-toggle'
+# share = 'shell:screenshots\capture.ps1'
+
+[input]
+# Radial stick dead zone applied by the in-game shim (fractions of throw).
+# Firmware-level alternative: [calibration] block via `calibrate apply`.
+enabled = true
+inner_dz = 0.08
+outer_dz = 0.04
+curve = 1.0
+
+[calibration]
+# Firmware-level stick calibration (DualSense NVS finetune block, 12 u16).
+# Block order: LL LT RL RT LR LB RR RB LX LY RX RY
+#   left stick:  LL(left) LT(top) LR(right) LB(bottom) LX(center) LY(center)
+#   right stick: RL RT RR RB RX RY
+# Dump the live block first:  mdrv-ds-windows calibrate dump
+# Apply this block:           mdrv-ds-windows calibrate apply
+# Restore a dumped backup:    mdrv-ds-windows calibrate restore
+# Native guided recalibration: mdrv-ds-windows calibrate native center|range
+# block = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+[daemon]
+# Touchpad-as-mouse active-area margin (pad pixels, pad is 1920x1080).
+margin = 24
+
+[bt]
+# EXPERIMENTAL (validated once, end-to-end): stream system audio to the
+# pad over Bluetooth (WASAPI CABLE Output capture -> resample 45k ->
+# Opus CBR -> 0x36 reports). Requires VB-CABLE as the default output.
+# Keep audio = false unless testing: killing the daemon mid-stream can
+# wedge the pad until it is power-cycled (PS ~10 s).
+audio = false
+jack = true
+volume = 100
+bitrate = 160000
+"#;
+
+pub fn write_default_config(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, DEFAULT_CONFIG)
+}

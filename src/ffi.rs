@@ -1,0 +1,162 @@
+use std::ffi::c_void;
+
+pub const DIGCF_PRESENT: u32 = 0x0000_0002;
+pub const DIGCF_DEVICEINTERFACE: u32 = 0x0000_0010;
+pub const GENERIC_READ: u32 = 0x8000_0000;
+pub const GENERIC_WRITE: u32 = 0x4000_0000;
+pub const FILE_SHARE_READ: u32 = 0x0000_0001;
+pub const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+pub const OPEN_EXISTING: u32 = 3;
+pub const PAGE_READWRITE: u32 = 4;
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+pub const ERROR_IO_PENDING: u32 = 997;
+pub const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Guid {
+    pub d0: u32,
+    pub d1: u16,
+    pub d2: u16,
+    pub d3: [u8; 8],
+}
+
+pub const GUID_DEVINTERFACE_HID: Guid = Guid {
+    d0: 0x4D1E_55B2,
+    d1: 0xF16F,
+    d2: 0x11CF,
+    d3: [0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30],
+};
+
+#[repr(C)]
+pub struct SpDeviceInterfaceData {
+    pub cb_size: u32,
+    pub interface_class_guid: Guid,
+    pub flags: u32,
+    pub reserved: usize,
+}
+
+impl SpDeviceInterfaceData {
+    pub fn new() -> Self {
+        Self {
+            cb_size: std::mem::size_of::<Self>() as u32,
+            interface_class_guid: Guid {
+                d0: 0,
+                d1: 0,
+                d2: 0,
+                d3: [0; 8],
+            },
+            flags: 0,
+            reserved: 0,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct SpDeviceInterfaceDetailData {
+    pub cb_size: u32,
+    pub device_path: u16,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct HidpCaps {
+    pub usage: u16,
+    pub usage_page: u16,
+    pub input_report_byte_length: u16,
+    pub output_report_byte_length: u16,
+    pub feature_report_byte_length: u16,
+    pub reserved: [u16; 17],
+    pub number_link_collection_nodes: u16,
+    pub number_input_button_caps: u16,
+    pub number_input_value_caps: u16,
+    pub number_output_button_caps: u16,
+    pub number_output_value_caps: u16,
+    pub number_feature_button_caps: u16,
+    pub number_feature_value_caps: u16,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    pub fn GetModuleHandleW(name: *const u16) -> isize;
+    pub fn GetModuleFileNameW(module: isize, buf: *mut u16, len: u32) -> u32;
+    pub fn GetProcAddress(module: isize, name: *const u8) -> usize;
+    pub fn LoadLibraryW(name: *const u16) -> isize;
+    pub fn VirtualProtect(
+        address: *mut c_void,
+        size: usize,
+        new_protect: u32,
+        old_protect: *mut u32,
+    ) -> i32;
+    pub fn GetLastError() -> u32;
+    pub fn OutputDebugStringW(text: *const u16);
+    pub fn CreateFileW(
+        file_name: *const u16,
+        desired_access: u32,
+        share_mode: u32,
+        security_attributes: *mut c_void,
+        creation_disposition: u32,
+        flags_and_attributes: u32,
+        template_file: *mut c_void,
+    ) -> isize;
+    pub fn CloseHandle(handle: isize) -> i32;
+}
+
+#[link(name = "setupapi")]
+extern "system" {
+    pub fn SetupDiGetClassDevsW(
+        class_guid: *const Guid,
+        enumerator: *const u16,
+        hwnd_parent: isize,
+        flags: u32,
+    ) -> isize;
+    pub fn SetupDiEnumDeviceInterfaces(
+        device_info_set: isize,
+        device_info_data: *const c_void,
+        interface_class_guid: *const Guid,
+        member_index: u32,
+        device_interface_data: *mut SpDeviceInterfaceData,
+    ) -> i32;
+    pub fn SetupDiGetDeviceInterfaceDetailW(
+        device_info_set: isize,
+        device_interface_data: *const SpDeviceInterfaceData,
+        device_interface_detail_data: *mut SpDeviceInterfaceDetailData,
+        device_interface_detail_data_size: u32,
+        required_size: *mut u32,
+        device_info_data: *mut c_void,
+    ) -> i32;
+    pub fn SetupDiDestroyDeviceInfoList(device_info_set: isize) -> i32;
+}
+
+#[link(name = "hid")]
+extern "system" {
+    pub fn HidD_GetPreparsedData(hid_device_object: isize, preparsed_data: *mut *mut c_void) -> i32;
+    pub fn HidD_FreePreparsedData(preparsed_data: *mut c_void) -> i32;
+    pub fn HidP_GetCaps(preparsed_data: *mut c_void, capabilities: *mut HidpCaps) -> i32;
+    pub fn HidD_SetFeature(hid_device_object: isize, report_buffer: *mut c_void, report_buffer_len: u32) -> i32;
+    pub fn HidD_GetFeature(hid_device_object: isize, report_buffer: *mut c_void, report_buffer_len: u32) -> i32;
+}
+
+pub fn wide0(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub unsafe fn wide_len(p: *const u16) -> usize {
+    let mut n = 0usize;
+    while *p.add(n) != 0 {
+        n += 1;
+    }
+    n
+}
+
+pub fn debug_str(s: &str) {
+    let w = wide0(s);
+    unsafe {
+        OutputDebugStringW(w.as_ptr());
+    }
+}
+
+pub fn proc_addr(module: isize, name: &[u8]) -> usize {
+    debug_assert!(name.last() == Some(&0));
+    unsafe { GetProcAddress(module, name.as_ptr()) }
+}

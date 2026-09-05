@@ -1,0 +1,1140 @@
+use mdrv_ds::{buttons, calibration, chords, config, deadzone, pad};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+fn main() {
+    if std::env::var("MDRV_DS_SELFTEST_CHILD").as_deref() == Ok("1") {
+        selftest_child();
+        return;
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().map(String::as_str).unwrap_or("status");
+    let game_dir = flag_value(&args, "--game-dir");
+    let exit = match cmd {
+        "status" => status(game_dir.as_deref()),
+        "install" => install(game_dir.as_deref()),
+        "restore" => restore(game_dir.as_deref()),
+        "monitor" => monitor(),
+        "selftest" => selftest(),
+        "daemon" => daemon(),
+        "mouse" => mouse(args.get(1).map(String::as_str)),
+        "buttons" => buttons_verb(
+            args.contains(&"--bt".to_string()),
+            !args.contains(&"--no-keepalive".to_string()),
+            args.contains(&"--raw".to_string()),
+        ),
+        "calibrate" => calibrate(&args[1..]),
+        "bt" => bt_verb(&args[1..]),
+        "help" | "-h" | "--help" => {
+            usage();
+            0
+        }
+        other => {
+            eprintln!("unknown command: {other}");
+            usage();
+            2
+        }
+    };
+    std::process::exit(exit);
+}
+
+fn usage() {
+    println!(
+        "mdrv-ds-windows — DualSense toolkit for FF16 (dead zone, chords, touchpad mouse, NVS calibration)\n\
+         \n\
+         usage: mdrv-ds-windows <command> [args]\n\
+         \n\
+         commands:\n\
+           status                     pad, shim and config state\n\
+           install [--game-dir <p>]   copy the shim into the FF16 dir (mdrv-ds.asi)\n\
+           restore [--game-dir <p>]   remove the shim from the FF16 dir\n\
+           monitor                    live stick values, raw vs dead-zoned\n\
+           daemon                     run the chord/touchpad-mouse daemon (resident)\n\
+           mouse on|off|toggle|status touchpad-as-mouse state (daemon picks it up)\n\
+           buttons [--bt]             live button dump (verify the button map)\n\
+           calibrate <sub>            firmware-level stick calibration:\n\
+             status                     NVS lock state + live finetune block\n\
+             dump                       back up the live block to a TOML file\n\
+             apply [--yes] [--config <p>]  write [calibration] block from config\n\
+             restore [--file <p>] [--yes]  restore a dumped backup\n\
+             native center              guided Sony center calibration (0x82)\n\
+             native range               guided Sony range calibration (0x82)\n\
+             reboot                     reboot the pad (applies pending NVS state)\n\
+           selftest                   end-to-end hook verification\n\
+         \n\
+         config: %USERPROFILE%\\.config\\mdrv-ds\\config.toml (mirrors the Linux layout)"
+    );
+}
+
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
+fn resolve_game_dir(explicit: Option<&str>) -> Option<PathBuf> {
+    if let Some(d) = explicit {
+        let p = PathBuf::from(d);
+        if p.join("ffxvi.exe").exists() {
+            return Some(p);
+        }
+        eprintln!("warning: {} has no ffxvi.exe", p.display());
+        return Some(p);
+    }
+    pad::discover_game_dir()
+}
+
+fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_default()
+}
+
+fn load_settings() -> (PathBuf, config::Settings) {
+    let home = config::home_config_path();
+    if home.exists() {
+        return (home.clone(), config::Settings::load_or_default(&home));
+    }
+    let game = resolve_game_dir(None).map(|d| d.join(config::GAME_CONFIG_FILE_NAME));
+    if let Some(ref g) = game {
+        if g.exists() {
+            return (g.clone(), config::Settings::load_or_default(g));
+        }
+    }
+    (home, config::Settings::default())
+}
+
+fn present(p: &Path) -> &'static str {
+    if p.exists() {
+        "present"
+    } else {
+        "MISSING"
+    }
+}
+
+fn status(game_dir: Option<&str>) -> i32 {
+    let pads = pad::find_pads();
+    if pads.is_empty() {
+        println!("pad:    not found (is the DualSense on and connected?)");
+    } else {
+        for p in &pads {
+            println!(
+                "pad:    {} (input {} B, output {} B, feature {} B)",
+                p.path, p.input_report_len, p.output_report_len, p.feature_report_len
+            );
+        }
+    }
+    let Some(dir) = resolve_game_dir(game_dir) else {
+        println!("game:   FF16 install not found (pass --game-dir)");
+        return 1;
+    };
+    println!("game:   {}", dir.display());
+    println!(
+        "loader: dinput8.dll (ASI loader) {}",
+        present(dir.join("dinput8.dll").as_path())
+    );
+    println!("shim:   mdrv-ds.asi {}", present(dir.join("mdrv-ds.asi").as_path()));
+    let (cfg_path, cfg) = load_settings();
+    println!(
+        "config: {} (ps={}, chords={}, input inner/outer={:.2}/{:.2})",
+        cfg_path.display(),
+        if cfg.ps.swallow() { "swallow" } else { "pass" },
+        cfg.chords.map.len(),
+        cfg.input.inner_dz,
+        cfg.input.outer_dz
+    );
+    for (k, v) in &cfg.chords.map {
+        println!("chord:  PS+{k} -> {v}");
+    }
+    println!("mouse:  touchpad-as-mouse {}", if mouse_mode_on() { "on" } else { "off" });
+    0
+}
+
+fn install(game_dir: Option<&str>) -> i32 {
+    let Some(dir) = resolve_game_dir(game_dir) else {
+        eprintln!("FF16 install not found; pass --game-dir <path>");
+        return 1;
+    };
+    let shim = exe_dir().join("mdrv_ds.dll");
+    if !shim.exists() {
+        eprintln!("built shim not found: {} (cargo build --release first)", shim.display());
+        return 1;
+    }
+    let dest = dir.join("mdrv-ds.asi");
+    if let Err(e) = std::fs::copy(&shim, &dest) {
+        eprintln!("copy failed: {e} (is FF16 running? close it first)");
+        return 1;
+    }
+    let home = config::home_config_path();
+    if !home.exists() {
+        if let Err(e) = config::write_default_config(&home) {
+            eprintln!("config write failed: {e}");
+            return 1;
+        }
+        println!("wrote default config {}", home.display());
+    }
+    println!("installed {}", dest.display());
+    println!("restart FF16 to load the shim");
+    0
+}
+
+fn restore(game_dir: Option<&str>) -> i32 {
+    let Some(dir) = resolve_game_dir(game_dir) else {
+        eprintln!("FF16 install not found; pass --game-dir <path>");
+        return 1;
+    };
+    let dest = dir.join("mdrv-ds.asi");
+    if dest.exists() {
+        if let Err(e) = std::fs::remove_file(&dest) {
+            eprintln!("remove failed: {e} (is FF16 running? close it first)");
+            return 1;
+        }
+        println!("removed {}", dest.display());
+    } else {
+        println!("nothing to remove");
+    }
+    0
+}
+
+fn mouse_state_path() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into());
+    Path::new(&base).join("mdrv-ds-windows").join("mouse-mode")
+}
+
+fn mouse_mode_on() -> bool {
+    std::fs::read_to_string(mouse_state_path())
+        .map(|s| s.trim().eq_ignore_ascii_case("on"))
+        .unwrap_or(false)
+}
+
+fn write_mouse_mode(on: bool) {
+    let p = mouse_state_path();
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(&p, if on { "on" } else { "off" });
+}
+
+fn mouse(arg: Option<&str>) -> i32 {
+    match arg {
+        None | Some("status") => {
+            println!("touchpad-as-mouse: {}", if mouse_mode_on() { "on" } else { "off" });
+            0
+        }
+        Some("on") => {
+            write_mouse_mode(true);
+            println!("touchpad-as-mouse: on (daemon applies immediately)");
+            0
+        }
+        Some("off") => {
+            write_mouse_mode(false);
+            println!("touchpad-as-mouse: off");
+            0
+        }
+        Some("toggle") => {
+            let now = !mouse_mode_on();
+            write_mouse_mode(now);
+            println!("touchpad-as-mouse: {}", if now { "on" } else { "off" });
+            0
+        }
+        Some(other) => {
+            eprintln!("unknown mouse arg: {other} (on|off|toggle|status)");
+            2
+        }
+    }
+}
+
+fn buttons_verb(bt_only: bool, keepalive: bool, raw: bool) -> i32 {
+    let pads = pad::find_pads();
+    if pads.is_empty() {
+        println!("no DualSense gamepad interface found (is the pad on?)");
+        return 1;
+    }
+    let p = &pads[0];
+    println!("dumping {}", p.path);
+    println!("press buttons - sticks L/R and triggers are shown too; Ctrl+C stops");
+    if keepalive {
+        pad::spawn_keepalive(&p.path);
+    }
+    let mut file = match std::fs::File::open(&p.path) {
+        Ok(f) => f,
+        Err(e) => {
+            println!("open failed: {e}");
+            return 1;
+        }
+    };
+    let mut buf = [0u8; 128];
+    let mut last = Instant::now() - Duration::from_secs(1);
+    let mut last_inter = last;
+    let mut inter_frames: u64 = 0;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => {}
+            Ok(n) => {
+                let Some(shape) = buttons::shape_of(&buf[..n]) else {
+                    continue;
+                };
+                if !buttons::is_input_frame(&buf[..n], shape) {
+                    inter_frames += 1;
+                    if last_inter.elapsed() >= Duration::from_millis(1000) {
+                        last_inter = Instant::now();
+                        println!("[inter] non-input frame filtered, total {inter_frames}");
+                    }
+                    continue;
+                }
+                if bt_only && shape != buttons::Shape::Bt {
+                    continue;
+                }
+                if last.elapsed() < Duration::from_millis(100) {
+                    continue;
+                }
+                last = Instant::now();
+                if raw {
+                    let head: String = buf[..n.min(24)]
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    println!("[{:?}] {} | {}", shape, head, buttons::dump(&buf[..n], shape));
+                } else {
+                    println!("[{:?}] {}", shape, buttons::dump(&buf[..n], shape));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                println!("read failed: {e}");
+                return 1;
+            }
+        }
+    }
+}
+
+fn monitor() -> i32 {
+    let pads = pad::find_pads();
+    if pads.is_empty() {
+        println!("no DualSense gamepad interface found (is the pad on?)");
+        return 1;
+    }
+    let p = &pads[0];
+    println!("monitoring {}", p.path);
+    println!("move the sticks; Ctrl+C stops (keep-alive writer is running)");
+    pad::spawn_keepalive(&p.path);
+    let (_, cfg) = load_settings();
+    let dz = deadzone::DzCfg::from(&cfg.input);
+    println!(
+        "deadzone: enabled={} inner_dz={:.2} outer_dz={:.2} curve={:.2}",
+        dz.enabled, dz.inner_dz, dz.outer_dz, dz.curve
+    );
+    let mut file = match std::fs::File::open(&p.path) {
+        Ok(f) => f,
+        Err(e) => {
+            println!("open failed: {e}");
+            return 1;
+        }
+    };
+    let mut buf = [0u8; 128];
+    let mut last = Instant::now() - Duration::from_secs(1);
+    let norm = |v: u8| (v as f64 - 128.0) / 128.0;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => continue,
+            Ok(n) => {
+                let Some(raw) = deadzone::sticks(&buf[..n]) else { continue };
+                if last.elapsed() < Duration::from_millis(100) {
+                    continue;
+                }
+                last = Instant::now();
+                let mut work = [0u8; 128];
+                work[..n].copy_from_slice(&buf[..n]);
+                deadzone::transform_report(&mut work[..n], &dz);
+                let out = deadzone::sticks(&work[..n]).unwrap_or(raw);
+                println!(
+                    "L raw({:+.2},{:+.2}) -> out({:+.2},{:+.2})   R raw({:+.2},{:+.2}) -> out({:+.2},{:+.2})",
+                    norm(raw[0]),
+                    norm(raw[1]),
+                    norm(out[0]),
+                    norm(out[1]),
+                    norm(raw[2]),
+                    norm(raw[3]),
+                    norm(out[2]),
+                    norm(out[3])
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                println!("read failed: {e}");
+                return 1;
+            }
+        }
+    }
+}
+
+fn run_action(action: &chords::Action) {
+    match action {
+        chords::Action::MouseToggle => {
+            let now = !mouse_mode_on();
+            write_mouse_mode(now);
+            println!("[daemon] touchpad-as-mouse {}", if now { "on" } else { "off" });
+        }
+        chords::Action::Shell(cmd) => {
+            let _ = Command::new("powershell")
+                .args(["-NoProfile", "-Command", cmd])
+                .spawn();
+        }
+    }
+}
+
+fn daemon() -> i32 {
+    let (cfg_path, cfg) = load_settings();
+    let engine = chords::Engine::new(&cfg.chords);
+    let margin = cfg.daemon.margin;
+    println!("mdrv-ds-windows daemon");
+    println!("  config: {}", cfg_path.display());
+    println!("  chords: {}", engine.chords().len());
+    for c in engine.chords() {
+        let a = match &c.action {
+            chords::Action::MouseToggle => String::from("mdrv:mouse-toggle"),
+            chords::Action::Shell(s) => format!("shell:{s}"),
+        };
+        println!("    PS+{} -> {}", c.button.name(), a);
+    }
+    println!("  touchpad-as-mouse: {} (toggle via chord or `mouse` verb)", if mouse_mode_on() { "on" } else { "off" });
+    if cfg.bt.audio {
+        println!("  bt-audio: ENABLED ({} , vol {}, Opus {})", if cfg.bt.jack { "jack" } else { "speaker" }, cfg.bt.volume, cfg.bt.bitrate);
+        let cfg_bt = cfg.bt.clone();
+        if let Some((info, _)) = mdrv_ds::bt::find_output_pad() {
+            if mdrv_ds::bt::Transport::from_path(&info.path) != mdrv_ds::bt::Transport::Bt {
+                println!("  bt-audio: WARNING - pad is not on Bluetooth");
+            } else {
+                std::thread::spawn(move || loop {
+                    let mut sc = mdrv_ds::sink::SinkConfig {
+                        jack: true,
+                        hp_volume: 100,
+                        bitrate: 160_000,
+                        seconds: 3600,
+                        no_mic: cfg_bt.no_mic,
+                    };
+                    sc.jack = cfg_bt.jack;
+                    sc.hp_volume = cfg_bt.volume;
+                    sc.bitrate = cfg_bt.bitrate;
+                    let Ok(mut w) = mdrv_ds::bt::PadWriter::open(&info.path, info.output_report_len as usize) else {
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        continue;
+                    };
+                    let _ = mdrv_ds::sink::run(&mut w, &sc);
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                });
+            }
+        }
+    }
+    println!("Ctrl+C stops.");
+    let mut engine = engine;
+    let mut buf = [0u8; 128];
+    let mut mode_check = Instant::now() - Duration::from_secs(1);
+    loop {
+        let Some(p) = pad::find_pads().into_iter().next() else {
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        };
+        let mut file = match std::fs::File::open(&p.path) {
+            Ok(f) => f,
+            Err(_) => {
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+        };
+        println!("[daemon] pad connected: {}", p.path);
+        pad::spawn_keepalive(&p.path);
+        loop {
+            match file.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    if mode_check.elapsed() > Duration::from_millis(500) {
+                        mode_check = Instant::now();
+                    }
+                    let Some(shape) = buttons::shape_of(&buf[..n]) else {
+                        continue;
+                    };
+                    if !buttons::is_input_frame(&buf[..n], shape) {
+                        continue;
+                    }
+                    for (btn, action) in engine.step(&buf[..n], shape) {
+                        println!("[daemon] chord PS+{} fired", btn.name());
+                        run_action(&action);
+                    }
+                    if mouse_mode_on() {
+                        if let Some((touching, x, y)) = buttons::touch0(&buf[..n], shape) {
+                            if touching {
+                                let (nx, ny) = mdrv_ds::mouse::map_touch(x, y, margin);
+                                mdrv_ds::mouse::move_normalized(nx, ny);
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        println!("[daemon] pad lost; waiting for reconnect...");
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+fn bt_verb(args: &[String]) -> i32 {
+    use mdrv_ds::bt;
+    let sub = args.first().map(String::as_str).unwrap_or("info");
+    let Some((info, transport)) = bt::find_output_pad() else {
+        eprintln!("no DualSense found (USB or BT)");
+        return 1;
+    };
+    let mut w = match bt::PadWriter::open(&info.path, info.output_report_len as usize) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("open failed ({transport:?} {}): {e}", info.path);
+            return 1;
+        }
+    };
+    println!("pad: {} [{}] (out {} B)", info.path, transport.name(), info.output_report_len);
+    let arg = |i: usize| args.get(i).map(String::as_str);
+    match sub {
+        "info" => {
+            println!("transport: {} (seq 0..15, BT reports CRC-32 seed 0xA2)", transport.name());
+            0
+        }
+        "lightbar" => {
+            let (r, g, b) = match (arg(1).and_then(|v| v.parse().ok()), arg(2).and_then(|v| v.parse().ok()), arg(3).and_then(|v| v.parse().ok())) {
+                (Some(r), Some(g), Some(b)) => (r, g, b),
+                _ => {
+                    eprintln!("usage: bt lightbar <r> <g> <b>   (0-255)");
+                    return 2;
+                }
+            };
+            let mut st = bt::StateBlock::new();
+            st.lightbar(r, g, b);
+            match w.write_state(&st) {
+                Ok(_) => {
+                    println!("lightbar -> {r},{g},{b}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("write failed: {e}");
+                    1
+                }
+            }
+        }
+        "rumble" => {
+            let (l, r) = match (arg(1).and_then(|v| v.parse().ok()), arg(2).and_then(|v| v.parse().ok())) {
+                (Some(l), Some(r)) => (l, r),
+                _ => {
+                    eprintln!("usage: bt rumble <left 0-255> <right 0-255>   (300 ms burst)");
+                    return 2;
+                }
+            };
+            let mut st = bt::StateBlock::new();
+            st.rumble(l, r);
+            if w.write_state(&st).is_err() {
+                eprintln!("write failed");
+                return 1;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            let mut off = bt::StateBlock::new();
+            off.rumble(0, 0);
+            match w.write_state(&off) {
+                Ok(_) => {
+                    println!("rumble burst done");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("off write failed: {e}");
+                    1
+                }
+            }
+        }
+        "trigger" => {
+            // bt trigger off | bt trigger resistance <start> <force>
+            let mut st = bt::StateBlock::new();
+            match arg(1) {
+                Some("off") => {
+                    st.trigger(Some((bt::TRIGGER_OFF, 0, 0)), Some((bt::TRIGGER_OFF, 0, 0)));
+                }
+                Some("resistance") => {
+                    let (start, force) = match (arg(2).and_then(|v| v.parse().ok()), arg(3).and_then(|v| v.parse().ok())) {
+                        (Some(s), Some(f)) => (s, f),
+                        _ => {
+                            eprintln!("usage: bt trigger resistance <start 0-9> <force 0-8>");
+                            return 2;
+                        }
+                    };
+                    st.trigger(
+                        Some((bt::TRIGGER_RESISTANCE, start, force)),
+                        Some((bt::TRIGGER_RESISTANCE, start, force)),
+                    );
+                }
+                _ => {
+                    eprintln!("usage: bt trigger off | bt trigger resistance <start> <force>");
+                    return 2;
+                }
+            }
+            match w.write_state(&st) {
+                Ok(_) => {
+                    println!("trigger effect set (pull the triggers)");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("write failed: {e}");
+                    1
+                }
+            }
+        }
+        "volume" => {
+            let hp: u8 = arg(1).and_then(|v| v.parse().ok()).unwrap_or(0x64);
+            let speaker = arg(2) == Some("speaker");
+            let mut st = bt::StateBlock::new();
+            st.volumes(hp, speaker);
+            match w.write_state(&st) {
+                Ok(_) => {
+                    println!("volume unlock sent (hp=0x{:02x}, {})", hp, if speaker { "speaker" } else { "jack" });
+                    0
+                }
+                Err(e) => {
+                    eprintln!("write failed: {e}");
+                    1
+                }
+            }
+        }
+        "recover" => match w.recover(10) {
+            Ok(_) => {
+                println!("recovery burst sent (10 idle CRC'd 0x31 reports)");
+                0
+            }
+            Err(e) => {
+                eprintln!("recover failed: {e}");
+                1
+            }
+        },
+        "audio" => {
+            if args.get(1).map(String::as_str) == Some("probe") {
+                let seconds: u64 = args.iter().position(|a| a == "--seconds").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(5);
+                return match mdrv_ds::sink::probe(seconds) {
+                    Ok((rate, packets, samples, peak, mean)) => {
+                        println!(
+                            "probe: rate={rate} packets={packets} samples={samples} peak={peak:.4} mean={mean:.5} -> {}",
+                            if peak > 0.01 { "AUDIO PRESENT" } else if packets == 0 { "NO PACKETS (endpoint idle or no loopback)" } else { "SILENCE" }
+                        );
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("probe failed: {e}");
+                        1
+                    }
+                };
+            }
+            let mut cfg = mdrv_ds::sink::SinkConfig {
+                jack: false,
+                hp_volume: 0x64,
+                bitrate: 160_000,
+                seconds: 60,
+                no_mic: false,
+            };
+            cfg.jack = !args.contains(&"--speaker".to_string());
+            cfg.no_mic = args.contains(&"--no-mic".to_string());
+            if let Some(v) = flag_value(args, "--seconds").and_then(|v| v.parse().ok()) {
+                cfg.seconds = v;
+            }
+            if let Some(v) = flag_value(args, "--volume").and_then(|v| v.parse().ok()) {
+                cfg.hp_volume = v;
+            }
+            if let Some(v) = flag_value(args, "--bitrate").and_then(|v| v.parse().ok()) {
+                cfg.bitrate = v;
+            }
+            println!(
+                "streaming system audio -> pad {} for {}s (Ctrl+C skips the clean shutdown - let it finish)",
+                if cfg.jack { "jack" } else { "speaker" },
+                cfg.seconds
+            );
+            match mdrv_ds::sink::run(&mut w, &cfg) {
+                Ok(s) => {
+                    println!(
+                        "sink: frames={} silence-frames={} dropped-pairs={}",
+                        s.frames, s.silence_frames, s.dropped_pairs
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("sink failed: {e}");
+                    1
+                }
+            }
+        }
+        "tone" => {
+            let seconds: u64 = args.iter().position(|a| a == "--seconds").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(10);
+            let jack = !args.contains(&"--speaker".to_string());
+            let hp: u8 = args.iter().position(|a| a == "--volume").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(0x64);
+            let do_init = !args.contains(&"--no-init".to_string());
+            let pitch_comp = !args.contains(&"--no-pitch".to_string());
+            let interval_us: u64 = args.iter().position(|a| a == "--interval-us").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(10_667);
+            let amplitude: i16 = args.iter().position(|a| a == "--amp").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(10000);
+            let silence = args.contains(&"--silence".to_string());
+            println!(
+                "test tone: 440 Hz ({}), {} µs cadence, via 0x35 ladder reports for {seconds}s -> {}",
+                if pitch_comp { "pitched 48/45" } else { "raw" },
+                interval_us,
+                if jack { "jack" } else { "speaker" }
+            );
+            match mdrv_ds::sink::tone(&mut w, seconds, jack, hp, do_init, pitch_comp, interval_us, amplitude, silence) {
+                Ok(frames) => {
+                    println!("tone: {frames} frames sent");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("tone failed: {e}");
+                    1
+                }
+            }
+        }
+        "bench" => {
+            let seconds: u64 = arg(1).and_then(|v| v.parse().ok()).unwrap_or(30);
+            let jack = !args.contains(&"--speaker".to_string());
+            println!("streaming 0x36 (398 B @ 10.667 ms, silence payload) for {seconds}s...");
+            match bt::bench_036(&mut w, seconds, jack) {
+                Ok(s) => {
+                    let _ = w.recover(10);
+                    println!(
+                        "writes={} errors={} late-frames={} write-us min/avg/p95/max = {}/{}/{}/{}",
+                        s.writes, s.errors, s.late_frames, s.write_us_min, s.write_us_avg, s.write_us_p95, s.write_us_max
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("bench failed: {e}");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("unknown bt subcommand: {other} (info|lightbar|rumble|trigger|volume|bench)");
+            2
+        }
+    }
+}
+
+fn open_feature_pad() -> Option<calibration::FeaturePad> {
+    let pads = pad::find_pads();
+    let p = pads.first()?;
+    calibration::FeaturePad::open(&p.path).ok()
+}
+
+fn calibrate(args: &[String]) -> i32 {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let Some(pad) = open_feature_pad() else {
+        eprintln!("no DualSense gamepad interface found (is the pad on and idle?)");
+        return 1;
+    };
+    let backup_path = config::home_config_path()
+        .parent()
+        .map(|d| d.join("calibration-backup.toml"))
+        .unwrap_or_else(|| PathBuf::from("calibration-backup.toml"));
+    match sub {
+        "status" => match (pad.nv_status(), pad.finetune_read()) {
+            (Ok(nv), Ok(block)) => {
+                println!("nv:    {}", nv.name());
+                println!("block: {:?}", block);
+                0
+            }
+            (Ok(nv), Err(e)) => {
+                println!("nv: {}", nv.name());
+                eprintln!("finetune read failed: {e}");
+                1
+            }
+            (Err(e), _) => {
+                eprintln!("nv status failed: {e}");
+                1
+            }
+        },
+        "dump" => match pad.finetune_read() {
+            Ok(block) => {
+                if let Some(d) = backup_path.parent() {
+                    let _ = std::fs::create_dir_all(d);
+                }
+                match std::fs::write(&backup_path, calibration::block_to_toml(&block)) {
+                    Ok(_) => {
+                        println!("block: {:?}", block);
+                        println!("backup written: {}", backup_path.display());
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("backup write failed: {e}");
+                        1
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("finetune read failed: {e}");
+                1
+            }
+        },
+        "apply" => {
+            let cfg_path = flag_value(args, "--config").map(PathBuf::from);
+            let assume_yes = args.contains(&"--yes".to_string());
+            let (path, cfg) = match cfg_path {
+                Some(p) => (p.clone(), config::Settings::load_or_default(&p)),
+                None => load_settings(),
+            };
+            println!("config: {}", path.display());
+            match calibration::apply_block_from_config(&pad, &cfg.calibration, assume_yes) {
+                Ok(msg) => {
+                    println!("{msg}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("apply failed: {e}");
+                    1
+                }
+            }
+        }
+        "restore" => {
+            let assume_yes = args.contains(&"--yes".to_string());
+            let file = flag_value(args, "--file").map(PathBuf::from).unwrap_or(backup_path);
+            match calibration::restore_backup(&pad, &file, assume_yes) {
+                Ok(msg) => {
+                    println!("{msg}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("restore failed: {e}");
+                    1
+                }
+            }
+        }
+        "reboot" => match pad.reboot() {
+            Ok(_) => {
+                println!("pad rebooting (wait for the light bar)");
+                0
+            }
+            Err(e) => {
+                eprintln!("reboot failed: {e}");
+                1
+            }
+        },
+        "native" => match args.get(1).map(String::as_str) {
+            Some("center") => native_center(&pad),
+            Some("range") => native_range(&pad),
+            _ => {
+                eprintln!("usage: calibrate native center|range");
+                2
+            }
+        },
+        other => {
+            eprintln!("unknown calibrate subcommand: {other}");
+            2
+        }
+    }
+}
+
+fn ask(prompt: &str) {
+    print!("{prompt}");
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+}
+
+fn native_center(pad: &calibration::FeaturePad) -> i32 {
+    println!("Sony center calibration: leave the sticks UNTOUCHED.");
+    ask("press Enter to begin... ");
+    match pad.cal_center_begin() {
+        Ok(s) => println!("begin: {s:#010x}"),
+        Err(e) => {
+            eprintln!("begin failed: {e}");
+            return 1;
+        }
+    }
+    std::thread::sleep(Duration::from_millis(1200));
+    match pad.cal_center_sample() {
+        Ok(s) => println!("sample: {s:#010x}"),
+        Err(e) => {
+            eprintln!("sample failed: {e}");
+            return 1;
+        }
+    }
+    match pad.cal_center_end() {
+        Ok(s) => println!("end: {s:#010x}"),
+        Err(e) => {
+            eprintln!("end failed: {e}");
+            return 1;
+        }
+    }
+    println!("center calibration committed.");
+    0
+}
+
+fn native_range(pad: &calibration::FeaturePad) -> i32 {
+    println!("Sony range calibration: rotate BOTH sticks fully around their rims.");
+    ask("press Enter to begin, then rotate until told to stop... ");
+    match pad.cal_range_begin() {
+        Ok(s) => println!("begin: {s:#010x}"),
+        Err(e) => {
+            eprintln!("begin failed: {e}");
+            return 1;
+        }
+    }
+    for _ in 0..8 {
+        std::thread::sleep(Duration::from_millis(500));
+        print!(".");
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+    }
+    println!(" stop.");
+    match pad.cal_range_end() {
+        Ok(s) => println!("end: {s:#010x}"),
+        Err(e) => {
+            eprintln!("end failed: {e}");
+            return 1;
+        }
+    }
+    println!("range calibration committed.");
+    0
+}
+
+fn selftest() -> i32 {
+    let Some(dir) = resolve_game_dir(None) else {
+        eprintln!("FF16 install not found; selftest needs its dinput8.dll ASI loader");
+        return 1;
+    };
+    let loader = dir.join("dinput8.dll");
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("current_exe failed: {e}");
+            return 1;
+        }
+    };
+    let shim = exe_dir().join("mdrv_ds.dll");
+    if !loader.exists() {
+        eprintln!("ASI loader not found: {}", loader.display());
+        return 1;
+    }
+    if !shim.exists() {
+        eprintln!("shim not built: {}", shim.display());
+        return 1;
+    }
+    let tmp = std::env::temp_dir().join("mdrv-ds-selftest");
+    let _ = std::fs::remove_dir_all(&tmp);
+    if let Err(e) = std::fs::create_dir_all(&tmp) {
+        eprintln!("temp dir failed: {e}");
+        return 1;
+    }
+    let c = |from: &Path, to: &str| -> std::io::Result<()> {
+        std::fs::copy(from, tmp.join(to))?;
+        Ok(())
+    };
+    if let Err(e) = (|| -> std::io::Result<()> {
+        c(&exe, "mdrv-selftest.exe")?;
+        c(&shim, "mdrv-ds.asi")?;
+        c(&loader, "dinput8.dll")?;
+        std::fs::write(
+            tmp.join(config::GAME_CONFIG_FILE_NAME),
+            "[input]\nenabled = true\ninner_dz = 0.0\nouter_dz = 0.0\ncurve = 1.0\n\n[ps]\nmode = 'pass'\n",
+        )?;
+        Ok(())
+    })() {
+        eprintln!("staging failed: {e}");
+        let _ = std::fs::remove_dir_all(&tmp);
+        return 1;
+    }
+    let out = Command::new(tmp.join("mdrv-selftest.exe"))
+        .current_dir(&tmp)
+        .env("MDRV_DS_SELFTEST_CHILD", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let mut child = match out {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("spawn failed: {e}");
+            let _ = std::fs::remove_dir_all(&tmp);
+            return 1;
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() > deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    println!("selftest: FAIL (child timed out — pad not streaming; wake it or start the daemon)");
+                    let _ = std::fs::remove_dir_all(&tmp);
+                    return 1;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(e) => {
+                eprintln!("wait failed: {e}");
+                let _ = std::fs::remove_dir_all(&tmp);
+                return 1;
+            }
+        }
+    }
+    let mut stdout = String::new();
+    if let Some(mut so) = child.stdout.take() {
+        let _ = so.read_to_string(&mut stdout);
+    }
+    print!("{}", stdout);
+    let mut reads = 0u64;
+    let mut mismatch = 0u64;
+    let mut hooks = 0u64;
+    if let Some(line) = stdout.lines().find(|l| l.starts_with("SELFTEST ")) {
+        for kv in line["SELFTEST ".len()..].split_whitespace() {
+            if let Some(v) = kv.strip_prefix("READS=") {
+                reads = v.parse().unwrap_or(0);
+            }
+            if let Some(v) = kv.strip_prefix("MISMATCH=") {
+                mismatch = v.parse().unwrap_or(0);
+            }
+            if let Some(v) = kv.strip_prefix("HOOKCOUNT=") {
+                hooks = v.parse().unwrap_or(0);
+            }
+        }
+    }
+    let pass = reads >= 100 && mismatch == 0 && hooks >= 100;
+    println!(
+        "selftest: {} (reads={reads} identity-mismatches={mismatch} hook-transforms={hooks})",
+        if pass { "PASS" } else { "FAIL" }
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+    if pass {
+        0
+    } else {
+        1
+    }
+}
+
+fn selftest_child() {
+    unsafe {
+        mdrv_ds::ffi::LoadLibraryW(mdrv_ds::ffi::wide0("dinput8.dll").as_ptr());
+    }
+    let shim_mod = unsafe { mdrv_ds::ffi::GetModuleHandleW(mdrv_ds::ffi::wide0("mdrv-ds.asi").as_ptr()) };
+    println!("child: dinput8 loaded, mdrv-ds.asi module = {shim_mod:#x}");
+    std::thread::sleep(Duration::from_millis(500));
+    let pads = pad::find_pads();
+    println!("child: pads={}", pads.len());
+    let Some(p) = pads.first().cloned() else {
+        println!("SELFTEST READS=0 MISMATCH=0 HOOKCOUNT=0 NOPAD");
+        return;
+    };
+    let Ok(mut file) = std::fs::File::open(&p.path) else {
+        println!("SELFTEST READS=0 MISMATCH=0 HOOKCOUNT=0 NOOPEN");
+        return;
+    };
+    println!("child: pad opened");
+    pad::spawn_keepalive(&p.path);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let dz = deadzone::DzCfg {
+        enabled: true,
+        inner_dz: 0.0,
+        outer_dz: 0.0,
+        curve: 1.0,
+    };
+    let mut reads = 0u64;
+    let mut mismatch = 0u64;
+    let mut diag = 0u64;
+    let mut buf = [0u8; 128];
+    while reads < 300 {
+        if Instant::now() > deadline {
+            println!("SELFTEST READS={reads} MISMATCH={mismatch} HOOKCOUNT={} TIMEOUT", hook_count());
+            print_diag();
+            return;
+        }
+        match file.read(&mut buf) {
+            Ok(n) if n > 0 => {
+                let Some(raw) = deadzone::sticks(&buf[..n]) else {
+                    if diag < 5 {
+                        let head: String = buf[..n.min(12)]
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        println!("child: shape-mismatch n={n} head={head}");
+                        diag += 1;
+                    }
+                    continue;
+                };
+                let mut work = buf;
+                deadzone::transform_report(&mut work[..n], &dz);
+                let out = deadzone::sticks(&work[..n]).unwrap_or(raw);
+                if raw != out {
+                    mismatch += 1;
+                }
+                reads += 1;
+            }
+            Ok(_) => {
+                if diag < 5 {
+                    println!("child: zero-length read");
+                    diag += 1;
+                }
+                continue;
+            }
+            Err(e) => {
+                println!("child: read error {e}");
+                break;
+            }
+        }
+    }
+    println!(
+        "SELFTEST READS={reads} MISMATCH={mismatch} HOOKCOUNT={}",
+        hook_count()
+    );
+    print_diag();
+}
+
+fn print_diag() {
+    let diag = unsafe {
+        let m = mdrv_ds::ffi::GetModuleHandleW(mdrv_ds::ffi::wide0("mdrv-ds.asi").as_ptr());
+        if m == 0 {
+            0u64
+        } else {
+            let pfn = mdrv_ds::ffi::proc_addr(m, b"mdrv_ds_diag\0");
+            if pfn == 0 {
+                0
+            } else {
+                let f: unsafe extern "system" fn() -> u64 = std::mem::transmute(pfn);
+                f()
+            }
+        }
+    };
+    println!(
+        "child: diag install-ran={} originals-resolved={} kernel32-patched={} hid-patched={} tracked-handles={} cfw-hook={} rf-hook={} transform-entered={} ntrf-hook={}",
+        diag & 0x2 != 0,
+        diag & 0x1 != 0,
+        (diag >> 8) & 0xFF,
+        (diag >> 16) & 0xFF,
+        (diag >> 24) & 0xFF,
+        diag & 0x4 != 0,
+        diag & 0x8 != 0,
+        diag & 0x10 != 0,
+        diag & 0x20 != 0
+    );
+    println!("child: diag ntdll-patched={}", (diag >> 40) & 0xFF);
+}
+
+fn hook_count() -> u64 {
+    unsafe {
+        let m = mdrv_ds::ffi::GetModuleHandleW(mdrv_ds::ffi::wide0("mdrv-ds.asi").as_ptr());
+        if m == 0 {
+            0
+        } else {
+            let pfn = mdrv_ds::ffi::proc_addr(m, b"mdrv_ds_transform_count\0");
+            if pfn == 0 {
+                0
+            } else {
+                let f: unsafe extern "system" fn() -> u64 = std::mem::transmute(pfn);
+                f()
+            }
+        }
+    }
+}

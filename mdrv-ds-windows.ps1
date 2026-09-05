@@ -1,0 +1,46 @@
+[CmdletBinding()]
+param(
+    [Parameter(Position = 0)]
+    [string]$Action = 'status',
+
+    [Parameter(Position = 1, ValueFromRemainingArguments = $true)]
+    [string[]]$Rest,
+
+    [string]$GameDir
+)
+
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path -Parent $MyInvocation.MyCommand.Path
+$cli = Join-Path $repo 'target\release\mdrv-ds-windows.exe'
+
+if ($Action -eq 'build') {
+    cargo build --release --manifest-path (Join-Path $repo 'Cargo.toml')
+    if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+    $Action = 'install'
+}
+
+if ($Action -eq 'daemon-start') {
+    if (-not (Test-Path $cli)) { throw "CLI not built: $cli (run: .\mdrv-ds-windows.ps1 build)" }
+    $run = "$env:LOCALAPPDATA\mdrv-ds-windows"
+    New-Item -ItemType Directory -Force -Path $run > $null
+    Copy-Item $cli "$run\mdrv-ds-daemon.exe" -Force
+    Start-Process -FilePath "$run\mdrv-ds-daemon.exe" -ArgumentList 'daemon' -WindowStyle Hidden
+    "daemon started (from $run - target\release stays unlocked for rebuilds)"
+    exit 0
+}
+
+if ($Action -eq 'daemon-stop') {
+    Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^mdrv-ds' -and $_.CommandLine -match 'daemon' } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force; "stopped pid $($_.ProcessId) ($($_.Name))" }
+    exit 0
+}
+
+if (-not (Test-Path $cli)) {
+    throw "CLI not built yet: $cli (run: .\mdrv-ds-windows.ps1 build)"
+}
+
+$cliArgs = @($Action)
+if ($Rest) { $cliArgs += $Rest }
+if ($GameDir) { $cliArgs += @('--game-dir', $GameDir) }
+& $cli @cliArgs
+exit $LASTEXITCODE
