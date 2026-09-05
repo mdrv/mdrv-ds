@@ -64,3 +64,9 @@ block compounds).
    (avoid double-shaping; needs a game restart to reload).
 5. Trade-off: pulling edges inward removes resolution at the rim —
    aim precision near center is unaffected.
+6. **The ±0.99 artifact:** full deflection reports byte 255, and
+   `(255-128)/128 = 0.992` — positive extremes read +0.99 forever under
+   that classic formula (byte 256 would be needed) while negative
+   extremes show exactly −1.00. This is the 8-bit encoding, not lost
+   range; games treat 255 as full deflection. `monitor`/`buttons` use
+   the symmetric `(v-127.5)/127.5` scale so both ends display ±1.00.

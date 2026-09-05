@@ -64,6 +64,14 @@ Deployed and verified end-to-end:
    (valid bits 0x01–0x08): RE Engine issues trigger effects once per
    session, and we are a second writer beside the game. Volume/audio-
    control bits only (see [15-usb-jack-routing.md](15-usb-jack-routing.md)).
+8. **BTHENUM frames carry no `A1` HIDP prefix** — every Linux-frame byte
+   index shifts down by one when porting (jack detect at 55 not 56; the
+   stick map's `stick0=2` is the same shift). See
+   [20-dead-ends.md](20-dead-ends.md) #16.
+9. **RE Engine opens its AudioClient once per game run** — endpoint or
+   channel-count changes need a game relaunch; audio sources must detect
+   process death and re-target a fresh pid (Empty vs Disconnected on the
+   capture channel).
 
 ## Config
 

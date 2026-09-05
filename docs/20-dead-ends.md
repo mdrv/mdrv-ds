@@ -100,6 +100,28 @@ Date: 2026-09-05. Do not re-try blind. Companion: [00-overview.md](00-overview.m
     permanently unplugged: auto-route stuck on speaker forever. Rule:
     when porting Linux byte offsets to BTHENUM, subtract the A1.
 
+17. **wasapi crate `include_tree` semantics** — the docs say the
+    opposite of the code: `false` selects EXCLUDE_TARGET_PROCESS_TREE
+    (capture everything EXCEPT the target — guaranteed silence), `true`
+    is INCLUDE. Symptom: process loopback delivers 48k frames of perfect
+    zeros while the target audibly plays. Verify with a known player
+    before debugging anything else.
+
+18. **Silence vs death on capture channels** — when the game process
+    exits, the process-loopback channel just goes quiet; a sink that
+    treats "no packets" as "idle" keeps streaming silence for its whole
+    budget and never re-targets the relaunched game's pid. Distinguish
+    `TryRecvError::Empty` (idle) from `Disconnected` (source dead) and
+    end the stream on the latter.
+
+19. **"CABLE In 16ch" is not 4ch out of the box** — the 16-channel
+    cable's shared-mix DEFAULT FORMAT is 2 ch; the game's quad stream
+    folds into it and ch3/4 (haptics) are lost before any capture sees
+    them. The name describes the driver's maximum, not the active mix —
+    raise the default format in the endpoint's Advanced properties, then
+    relaunch the game (AudioClient is one-shot). `devices` verb prints
+    the live mix channel counts.
+
 ## Confirmed-good (for contrast)
 
 - Exact-size `write()` reports + CRC + recovery bursts + 0xFE control

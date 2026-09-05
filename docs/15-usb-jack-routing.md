@@ -36,14 +36,13 @@ sound keeps coming from the pad speaker.
 ## 3. The mechanism (three parts, all required)
 
 1. **Daemon engage + heartbeat** (`src/jack.rs` + `usb_routing_loop`):
-   on pad connect and every jack edge, send a full engage report
-   (volumes + path, both sides' enable bits explicitly one-sided); every
-   2 s send a minimal re-assert (flag0 audio bits + one volume + path
-   only). The heartbeat is mandatory, not an optimization: the pad
-   DROPS its audio-config when the UAC stream re-opens (USB alt-setting
-   change — e.g. a game launching its quad stream minutes later);
-   a connect-time engage alone is silently invalidated. The re-assert
-   also serves as the USB keep-alive.
+   on pad connect and every effective-route change, send a full engage
+   report (volumes + path, both sides' enable bits explicitly one-sided);
+   every 2 s send a minimal re-assert (path bits ONLY — see §6) which
+   also serves as the USB keep-alive. `[usb] route` (`auto` default /
+   `jack` / `speaker`, hot-reloaded) resolves the effective route:
+   auto follows the physical latch, forced routes override it — engage
+   fires on every effective-route change either way.
 2. **Debounce** (`JackLatch`): the detect bit is noisy in both states;
    symmetric hysteresis fails both edges. Integrator per input frame:
    `+1` on high (cap 16), `−4` on low; arm at 16 (~25 ms high-dominant);
@@ -52,9 +51,10 @@ sound keeps coming from the pad speaker.
 3. **Shim sticky path** (`hook_write_file`): FF16's own `0x02` output
    reports (48 B classic / 63 B Edge) carry the hardcoded speaker path
    and would fight the routing every report. The shim rewrites
-   `report[8]` path bits to match the physical jack on every tracked-pad
-   write. The shim's latch is fed by the same input stream and the same
-   integrator, so shim and daemon always agree.
+   `report[8]` path bits to match the EFFECTIVE route (auto = physical
+   latch, forced = `[usb] route`; game-dir config wins in the shim). The
+   shim's latch is fed by the same input stream and the same integrator,
+   so shim and daemon always agree under auto.
 
 ## 4. The Windows-specific constraint: second-writer safety
 

@@ -29,8 +29,12 @@ Engineering docs live in [docs/](docs/) (Linux-repo style):
 | PS-led chords (`[chords]`), masked from the game (shim)            | working  |
 | PS swallow mode (`[ps] mode = 'swallow'`)                          | working  |
 | Touchpad-as-mouse daemon + `mdrv:mouse-toggle` chord               | working  |
+| USB 3.5 mm jack routing (auto/forced, volume, mixer ownership)     | working  |
+| Bluetooth speaker/jack audio (music) with live volume/route tuning | working  |
+| **Bluetooth REAL haptics from the game's quad stream (RL/RR)**     | working  |
+| Audio diagnostics: `devices`, `loopback-probe`, `bt audio probe`   | working  |
 | Live tuning: `monitor` (sticks), `buttons` (buttons + sticks + triggers) | working |
-| Idle keep-alive (zero-flag 0x02 output every 2 s, pad never sleeps)  | working  |
+| Idle keep-alive (zero-flag output every 2 s, pad never sleeps)     | working  |
 | End-to-end hook selftest (no game launch needed)                   | working  |
 
 ## Architecture
@@ -40,28 +44,35 @@ Windows HID stack. There are three cooperating pieces, all config-driven:
 
 ```
 DualSense (unmodified, unhidden)
-   │ input reports (USB 0x01 64 B / BT 0x31 78 B)
-   ├──────────────────────────────────────────────────────────────┐
-   ▼                                                              ▼
-ffxvi.exe (IAT: CreateFileW/ReadFile/GetOverlappedResult)   mdrv-ds-windows daemon
-   │                                                            │  reads the same
-   ▼                                                            │  reports (shared HID)
-mdrv-ds.asi shim:                                              │  - PS+button chords -> actions
-   chord masking (until PS release)                            │  - touchpad -> cursor (SendInput)
-   PS swallow                                                  │
-   stick dead zone transform                                   │
-   └─ everything else verbatim: haptics/adaptive triggers/     │
-      feature reports untouched by construction                ▼
-                                                            desktop
-mdrv-ds-windows CLI: install/restore/status/monitor/selftest
-                     calibrate status|dump|apply|restore|native|reboot
+    │ input reports (USB 0x01 64 B / BT 0x31 78 B)   ◄─ output reports ─►
+    ├───────────────────────────────────────────────────────┐   │
+    ▼                                                       ▼   │
+ ffxvi.exe (IAT: CreateFileW/ReadFile/WriteFile/GetOverlappedResult/NtReadFile)
+    │                                                            │
+    ▼                                                            │
+ mdrv-ds.asi shim:                                        mdrv-ds-windows daemon
+    chord masking (until PS release)                        │ reads same reports (shared HID)
+    PS swallow                                              │  - PS+button chords -> actions
+    stick dead zone transform                               │  - touchpad -> cursor (SendInput)
+    BT inter-frame neutralizer                              │  - jack-detect latch (feeds routing)
+    sticky path on the game's 0x02 writes                   │  - USB routing engage/re-assert writer
+    └─ everything else verbatim: adaptive triggers/         │  - BT audio sink: process loopback
+       feature reports untouched by construction            │    of ffxvi.exe (4 ch) -> resample 45k
+                                                            │    -> Opus + RL/RR -> haptics TLV
+                                                            │    -> 0x36 reports -> pad
+                                                            ▼
+ mdrv-ds-windows CLI: install/restore/status/monitor/selftest/devices/loopback-probe
+                      calibrate status|dump|apply|restore|native|reboot
+                      bt info|lightbar|rumble|trigger|volume|bench|tone|audio|recover
 ```
 
 ## Config
 
 `%USERPROFILE%\.config\mdrv-ds\config.toml` (mirrors the Linux layout;
 the shim also accepts `mdrv-ds.toml` next to the game exe as an override).
-Restart FF16 / the daemon after changes.
+Shim-side keys (`[ps]`/`[chords]`/`[input]`) are read once per game
+launch; daemon-side audio keys (`[usb]`/`[bt]` volume, curve, route,
+haptic_gain) **hot-reload within ~2 s** — just save the file.
 
 ```toml
 [ps]
@@ -75,41 +86,51 @@ mode = 'pass'            # 'swallow' strips the PS bit from the game's reports
 # touchpad = 'mdrv:mouse-toggle'
 
 [input]
-# Radial dead zone applied by the shim (fractions of throw)
+# Radial dead zone applied by the shim (fractions of throw). Set
+# outer_dz = 0 when using firmware outer saturation (docs/40).
 enabled = true
 inner_dz = 0.08
 outer_dz = 0.04
 curve = 1.0
 
 [calibration]
-# Firmware finetune block (12 u16 ADC values, see below). Applied only by
-# `mdrv-ds-windows calibrate apply`. Back up first: `calibrate dump`.
-# block = [750, 808, 674, 846, 3373, 3357, 3330, 3329, 2031, 2079, 1978, 2012]
+# Firmware finetune block (12 u16 ADC values, see docs/40-calibration.md).
+# Applied only by `calibrate apply`. Back up first: `calibrate dump`.
+# block = [741, 826, 738, 853, 3342, 3315, 3279, 3326, 2031, 2079, 1978, 2012]
 
 [daemon]
 margin = 24              # touchpad mouse active-area margin (pad pixels)
+
+[usb]
+# USB transport: FF16's native UAC quad stream carries music + haptics;
+# these shape the audible side only (haptics never pass that amp).
+# RUNTIME loudness = the Windows mixer (persistent, haptics-safe);
+# volume below is only the default written at plug-in moments.
+volume = 100             # percent, perceptual curve: byte = 127*cbrt(p/100)
+curve = 'perceptual'     # or 'linear' (raw byte semantics)
+# route = 'auto'         # 'auto' (default, follows the 3.5 mm jack) | 'jack' | 'speaker'
+
+[bt]
+# Bluetooth transport: the daemon streams 0x36 reports (music + REAL
+# haptics from the game's RL/RR channels via process loopback).
+audio = true
+volume = 30              # percent, perceptual curve; the ONLY loudness
+                         # knob over BT (no mixer endpoint) — hot-reloads
+route = 'auto'           # follows the 3.5 mm jack | 'jack' | 'speaker' — hot-reloads
+haptics = true           # RL/RR -> 0x36 haptics TLV (needs the quad recipe below)
+haptic_gain = 1.0        # 1.0 = direct RL/RR average = "100%" — hot-reloads
+bitrate = 160000
 ```
 
 ## Firmware-level stick calibration
 
 The DualSense stores a per-stick ADC finetune block in NVS; the pad's own
 firmware maps raw stick values through it in every report it emits. The
-block is 12 x u16, order `LL LT RL RT LR LB RR RB LX LY RX RY`:
-
-- left stick:  `LL` (x min) `LR` (x max), `LT` (y min) `LB` (y max), `LX` `LY` centers
-- right stick: `RL` `RR`, `RT` `RB`, `RX` `RY`
-
-(Verified against a live BDM pad: centers ~2000, bounds ~700-850 / ~3330-3373.)
-
-Protocol (RE'd from dualshock-tools, same sequences the PS5 uses):
-`0x80`/`0x81` = NVS command/status (unlock `[3,2,101,50,64,12]`, commit
-`[3,1]`, reboot `[1,1]`, status `[3,3]`); finetune read `[12,2]`, write
-`[12,1]+values`; native calibration via `0x82`/`0x83`.
-
-Because the mapping is linear (bounds -> 0..255), firmware-side edits
-shape the **range** (outer dead zone / full-deflection point) and center;
-a flat inner dead zone is not expressible in the linear map — use the
-shim `[input]` path for that. Both can coexist.
+block is 12 x u16, order `LL LT RL RT LR LB RR RB LX LY RX RY` — **USB
+only** (feature reports fail over BTHENUM). Recipes (outer-saturation
+math), this pad's hardware record (ringless raw values + the
+rings-mounted story) and gotchas live in
+[docs/40-calibration.md](docs/40-calibration.md).
 
 ```powershell
 .\mdrv-ds-windows.ps1 calibrate dump      # ALWAYS first: backup -> %USERPROFILE%\.config\mdrv-ds\calibration-backup.toml
@@ -118,42 +139,69 @@ shim `[input]` path for that. Both can coexist.
 .\mdrv-ds-windows.ps1 calibrate restore   # write the dumped backup back
 .\mdrv-ds-windows.ps1 calibrate native range   # guided Sony 0x82 range recalibration
 .\mdrv-ds-windows.ps1 calibrate reboot    # apply pending state / clear pending-reboot
+.\mdrv-ds-windows.ps1 monitor             # verify: symmetric scale, full throw = +-1.00
 ```
 
-## Experimental: DualSense-over-Bluetooth transport (M1/M2)
+Because the mapping is linear (bounds -> 0..255), firmware-side edits
+shape the **range** (outer dead zone / full-deflection point) and center;
+a flat inner dead zone is not expressible in the linear map — use the
+shim `[input]` path for that. Both can coexist (set the shim `outer_dz`
+to 0 when using firmware saturation). Note: byte 255 reads +0.992 under
+the classic (v-128)/128 math — an encoding artifact, not lost range;
+games treat 255 as full deflection; our `monitor`/`buttons` display the
+symmetric (v-127.5)/127.5 scale so extremes show +-1.00.
 
-Port of the mdrv-ds Linux BT dialect, isolated in `src/bt.rs` — nothing is
-wired into the daemon/shim; all of it is opt-in via `bt` verbs. Goal:
-native-BT outputs (rumble/adaptive triggers/lightbar), speaker/jack audio
-and real (game-authored) haptics over BTHENUM, no dongle, no emulation.
+## Bluetooth: music + REAL haptics, no dongle, no emulation
+
+The Linux mdrv-ds BT dialect ported to BTHENUM. The pad pairs as a normal
+BT HID device; outputs ride HID reports (seq nibble + CRC-32 seed `0xA2`),
+audio is Opus CBR inside 0x36 combined reports at the 10.667 ms cadence
+(45 kHz pad DAC; content resampled 48k→45k).
+
+**The haptics recipe (real, game-authored — nothing synthesized):**
+
+1. Windows default output → **"CABLE In 16ch"** (the 16-channel variant
+   VB-CABLE installs), and raise its **default format to ≥ 4 channels**
+   in the device's Advanced properties — the endpoint ships a 2ch shared
+   mix and the game's quad stream folds into it otherwise.
+2. Launch FF16 **after** that (RE Engine opens its AudioClient once per
+   run). The game follows the default device and opens its quad stream
+   there: ch1/2 music, ch3/4 haptics.
+3. Daemon (`[bt] audio = true` + `haptics = true`) captures ffxvi.exe via
+   **WASAPI process loopback** (4 ch — extra channels stay silent on
+   stereo sources, no fake upmix), splits: music → Opus, RL/RR → averaged,
+   box-filtered into the 64 s8 haptics TLV (~6 kHz) riding the same 0x36.
+
+Diagnostics: `devices` (endpoint mix formats — the 2ch-vs-4ch check),
+`loopback-probe <pid>` (per-channel energy of a process — proves whether
+the quad survives), `bt audio probe` (CABLE capture health).
+
+`[bt] route = 'auto'` follows the physical 3.5 mm jack (plug/unplug
+switches jack ↔ pad speaker within a frame); `volume` scales only the
+audible amp — haptics stay at 100% (`haptic_gain` adjusts them
+independently). All hot-reload.
 
 ```powershell
 .\mdrv-ds-windows.ps1 bt info                 # pad + detected transport
-.\mdrv-ds-windows.ps1 bt lightbar 80 40 200    # M1: output path + state offsets
+.\mdrv-ds-windows.ps1 bt lightbar 80 40 200    # outputs: state offsets, USB 0x02 / BT 0x31
 .\mdrv-ds-windows.ps1 bt rumble 120 60
 .\mdrv-ds-windows.ps1 bt trigger resistance 3 6
-.\mdrv-ds-windows.ps1 bt trigger off
-.\mdrv-ds-windows.ps1 bt volume 0x64           # jack volume unlock (needed pre-audio)
-.\mdrv-ds-windows.ps1 bt bench 30              # M2: 0x36 streaming, write-latency stats
+.\mdrv-ds-windows.ps1 bt volume 0x64           # jack volume unlock
+.\mdrv-ds-windows.ps1 bt bench 30              # 0x36 streaming, write-latency stats
+.\mdrv-ds-windows.ps1 bt tone --jack --seconds 8   # Phase-1 tone (INIT+unlock+0x35)
+.\mdrv-ds-windows.ps1 bt audio --game --seconds 60 # manual sink: process loopback of ffxvi
+.\mdrv-ds-windows.ps1 bt recover               # idle CRC'd 0x31 burst (post-kill first aid)
+.\mdrv-ds-windows.ps1 devices                  # render endpoints + mix channel counts
+.\mdrv-ds-windows.ps1 loopback-probe <pid> --seconds 30 --channels 4
 ```
-
-Over USB the same verbs emit the `0x02` (48 B) twin — state offsets can be
-validated without pairing. Over BT they emit the 78 B `0x31` dialect with
-seq nibble + CRC-32 (seed `0xA2`), byte-identical to mdrv-ds.
-
-BT test procedure: hold **PS + Create** until the light bar flashes → pair
-"DualSense Wireless Controller" in Windows BT settings → `bt info` should
-print `[bluetooth]` → run the verbs. `bt bench` streams 398 B 0x36 frames
-at the 10.667 ms cadence and reports write-latency min/avg/p95/max plus
-late frames — the number that decides whether native-BT audio is viable
-through hidclass/BTHPORT.
 
 **Hazard (learned the hard way):** a 0x36 stream that stops abruptly with
 the audio-sections-enable flag set can wedge the pad's input path (held
 buttons drop in-game) until the pad is power-cycled (hold PS ~10 s, PS to
-reconnect). `bt bench` now ends with a recovery burst of valid idle 0x31
-reports, and `bt recover` does it on demand — but never fire 0x36 traffic
-at a pad someone is playing on. Keep-alive reports must carry a valid CRC.
+reconnect). Streams end with a recovery burst automatically; if you must
+kill the daemon mid-stream, run `bt recover` immediately after. Never
+fire 0x36 traffic at a pad someone is playing on. Keep-alive reports must
+carry a valid CRC.
 
 **Ghost-input root cause (solved):** the 0x36 control TLV byte r[4]=0xFF
 ("audio sections enable, mic included" — vdsd parity) makes the pad emit
@@ -161,51 +209,14 @@ ONE echo/mic-uplink frame per 0x36 report (~94/s) on the interrupt
 channel; BTHENUM delivers those to every reader, and FF16 parsed them as
 phantom buttons (held d-pad up etc.), correlating exactly with audio
 playback. Setting r[4]=0xFE (the 0x35 ladder value — `[bt] no_mic = true`,
-the default, or `bt audio --no-mic`) suppresses the echo stream entirely
-with zero audio penalty; the tradeoff is no mic uplink. The shim
-additionally neutralizes any non-input frame (`[1] & 0x0F != 0x01` over
-BT) as defense in depth. BT input layout is `stick0=2, btn0=9, trig0=6`
-(L2@6, R2@7) — the trailing bytes are a firmware timestamp, NOT triggers.
-
-Roadmap: M1 outputs ✅ validated over BT · M2 bench ✅ (0 errors, ~0.6 ms
-avg writes) · **M3 audio sink ✅ validated on BOTH routes** (jack and
-forced internal speaker — `--speaker` plays through the speaker even with
-a headset plugged, mirroring the Linux `speaker = true` force route;
-music at exact 93.75 fps, 0 drops) · R1/R2 real game-authored haptics
-(FF16 quad stream: named-endpoint or process-loopback capture + shopper
-patch) pending. Known quirk: `0x35` ladder tones engage the jack route
-but stayed silent on the speaker route; the `0x36` combined shape works
-everywhere — prefer it.
-
-**M3 requires a render/capture target on the host** (this machine has no
-other audio device): install VB-CABLE, set **CABLE Input** as the default
-output, and mdrv-ds-windows captures from the **CABLE Output** capture
-endpoint (loopback of the virtual render endpoint does NOT deliver
-packets — known VB-CABLE behavior; WASAPI handled via the `wasapi` crate).
-
-```powershell
-.\mdrv-ds-windows.ps1 bt audio probe                  # capture-side check (no pad writes)
-.\mdrv-ds-windows.ps1 bt tone --jack --volume 127 --seconds 8   # Phase-1 tone (INIT+unlock+0x35)
-.\mdrv-ds-windows.ps1 bt audio --jack --seconds 60    # system audio -> pad
-# options: --speaker            route to the internal speaker instead
-#          --volume 0x64        headphone/speaker volume byte
-#          --bitrate 160000     Opus CBR (multiples of 800, max 160000)
-```
-
-Continuous wireless audio via the daemon (EXPERIMENTAL, config-gated):
-
-```toml
-[bt]
-audio = true    # default false
-jack = true
-volume = 100
-bitrate = 160000
-```
-
-Hazard: killing the daemon (or Ctrl+C-ing `bt audio`) mid-stream skips the
-recovery burst and can wedge the pad's input until it is power-cycled —
-prefer letting `--seconds` elapse; the daemon's hourly slices re-arm
-recovery automatically.
+the default) suppresses the echo stream entirely with zero audio penalty;
+the tradeoff is no mic uplink. The shim additionally neutralizes any
+non-input frame (`[1] & 0x0F != 0x01` over BT) as defense in depth. BT
+input layout is `stick0=2, btn0=9, trig0=6` (L2@6, R2@7) — the trailing
+bytes are a firmware timestamp, NOT triggers. **BTHENUM frames carry no
+`A1` HIDP prefix** — every Linux byte offset shifts down by one (the
+jack-detect lives at 55, not 56; the stick map's `stick0=2` says the
+same thing).
 
 ## Chords + touchpad mouse
 
@@ -263,7 +274,7 @@ PS swallow; the daemon and `calibrate` work without any game files.
 ## Known limitations
 
 - Hooking is IAT-only (exe import table), now covering kernel32
-  (`ReadFile`/`CreateFileW`/`GetOverlappedResult`/`CloseHandle`),
+  (`CreateFileW`/`ReadFile`/`WriteFile`/`GetOverlappedResult`/`CloseHandle`),
   **ntdll `NtReadFile`** (modern runtimes — Rust std included — read files
   via ntdll directly, bypassing kernel32), and hid.dll
   (`HidD_GetInputReport`). The selftest diag prints per-hook activity; if a
@@ -273,22 +284,33 @@ PS swallow; the daemon and `calibrate` work without any game files.
   genuinely async (overlapped/pending) reads are covered via the
   `ReadFile`/`GetOverlappedResult` path instead. `ReadFileEx` (alerted
   IO) is not covered.
-- Config is read once per game launch (shim) / daemon start.
-- BT button offsets experimental; USB verified. FF16 haptics are USB-only
-  anyway — use the cable.
+- Shim config (`[ps]`/`[chords]`/`[input]`) is read once per game
+  launch; daemon audio keys (`[usb]`/`[bt]`) hot-reload (~2 s).
+- Calibration verbs require USB (BTHENUM rejects the 64 B feature
+  framing, error 87). BT haptics require the quad recipe above; a stereo
+  game session silently sends zero haptics (relaunch after endpoint
+  changes — RE Engine opens its AudioClient once per run).
 
 ## Files
 
 | File                         | Purpose                                             |
 | ---------------------------- | --------------------------------------------------- |
-| `src/asi.rs`                 | DllMain, IAT hooks, handle tracking, transform tap  |
+| `src/asi.rs`                 | DllMain, IAT hooks (read + write), transform tap    |
 | `src/chords.rs`              | PS-led chord engine (fire + mask semantics)         |
 | `src/buttons.rs`             | USB/BT button maps, touch decode, masking helpers   |
+| `src/jack.rs`                | Jack-detect latch, USB routing reports, sticky path |
+| `src/bt.rs`                  | BT dialect: state/report builders, CRC, PadWriter   |
+| `src/sink.rs`                | 0x36 audio sink: sources, resample, haptics TLV     |
+| `src/wasapi.rs`              | WASAPI capture (CABLE endpoint, process loopback)   |
+| `src/resample.rs`, `src/opusenc.rs` | 48k->45k resampler, Opus CBR wrapper         |
 | `src/calibration.rs`         | NVS finetune + native 0x82 calibration protocol     |
 | `src/deadzone.rs`            | Radial inner/outer math + report shape dispatch     |
 | `src/mouse.rs`               | SendInput absolute cursor (virtual desktop)         |
 | `src/pad.rs`                 | SetupDi/HidD pad enumeration (gamepad collection)   |
 | `src/config.rs`              | TOML schema, Linux-parity config resolution         |
 | `src/ffi.rs`                 | Raw Windows FFI (kernel32/setupapi/hid/user32)      |
-| `src/bin/mdrv-ds-windows.rs` | CLI (status/install/daemon/mouse/calibrate/...)     |
-| `mdrv-ds-windows.ps1`        | PowerShell wrapper (build/daemon-start/...)         |
+| `src/bin/mdrv-ds-windows.rs` | CLI (status/install/daemon/devices/calibrate/bt/..) |
+| `mdrv-ds-windows.ps1`        | PowerShell wrapper (build/daemon-start/..)          |
+
+Daemon log: `%LOCALAPPDATA%\mdrv-ds-windows\daemon.log` (truncated per
+start; jack latch edges, route engages, sink source lines, chord fires).

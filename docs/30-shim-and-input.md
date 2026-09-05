@@ -20,8 +20,12 @@ no DLL-name hijacking, no drivers, no admin.
 Hooked via IAT patching of `ffxvi.exe`: `CreateFileW/CreateFileA`
 (track handles whose path matches the DualSense — both USB
 `vid_054c&pid_0ce6` and BTHENUM `vid&0002054c_pid&0ce6` forms),
-`ReadFile`, `GetOverlappedResult(Ex)` (async completions), `CloseHandle`
-(untrack), `HidD_GetInputReport`, and — critically — **`ntdll!NtReadFile`**.
+`ReadFile`, `WriteFile` (output-side: sticky jack-path rewrite of the
+game's `0x02` reports, honoring `[usb] route`; USB only — BT game writes
+carry a CRC a byte patch would break; in-place, never a stack copy —
+overlapped writes outlive the frame), `GetOverlappedResult(Ex)` (async
+completions), `CloseHandle` (untrack), `HidD_GetInputReport`, and —
+critically — **`ntdll!NtReadFile`**.
 
 Trap A: the import directory is **DataDirectory[1]** at
 `nt + 24 + 120` for PE32+ — not `+112` (that is DataDirectory[0],

@@ -124,6 +124,27 @@ changes require a game relaunch. Stereo fallback (no 16ch endpoint, or
 game launched before the switch) silently sends zero haptics — the
 daemon waits for ffxvi.exe before streaming when haptics are on.
 
+**Source lifecycle (the game-restart trap):** when ffxvi.exe exits, the
+process-loopback channel DISCONNECTS — the sink distinguishes
+"Empty" (no packets yet) from "Disconnected" (source dead) and ends its
+stream with the recovery burst, and the daemon loop re-waits for a fresh
+pid. Before that distinction existed, a dead source looked like silence:
+the sink streamed quiet 0x36s for its whole hour budget and the new game
+process never got audio.
+
+**Routing + live tuning:** `[bt] route = auto` (default) follows the
+physical jack — the daemon read loop feeds a shared latch (BT detect
+byte 55, see the A1 rule), the sink flips the Opus TLV tag (0x96/0x93)
+and the embedded routing state per frame, and re-engages a routing 0x31
+on transitions (`StateBlock::audio_route`, vds
+`set_audio_out_stream_active` table: one-sided volume enables + path
+bits). `[bt] volume` (perceptual curve) scales ONLY the audible amp —
+the haptics TLV is separate by construction; `haptic_gain` tunes
+haptics independently. Volume, route and gain hot-reload at the ~2.7 s
+re-assert checkpoint. Over BT there is no mixer endpoint — `[bt] volume`
+is THE loudness knob (unlike USB, where the Windows mixer owns the
+shared amp register).
+
 ## 7. Hazards, in one list
 
 - Abrupt 0x36 stop → pad input wedge until power-cycle (PS ~10 s).
