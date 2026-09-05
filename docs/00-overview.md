@@ -9,6 +9,7 @@ the Linux mdrv-ds docs at `E:\@\x\m\v270\mdrv-ds\`. Date: 2026-09-05.
 | [15-usb-jack-routing.md](15-usb-jack-routing.md) | USB 3.5 mm jack routing: detect, engage/re-assert, sticky path |
 | [20-dead-ends.md](20-dead-ends.md)        | Everything tried that failed, and why (do not re-try blind) |
 | [30-shim-and-input.md](30-shim-and-input.md)   | FF16 in-process shim: IAT hooking, report layouts, selftest |
+| [40-calibration.md](40-calibration.md)    | Firmware stick calibration: NVS block, recipes, hardware record |
 
 ## TL;DR — what exists and works
 
