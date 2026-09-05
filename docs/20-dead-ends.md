@@ -92,6 +92,14 @@ Date: 2026-09-05. Do not re-try blind. Companion: [00-overview.md](00-overview.m
     so percent must map through `127*cbrt(pct/100)` — a linear byte is
     NOT half loudness.
 
+16. **BT jack-detect at byte 56** — the Linux repo's doc-50 §5 graveyard
+    claimed another victim on Windows: their frames start with the `A1`
+    HIDP prefix (jack at 56), BTHENUM frames do not — everything shifts
+    down one (jack at 55, corroborated by the BT stick map: common block
+    at frame `[2]`). Reading 56 (a constant `00`) makes the pad look
+    permanently unplugged: auto-route stuck on speaker forever. Rule:
+    when porting Linux byte offsets to BTHENUM, subtract the A1.
+
 ## Confirmed-good (for contrast)
 
 - Exact-size `write()` reports + CRC + recovery bursts + 0xFE control
