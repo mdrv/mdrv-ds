@@ -79,7 +79,17 @@ and report buffers are caller-writable by construction (they must live
 until the write completes). One byte changes; the game never reads the
 buffer back.
 
-## 6. Verification
+## 6. Main-audio vs haptics volume (`[usb] volume`)
+
+The HID volume bytes (state[4] headphone / state[5] speaker) scale ONLY
+the audible FL/FR pair — the RL/RR haptic pair drives separate
+voice-coil transducers and never passes that amp (empirically confirmed:
+engaging the jack path mutes the speaker byte while haptics keep
+working). `[usb] volume = 50` therefore halves music without touching
+haptics. The routing loop re-reads the config every 2 s heartbeat, so
+edits apply live — no daemon or game restart. Default 100.
+
+## 7. Verification
 
 - Unit: report shapes, sticky idempotence, latch arm/disarm/flutters.
 - Live: `daemon.log` lines `jack: latch -> true/false` on plug/unplug;

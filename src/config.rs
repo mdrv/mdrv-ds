@@ -110,6 +110,22 @@ impl Default for BtCfg {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct UsbCfg {
+    /// Main-audio volume over USB, in percent (0-127 byte range): scales
+    /// the audible FL/FR pair via the HID headphone/speaker volume bytes.
+    /// The RL/RR haptic pair is NOT affected — separate transducers with
+    /// their own amp path — so haptics always stay at 100%.
+    pub volume: u8,
+}
+
+impl Default for UsbCfg {
+    fn default() -> Self {
+        Self { volume: 100 }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 pub struct Settings {
@@ -119,6 +135,7 @@ pub struct Settings {
     pub calibration: CalibrationCfg,
     pub daemon: DaemonCfg,
     pub bt: BtCfg,
+    pub usb: UsbCfg,
 }
 
 impl Settings {

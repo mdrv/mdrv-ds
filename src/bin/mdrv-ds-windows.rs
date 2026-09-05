@@ -391,27 +391,30 @@ fn run_action(action: &chords::Action) {
 /// USB jack-routing writer: engage on (re)connect and latch edges, minimal
 /// re-assert every 2 s (which doubles as the USB keep-alive). Re-asserts
 /// never claim rumble/trigger authority, so interleaved game haptics
-/// reports are untouched.
-fn usb_routing_loop(path: &str, rx: std::sync::mpsc::Receiver<bool>) {
+/// reports are untouched. The config file is re-read every heartbeat, so
+/// `[usb] volume` changes apply live within 2 s (no daemon restart).
+fn usb_routing_loop(path: &str, rx: std::sync::mpsc::Receiver<bool>, cfg_path: std::path::PathBuf) {
     use std::io::Write;
     let mut jack = false;
     loop {
         if let Ok(mut f) = std::fs::OpenOptions::new().read(true).write(true).open(path) {
-            let _ = f.write_all(&mdrv_ds::jack::usb_engage_report(jack));
+                let vol = mdrv_ds::config::Settings::load_or_default(&cfg_path).usb.volume;
+            let _ = f.write_all(&mdrv_ds::jack::usb_engage_report(jack, vol));
             loop {
                 std::thread::sleep(Duration::from_secs(2));
                 let mut edge = None;
                 while let Ok(j) = rx.try_recv() {
                     edge = Some(j);
                 }
+            let vol = mdrv_ds::config::Settings::load_or_default(&cfg_path).usb.volume;
                 if let Some(j) = edge {
                     jack = j;
-                    if f.write_all(&mdrv_ds::jack::usb_engage_report(jack)).is_err() {
+                    if f.write_all(&mdrv_ds::jack::usb_engage_report(jack, vol)).is_err() {
                         break;
                     }
                     continue;
                 }
-                let report = mdrv_ds::jack::usb_reassert_report(jack);
+                let report = mdrv_ds::jack::usb_reassert_report(jack, vol);
                 if f.write_all(&report).is_err() {
                     break;
                 }
@@ -489,7 +492,8 @@ fn daemon() -> i32 {
         let jack_tx = if usb {
             let (tx, rx) = std::sync::mpsc::channel::<bool>();
             let path = p.path.clone();
-            std::thread::spawn(move || usb_routing_loop(&path, rx));
+            let cp = cfg_path.clone();
+            std::thread::spawn(move || usb_routing_loop(&path, rx, cp));
             Some(tx)
         } else {
             pad::spawn_keepalive(&p.path);

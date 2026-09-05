@@ -96,15 +96,17 @@ impl JackLatch {
 
 /// Full engage report (pad connect + jack edges). Second-writer-safe:
 /// volume/audio-control authority only, rumble/trigger bits untouched so
-/// the game's haptics state survives.
-pub fn usb_engage_report(jack: bool) -> [u8; 48] {
+/// the game's haptics state survives. `vol` is percent (0-127); it scales
+/// ONLY the audible FL/FR pair — RL/RR haptics never pass this amp.
+pub fn usb_engage_report(jack: bool, vol: u8) -> [u8; 48] {
+    let vol = vol.min(0x7F);
     let mut r = [0u8; 48];
     r[0] = 0x02;
     let s = &mut r[1..48];
     if jack {
         s[0] = 0x10 | 0x40 | 0x80; // HP vol + mic vol + audio-ctl enables, speaker bit CLEAR
         s[1] = 0x00; // audio-control-2 off on the jack path
-        s[4] = 0x7F; // headphone volume
+        s[4] = vol; // headphone volume
         s[5] = 0x00; // speaker muted
         s[6] = 0x08; // mic volume default
         s[7] = PATH_JACK | 0x09; // path: headphones
@@ -112,8 +114,8 @@ pub fn usb_engage_report(jack: bool) -> [u8; 48] {
     } else {
         s[0] = 0x20 | 0x40 | 0x80; // speaker vol + mic vol + audio-ctl enables, HP bit CLEAR
         s[1] = 0x80; // audio-control-2 enable
-        s[4] = 0x7F;
-        s[5] = 0x64; // speaker volume
+        s[4] = 0x00;
+        s[5] = vol; // speaker volume
         s[6] = 0x08;
         s[7] = PATH_SPEAKER | 0x09; // path: speaker
         s[37] = 0x01; // audio_control2 (preamp)
@@ -124,17 +126,18 @@ pub fn usb_engage_report(jack: bool) -> [u8; 48] {
 /// Minimal re-assert heartbeat: only the audio-config bits, so interleaved
 /// game rumble/trigger reports are never stomped. Also serves as the USB
 /// keep-alive (output traffic resets the idle power-off timer).
-pub fn usb_reassert_report(jack: bool) -> [u8; 48] {
+pub fn usb_reassert_report(jack: bool, vol: u8) -> [u8; 48] {
+    let vol = vol.min(0x7F);
     let mut r = [0u8; 48];
     r[0] = 0x02;
     let s = &mut r[1..48];
     if jack {
         s[0] = 0x80 | 0x10; // audio-ctl + HP volume enable
-        s[4] = 0x7F;
+        s[4] = vol;
         s[7] = PATH_JACK | 0x09;
     } else {
         s[0] = 0x80 | 0x20; // audio-ctl + speaker volume enable
-        s[5] = 0x64;
+        s[5] = vol;
         s[7] = PATH_SPEAKER | 0x09;
     }
     r
@@ -171,17 +174,17 @@ mod tests {
 
     #[test]
     fn engage_flags() {
-        let jack = usb_engage_report(true);
+        let jack = usb_engage_report(true, 100);
         assert_eq!(jack[0], 0x02);
         assert_eq!(jack[1], 0x10 | 0x40 | 0x80); // speaker bit clear
         assert_eq!(jack[2], 0x00);
-        assert_eq!(jack[5], 0x7F); // state[4] hp vol
+        assert_eq!(jack[5], 100); // state[4] hp vol
         assert_eq!(jack[6], 0x00); // state[5] spk muted
         assert_eq!(jack[8] & PATH_MASK, PATH_JACK); // state[7]
-        let spk = usb_engage_report(false);
+        let spk = usb_engage_report(false, 50);
         assert_eq!(spk[1], 0x20 | 0x40 | 0x80); // hp bit clear
         assert_eq!(spk[2], 0x80);
-        assert_eq!(spk[6], 0x64);
+        assert_eq!(spk[6], 50);
         assert_eq!(spk[8] & PATH_MASK, PATH_SPEAKER);
         // neither report claims rumble/trigger authority
         for r in [&jack, &spk] {
@@ -191,13 +194,13 @@ mod tests {
 
     #[test]
     fn reassert_minimal() {
-        let jack = usb_reassert_report(true);
+        let jack = usb_reassert_report(true, 60);
         assert_eq!(jack[1], 0x80 | 0x10);
-        assert_eq!(jack[5], 0x7F);
+        assert_eq!(jack[5], 60);
         assert_eq!(jack[8] & PATH_MASK, PATH_JACK);
-        let spk = usb_reassert_report(false);
+        let spk = usb_reassert_report(false, 60);
         assert_eq!(spk[1], 0x80 | 0x20);
-        assert_eq!(spk[6], 0x64);
+        assert_eq!(spk[6], 60);
         assert_eq!(spk[8] & PATH_MASK, PATH_SPEAKER);
     }
 
