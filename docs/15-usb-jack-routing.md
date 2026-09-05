@@ -79,28 +79,30 @@ and report buffers are caller-writable by construction (they must live
 until the write completes). One byte changes; the game never reads the
 buffer back.
 
-## 6. Main-audio vs haptics volume (`[usb] volume` + `curve`)
+## 6. Main-audio vs haptics volume — the shared amp register
 
 The HID volume bytes (state[4] headphone / state[5] speaker) scale ONLY
 the audible FL/FR pair — the RL/RR haptic pair drives separate
 voice-coil transducers and never passes that amp (empirically confirmed:
 engaging the jack path mutes the speaker byte while haptics keep
-working). `[usb] volume = 50` therefore halves music without touching
-haptics.
+working). Windows' mixer level for the pad's UAC endpoint lands in the
+**same firmware register** (the UAC feature unit maps onto the FL/FR
+amp), so there are exactly two writers and they fight if both active.
 
-**Curve:** the amp byte is linear in attenuation but perceived loudness
-is roughly a cube law — a raw byte of 50/100 sounds like ~10-12%. With
-`curve = "perceptual"` (the default) percent maps through
-`byte = 100 * cbrt(pct/100)` (50 → 79, 25 → 63), so "50" really sounds
-like half. `curve = "linear"` restores raw-byte semantics.
+**Ownership model (learned the hard way):**
 
-**Stacking:** the pad's UAC endpoint also exposes a hardware volume to
-Windows, so the system mixer multiplies with this byte — keep the mixer
-at 100% and tune `[usb] volume` (or vice versa). Same curve and stacking
-apply to `[bt] volume` on the BT sink.
+- **Runtime loudness = the Windows mixer.** Persistent, per-endpoint,
+  haptics-safe. The daemon's 2 s heartbeat carries PATH BITS ONLY — any
+  volume byte there stomps the mixer setting seconds after you release
+  the slider ("loud while dragging, quiet after" was exactly this race).
+- **`[usb] volume` = engage-time default only** (pad connect / jack
+  edges), percent through a perceptual curve `byte = 127*cbrt(pct/100)`
+  (50 → 101, 100 → 127 = register max = mixer 100%). The raw register is
+  cube-law in perceived loudness: byte 50/100 ≈ 10% — do not confuse the
+  scales. `curve = "linear"` opts into raw-byte semantics.
 
 The routing loop re-reads the config every 2 s heartbeat, so edits apply
-live — no daemon or game restart. Default 100.
+live — no daemon or game restart.
 
 ## 7. Verification
 

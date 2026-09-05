@@ -411,15 +411,15 @@ fn usb_routing_loop(path: &str, rx: std::sync::mpsc::Receiver<bool>, cfg_path: s
                 while let Ok(j) = rx.try_recv() {
                     edge = Some(j);
                 }
-                let vol = usb_vol(&cfg_path);
                 if let Some(j) = edge {
                     jack = j;
+                    let vol = usb_vol(&cfg_path);
                     if f.write_all(&mdrv_ds::jack::usb_engage_report(jack, vol)).is_err() {
                         break;
                     }
                     continue;
                 }
-                let report = mdrv_ds::jack::usb_reassert_report(jack, vol);
+                let report = mdrv_ds::jack::usb_reassert_report(jack);
                 if f.write_all(&report).is_err() {
                     break;
                 }

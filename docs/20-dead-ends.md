@@ -81,6 +81,17 @@ Date: 2026-09-05. Do not re-try blind. Companion: [00-overview.md](00-overview.m
     ANSI, string literals broke, whole script unparseable. Keep .ps1
     files pure ASCII.
 
+15. **Volume bytes in the USB heartbeat** — the pad's FL/FR amp register
+    is SHARED with the Windows mixer (UAC feature unit maps onto it).
+    Re-asserting `[usb] volume` every 2 s stomped the user's mixer
+    setting right after they set it: "loud while dragging the slider,
+    quiet again after." Symptom signature of a two-writer race over one
+    register. Fix: heartbeat carries path bits only; the mixer owns
+    runtime loudness, `[usb] volume` is an engage-time default. Also:
+    the register is cube-law in perceived loudness (byte 50/100 ≈ 10%),
+    so percent must map through `127*cbrt(pct/100)` — a linear byte is
+    NOT half loudness.
+
 ## Confirmed-good (for contrast)
 
 - Exact-size `write()` reports + CRC + recovery bursts + 0xFE control

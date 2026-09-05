@@ -128,13 +128,14 @@ pub enum VolumeCurve {
 }
 
 /// Map a user-facing volume percent to the amp byte under a curve.
-/// Perceptual: byte = 100 * cbrt(pct/100) — 50 -> 79, 25 -> 63, 100 -> 100.
+/// Perceptual: byte = round(127 * cbrt(pct/100)) — 50 -> 101, 25 -> 80,
+/// 100 -> 127 (the register's true max, matching mixer 100%).
 pub fn vol_byte(pct: u8, curve: VolumeCurve) -> u8 {
     match curve {
         VolumeCurve::Linear => pct.min(0x7F),
         VolumeCurve::Perceptual => {
             let p = f64::from(pct.min(100)) / 100.0;
-            (100.0 * p.cbrt()).round() as u8
+            (127.0 * p.cbrt()).round() as u8
         }
     }
 }
@@ -277,11 +278,11 @@ mod tests {
     #[test]
     fn vol_byte_perceptual() {
         assert_eq!(vol_byte(0, VolumeCurve::Perceptual), 0);
-        assert_eq!(vol_byte(100, VolumeCurve::Perceptual), 100);
-        assert_eq!(vol_byte(50, VolumeCurve::Perceptual), 79);
-        assert_eq!(vol_byte(25, VolumeCurve::Perceptual), 63);
-        assert_eq!(vol_byte(75, VolumeCurve::Perceptual), 91);
-        assert_eq!(vol_byte(200, VolumeCurve::Perceptual), 100); // clamped
+        assert_eq!(vol_byte(100, VolumeCurve::Perceptual), 127);
+        assert_eq!(vol_byte(50, VolumeCurve::Perceptual), 101);
+        assert_eq!(vol_byte(25, VolumeCurve::Perceptual), 80);
+        assert_eq!(vol_byte(75, VolumeCurve::Perceptual), 115);
+        assert_eq!(vol_byte(200, VolumeCurve::Perceptual), 127); // clamped
     }
 
     #[test]

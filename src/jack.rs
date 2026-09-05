@@ -123,23 +123,18 @@ pub fn usb_engage_report(jack: bool, vol: u8) -> [u8; 48] {
     r
 }
 
-/// Minimal re-assert heartbeat: only the audio-config bits, so interleaved
-/// game rumble/trigger reports are never stomped. Also serves as the USB
-/// keep-alive (output traffic resets the idle power-off timer).
-pub fn usb_reassert_report(jack: bool, vol: u8) -> [u8; 48] {
-    let vol = vol.min(0x7F);
+/// Minimal re-assert heartbeat: PATH BITS ONLY. The pad's FL/FR amp
+/// register is shared with the Windows mixer (UAC feature unit): any
+/// volume byte here would stomp the user's mixer setting every 2 s
+/// ("loud while dragging the slider, quiet after"). Runtime loudness is
+/// mixer-owned; volumes are only written by the engage report at pad
+/// connect / jack edges. Also serves as the USB keep-alive.
+pub fn usb_reassert_report(jack: bool) -> [u8; 48] {
     let mut r = [0u8; 48];
     r[0] = 0x02;
     let s = &mut r[1..48];
-    if jack {
-        s[0] = 0x80 | 0x10; // audio-ctl + HP volume enable
-        s[4] = vol;
-        s[7] = PATH_JACK | 0x09;
-    } else {
-        s[0] = 0x80 | 0x20; // audio-ctl + speaker volume enable
-        s[5] = vol;
-        s[7] = PATH_SPEAKER | 0x09;
-    }
+    s[0] = 0x80; // audio-ctl enable only (path authority)
+    s[7] = if jack { PATH_JACK | 0x09 } else { PATH_SPEAKER | 0x09 };
     r
 }
 
@@ -194,13 +189,17 @@ mod tests {
 
     #[test]
     fn reassert_minimal() {
-        let jack = usb_reassert_report(true, 60);
-        assert_eq!(jack[1], 0x80 | 0x10);
-        assert_eq!(jack[5], 60);
+        // Path bits ONLY - volume authority never rides the heartbeat or
+        // it stomps the Windows mixer's setting of the shared amp register.
+        let jack = usb_reassert_report(true);
+        assert_eq!(jack[1], 0x80);
+        assert_eq!(jack[1] & 0x30, 0x00, "no volume-enable bits");
         assert_eq!(jack[8] & PATH_MASK, PATH_JACK);
-        let spk = usb_reassert_report(false, 60);
-        assert_eq!(spk[1], 0x80 | 0x20);
-        assert_eq!(spk[6], 60);
+        assert_eq!(jack[5], 0); // state[4] hp vol byte untouched
+        assert_eq!(jack[6], 0); // state[5] spk vol byte untouched
+        let spk = usb_reassert_report(false);
+        assert_eq!(spk[1], 0x80);
+        assert_eq!(spk[1] & 0x30, 0x00, "no volume-enable bits");
         assert_eq!(spk[8] & PATH_MASK, PATH_SPEAKER);
     }
 
