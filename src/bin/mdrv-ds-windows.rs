@@ -416,7 +416,9 @@ fn monitor() -> i32 {
     };
     let mut buf = [0u8; 128];
     let mut last = Instant::now() - Duration::from_secs(1);
-    let norm = |v: u8| (v as f64 - 128.0) / 128.0;
+    // Symmetric scale: byte 0 -> -1.00 and 255 -> +1.00 (the asymmetric
+    // (v-128)/128 can only ever show +0.99 on positive extremes).
+    let norm = |v: u8| (v as f64 - 127.5) / 127.5;
     loop {
         match file.read(&mut buf) {
             Ok(0) => continue,

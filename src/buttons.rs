@@ -260,7 +260,8 @@ pub fn dump(buf: &[u8], shape: Shape) -> String {
         Shape::Usb => 1,
         Shape::Bt => 2,
     };
-    let norm = |v: u8| (v as f64 - 128.0) / 128.0;
+    // Symmetric scale (0 -> -1.00, 255 -> +1.00); see monitor's note.
+    let norm = |v: u8| (v as f64 - 127.5) / 127.5;
     let (lx, ly, rx, ry) = (
         buf.get(stick_off).copied().unwrap_or(128),
         buf.get(stick_off + 1).copied().unwrap_or(128),
