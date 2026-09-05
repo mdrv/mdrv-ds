@@ -28,6 +28,9 @@ impl PsCfg {
 #[serde(default)]
 pub struct ChordsCfg {
     /// button name -> action string (`shell:<command>` or `mdrv:mouse-toggle`).
+    /// Flattened: the bindings are INLINE keys of the `[chords]` table
+    /// (`touchpad = 'mdrv:mouse-toggle'`), not a nested `map = { .. }`.
+    #[serde(flatten)]
     pub map: std::collections::BTreeMap<String, String>,
 }
 
@@ -329,5 +332,20 @@ mod tests {
         let d: Settings = toml::from_str("").unwrap();
         assert_eq!(d.usb.curve, VolumeCurve::Perceptual);
         assert_eq!(d.bt.curve, VolumeCurve::Perceptual);
+    }
+
+    #[test]
+    fn chords_flatten_inline_keys() {
+        // regression: without #[serde(flatten)] the inline bindings were
+        // silently ignored (unknown fields) and the map defaulted EMPTY —
+        // "chords: 0" with valid-looking configs
+        let s: Settings = toml::from_str(
+            "[chords]\ntouchpad = 'mdrv:mouse-toggle'\nr3 = 'mdrv:mouse-toggle'\n",
+        )
+        .unwrap();
+        assert_eq!(s.chords.map.len(), 2, "inline bindings must be captured");
+        assert_eq!(s.chords.map.get("r3").unwrap(), "mdrv:mouse-toggle");
+        let e: Settings = toml::from_str("").unwrap();
+        assert!(e.chords.map.is_empty());
     }
 }
