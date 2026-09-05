@@ -99,6 +99,13 @@ pub struct BtCfg {
     /// Use 0xFE in the 0x36 control TLV — suppresses the mic uplink and
     /// the per-report echo frames that flood HID readers over BTHENUM.
     pub no_mic: bool,
+    /// Derive REAL haptics from the game's RL/RR channels via process
+    /// loopback of ffxvi.exe (requires the game's quad stream — set the
+    /// 4-channel "CABLE In 16ch" endpoint as the Windows default output
+    /// and launch the game AFTER that). Stereo fallback sends no haptics.
+    pub haptics: bool,
+    /// Haptics PCM gain (1.0 = direct RL/RR average into s8).
+    pub haptic_gain: f32,
 }
 
 impl Default for BtCfg {
@@ -110,6 +117,8 @@ impl Default for BtCfg {
             curve: VolumeCurve::Perceptual,
             bitrate: 160_000,
             no_mic: true,
+            haptics: true,
+            haptic_gain: 1.0,
         }
     }
 }

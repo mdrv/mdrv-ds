@@ -97,7 +97,34 @@ third writer the host cannot intercept — coexistence has not caused
 observed problems, but single-writer discipline is why the daemon skips
 keep-alive while its audio thread streams.
 
-## 6. Hazards, in one list
+## 6. Haptics from the game's quad stream (real, not synthesized)
+
+FF16 on Windows opens its haptics intent as RL/RR channels of a quad
+AudioClient — but only when a ≥4-channel endpoint exists at launch (the
+pad's UAC is USB-only; over BT the game falls back to stereo on the
+default device). The pipeline:
+
+1. **Default endpoint = "CABLE In 16ch"** (the 16-channel render variant
+   VB-CABLE Pack45 installs) before the game launches. The game follows
+   the default device and opens its quad stream there.
+2. **Capture = process loopback of ffxvi.exe** (4 ch requested — extra
+   channels stay silent on narrower sources, no fake upmix). This is
+   device-independent: the virtual cable only exists to make the GAME
+   go quad. The wasapi crate's `include_tree` flag has INVERTED
+   doc-vs-code semantics — `true` is INCLUDE_TARGET_PROCESS_TREE and is
+   required, `false` excludes the target (guaranteed silence).
+3. **Split in the sink**: ch1/2 → resample → Opus (as before); ch3/4
+   averaged to mono and box-averaged per output frame into the 64 s8
+   samples of the 0x36 haptics TLV (~512 input samples → 64 buckets →
+   ~6 kHz haptic rate, mdrv-ds parity). `[bt] haptics = true` (default),
+   `haptic_gain` scales the PCM.
+
+RE Engine opens its AudioClient ONCE per run: endpoint or channel-count
+changes require a game relaunch. Stereo fallback (no 16ch endpoint, or
+game launched before the switch) silently sends zero haptics — the
+daemon waits for ffxvi.exe before streaming when haptics are on.
+
+## 7. Hazards, in one list
 
 - Abrupt 0x36 stop → pad input wedge until power-cycle (PS ~10 s).
   Recovery bursts mandatory; never Ctrl+C a sink.

@@ -27,6 +27,7 @@ fn main() {
         ),
         "calibrate" => calibrate(&args[1..]),
         "bt" => bt_verb(&args[1..]),
+        "loopback-probe" => loopback_probe(&args[1..]),
         "help" | "-h" | "--help" => {
             usage();
             0
@@ -63,6 +64,10 @@ fn usage() {
              native range               guided Sony range calibration (0x82)\n\
              reboot                     reboot the pad (applies pending NVS state)\n\
            selftest                   end-to-end hook verification\n\
+           loopback-probe <pid> [--seconds N] [--channels N]\n\
+                                      per-channel stats of a process's audio\n\
+                                      (WASAPI process loopback; diagnoses\n\
+                                      whether FF16's haptic ch3/4 survive)\n\
          \n\
          config: %USERPROFILE%\\.config\\mdrv-ds\\config.toml (mirrors the Linux layout)"
     );
@@ -73,6 +78,61 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
         .position(|a| a == flag)
         .and_then(|i| args.get(i + 1))
         .cloned()
+}
+
+/// Diagnostics for the BT-haptics source question: capture a process's
+/// audio via WASAPI process loopback and report per-channel energy. If
+/// FF16's quad stream survives (ch3/4 active), haptics can be derived
+/// straight from loopback.
+fn loopback_probe(args: &[String]) -> i32 {
+    let Some(pid) = args.first().and_then(|v| v.parse::<u32>().ok()) else {
+        eprintln!("usage: loopback-probe <pid> [--seconds N] [--channels N]");
+        return 2;
+    };
+    let seconds = flag_value(args, "--seconds").and_then(|v| v.parse().ok()).unwrap_or(15u64);
+    let channels = flag_value(args, "--channels").and_then(|v| v.parse().ok()).unwrap_or(4usize);
+    println!("process loopback: pid {pid}, {seconds} s, requesting {channels} ch @ 48 kHz f32...");
+    let stats = match mdrv_ds::wasapi::probe_process(pid, seconds, channels) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("probe failed: {e}");
+            return 1;
+        }
+    };
+    println!("captured {} frames ({:.1} s of audio)", stats.frames, stats.frames as f64 / 48_000.0);
+    let labels = ["FL", "FR", "RL(haptics)", "RR(haptics)"];
+    let mut any_haptic = false;
+    let mut any_audio = false;
+    for c in 0..stats.channels {
+        let label = labels.get(c).copied().unwrap_or("?");
+        let db = if stats.peak[c] > 0.0 {
+            20.0 * stats.peak[c].log10()
+        } else {
+            f32::NEG_INFINITY
+        };
+        let active_s = stats.active[c] as f64 / 48_000.0;
+        println!(
+            "  ch{} {:<12} peak {:+6.1} dBFS, active {:6.1} s",
+            c + 1,
+            label,
+            db,
+            active_s
+        );
+        if c >= 2 && stats.active[c] > 4800 {
+            any_haptic = true;
+        }
+        if c < 2 && stats.active[c] > 4800 {
+            any_audio = true;
+        }
+    }
+    if any_haptic {
+        println!("VERDICT: QUAD — haptic channels carry audio; process loopback is a viable BT haptics source");
+    } else if any_audio {
+        println!("VERDICT: STEREO — music present, ch3/4 silent (game opened stereo, or loopback folded to the mix)");
+    } else {
+        println!("VERDICT: SILENT — no audio captured from this process");
+    }
+    0
 }
 
 fn resolve_game_dir(explicit: Option<&str>) -> Option<PathBuf> {
@@ -447,30 +507,50 @@ fn daemon() -> i32 {
     if cfg.bt.audio {
         println!("  bt-audio: ENABLED ({} , vol {}, Opus {})", if cfg.bt.jack { "jack" } else { "speaker" }, cfg.bt.volume, cfg.bt.bitrate);
         let cfg_bt = cfg.bt.clone();
-        if let Some((info, _)) = mdrv_ds::bt::find_output_pad() {
-            if mdrv_ds::bt::Transport::from_path(&info.path) != mdrv_ds::bt::Transport::Bt {
-                println!("  bt-audio: WARNING - pad is not on Bluetooth");
-            } else {
-                std::thread::spawn(move || loop {
-                    let mut sc = mdrv_ds::sink::SinkConfig {
-                        jack: true,
-                        hp_volume: 100,
-                        bitrate: 160_000,
-                        seconds: 3600,
-                        no_mic: cfg_bt.no_mic,
-                    };
-                    sc.jack = cfg_bt.jack;
-                    sc.hp_volume = mdrv_ds::config::vol_byte(cfg_bt.volume, cfg_bt.curve);
-                    sc.bitrate = cfg_bt.bitrate;
-                    let Ok(mut w) = mdrv_ds::bt::PadWriter::open(&info.path, info.output_report_len as usize) else {
-                        std::thread::sleep(std::time::Duration::from_secs(5));
-                        continue;
-                    };
-                    let _ = mdrv_ds::sink::run(&mut w, &sc);
-                    std::thread::sleep(std::time::Duration::from_secs(2));
-                });
+        // Retry loop re-checks the transport every cycle so the sink
+        // starts/stops as the pad moves between USB and Bluetooth — the
+        // spawn decision must not be fixed at daemon start.
+        std::thread::spawn(move || loop {
+            let Some((info, transport)) = mdrv_ds::bt::find_output_pad() else {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                continue;
+            };
+            if transport != mdrv_ds::bt::Transport::Bt {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                continue;
             }
-        }
+            let mut sc = mdrv_ds::sink::SinkConfig {
+                jack: true,
+                hp_volume: 100,
+                bitrate: 160_000,
+                seconds: 3600,
+                no_mic: cfg_bt.no_mic,
+                haptics: cfg_bt.haptics,
+                haptic_gain: cfg_bt.haptic_gain,
+            };
+            sc.jack = cfg_bt.jack;
+            sc.hp_volume = mdrv_ds::config::vol_byte(cfg_bt.volume, cfg_bt.curve);
+            sc.bitrate = cfg_bt.bitrate;
+            // With haptics on, wait for the game before streaming: the
+            // quad source only exists while ffxvi.exe runs (RE Engine
+            // opens its AudioClient once per run).
+            let pid = if cfg_bt.haptics {
+                loop {
+                    if let Some(pid) = mdrv_ds::wasapi::find_process_pid("ffxvi.exe") {
+                        break Some(pid);
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+            } else {
+                None
+            };
+            let Ok(mut w) = mdrv_ds::bt::PadWriter::open(&info.path, info.output_report_len as usize) else {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                continue;
+            };
+            let _ = mdrv_ds::sink::run(&mut w, &sc, pid);
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        });
     }
     println!("Ctrl+C stops.");
     let mut engine = engine;
@@ -701,9 +781,25 @@ fn bt_verb(args: &[String]) -> i32 {
                 bitrate: 160_000,
                 seconds: 60,
                 no_mic: false,
+                haptics: false,
+                haptic_gain: 1.0,
             };
             cfg.jack = !args.contains(&"--speaker".to_string());
             cfg.no_mic = args.contains(&"--no-mic".to_string());
+            let game_pid = if args.contains(&"--game".to_string()) {
+                match mdrv_ds::wasapi::find_process_pid("ffxvi.exe") {
+                    Some(pid) => {
+                        println!("game source: ffxvi.exe pid {pid}");
+                        Some(pid)
+                    }
+                    None => {
+                        eprintln!("--game: ffxvi.exe not running; falling back to CABLE");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             if let Some(v) = flag_value(args, "--seconds").and_then(|v| v.parse().ok()) {
                 cfg.seconds = v;
             }
@@ -719,11 +815,11 @@ fn bt_verb(args: &[String]) -> i32 {
                 if cfg.jack { "jack" } else { "speaker" },
                 cfg.seconds
             );
-            match mdrv_ds::sink::run(&mut w, &cfg) {
+            match mdrv_ds::sink::run(&mut w, &cfg, game_pid) {
                 Ok(s) => {
                     println!(
-                        "sink: frames={} silence-frames={} dropped-pairs={}",
-                        s.frames, s.silence_frames, s.dropped_pairs
+                        "sink: frames={} silence-frames={} dropped-pairs={} haptic-frames={}",
+                        s.frames, s.silence_frames, s.dropped_pairs, s.haptic_frames
                     );
                     0
                 }

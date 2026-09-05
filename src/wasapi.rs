@@ -9,7 +9,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use wasapi::{DeviceCollection, Direction, SampleType, ShareMode};
+use wasapi::{DeviceCollection, Direction, SampleType, ShareMode, WaveFormat};
 
 pub struct LoopbackCapture {
     stop: Arc<AtomicBool>,
@@ -144,4 +144,204 @@ fn capture_thread(
     }
     let _ = client.stop_stream();
     Ok(())
+}
+
+/// Per-channel statistics from one process's audio (process loopback).
+pub struct LoopbackStats {
+    pub channels: usize,
+    pub sample_rate: u32,
+    pub frames: u64,
+    /// Peak absolute sample value per channel.
+    pub peak: Vec<f32>,
+    /// Frames per channel where |sample| exceeded -80 dBFS.
+    pub active: Vec<u64>,
+}
+
+/// Capture a process's audio via WASAPI process loopback (virtual
+/// endpoint, independent of any real device) and report per-channel
+/// activity. The caller REQUESTS the format — the engine converts — so
+/// channel count here is what we asked for, and energy in the extra
+/// channels is the signal (e.g. FF16's RL/RR haptic intent at ch3/4).
+pub fn probe_process(pid: u32, seconds: u64, channels: usize) -> Result<LoopbackStats, Box<dyn std::error::Error>> {
+    wasapi::initialize_mta().ok();
+    // NOTE: the crate's `include_tree` docs are INVERTED relative to its
+    // code — false selects EXCLUDE_TARGET_PROCESS_TREE (everything EXCEPT
+    // the target: guaranteed silence). true = INCLUDE_TARGET_PROCESS_TREE
+    // (the process + children), which is what we want.
+    let mut client = wasapi::AudioClient::new_application_loopback_client(pid, true)
+        .map_err(|e| format!("process loopback activation: {e} (pid {pid} alive?)"))?;
+    let fmt = WaveFormat::new(32, 32, &SampleType::Float, 48_000, channels, None);
+    client
+        .initialize_client(&fmt, 0, &Direction::Capture, &ShareMode::Shared, true)
+        .map_err(|e| format!("initialize_client: {e}"))?;
+    let event = client
+        .set_get_eventhandle()
+        .map_err(|e| format!("set_get_eventhandle: {e}"))?;
+    client.start_stream().map_err(|e| format!("start_stream: {e}"))?;
+    let capture = client
+        .get_audiocaptureclient()
+        .map_err(|e| format!("get_audiocaptureclient: {e}"))?;
+    let blockalign = fmt.get_blockalign() as usize;
+    let mut buf = vec![0u8; blockalign * 4800];
+    let mut stats = LoopbackStats {
+        channels: channels as usize,
+        sample_rate: 48_000,
+        frames: 0,
+        peak: vec![0.0; channels as usize],
+        active: vec![0; channels as usize],
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+    while std::time::Instant::now() < deadline {
+        let frames_next = capture.get_next_nbr_frames()?;
+        match frames_next {
+            Some(nf) if nf > 0 => {
+                let need = blockalign * nf as usize;
+                if buf.len() < need {
+                    buf.resize(need, 0);
+                }
+                let (got, flags) = capture
+                    .read_from_device(&mut buf)
+                    .map_err(|e| format!("read_from_device: {e}"))?;
+                let n = got as usize;
+                if n > 0 && !flags.silent {
+                    let bytes = &buf[..n * blockalign];
+                    for frame in bytes.chunks_exact(blockalign) {
+                        stats.frames += 1;
+                        for (c, smp) in frame.chunks_exact(4).enumerate() {
+                            let v = f32::from_le_bytes([smp[0], smp[1], smp[2], smp[3]]).abs();
+                            if v > stats.peak[c] {
+                                stats.peak[c] = v;
+                            }
+                            if v > 1e-4 {
+                                stats.active[c] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                let _ = event.wait_for_event(100);
+            }
+        }
+    }
+    let _ = client.stop_stream();
+    Ok(stats)
+}
+
+/// Continuous process-loopback capture (4 ch f32 interleaved @ 48 kHz):
+/// the game's own render mix, pre-endpoint, independent of the default
+/// device. Channels 3/4 carry FF16's RL/RR haptic intent when the game
+/// opened its quad stream — this is the ONLY real (non-synthesized)
+/// haptics source on Windows Bluetooth.
+pub struct ProcessCapture {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    pub rx: std::sync::mpsc::Receiver<Vec<f32>>,
+    pub sample_rate: u32,
+    pub channels: usize,
+}
+
+impl ProcessCapture {
+    /// Request 4 channels (extra channels stay silent if the source is
+    /// narrower — no fake upmix, so silence in ch3/4 is meaningful).
+    pub fn start(pid: u32, channels: usize) -> std::io::Result<ProcessCapture> {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thr_stop = stop.clone();
+        let handle = std::thread::spawn(move || {
+            if let Err(e) = process_capture_thread(pid, channels, tx, thr_stop) {
+                eprintln!("wasapi: process capture thread error: {e}");
+            }
+        });
+        Ok(ProcessCapture {
+            stop,
+            handle: Some(handle),
+            rx,
+            sample_rate: 48_000,
+            channels,
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for ProcessCapture {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn process_capture_thread(
+    pid: u32,
+    channels: usize,
+    tx: std::sync::mpsc::Sender<Vec<f32>>,
+    stop: Arc<AtomicBool>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    wasapi::initialize_mta().ok();
+    // See probe_process for the crate's inverted include_tree semantics.
+    let mut client = wasapi::AudioClient::new_application_loopback_client(pid, true)
+        .map_err(|e| format!("process loopback activation: {e}"))?;
+    let fmt = WaveFormat::new(32, 32, &SampleType::Float, 48_000, channels, None);
+    client
+        .initialize_client(&fmt, 0, &Direction::Capture, &ShareMode::Shared, true)
+        .map_err(|e| format!("initialize_client: {e}"))?;
+    let event = client
+        .set_get_eventhandle()
+        .map_err(|e| format!("set_get_eventhandle: {e}"))?;
+    client.start_stream().map_err(|e| format!("start_stream: {e}"))?;
+    let capture = client
+        .get_audiocaptureclient()
+        .map_err(|e| format!("get_audiocaptureclient: {e}"))?;
+    let blockalign = fmt.get_blockalign() as usize;
+    let mut buf = vec![0u8; blockalign * 4800];
+    while !stop.load(Ordering::Relaxed) {
+        let frames_next = capture.get_next_nbr_frames()?;
+        match frames_next {
+            Some(nf) if nf > 0 => {
+                let need = blockalign * nf as usize;
+                if buf.len() < need {
+                    buf.resize(need, 0);
+                }
+                let (got, flags) = capture
+                    .read_from_device(&mut buf)
+                    .map_err(|e| format!("read_from_device: {e}"))?;
+                if got > 0 && !flags.silent {
+                    let bytes = &buf[..got as usize * blockalign];
+                    let mut block = Vec::with_capacity(got as usize * channels);
+                    for smp in bytes.chunks_exact(4) {
+                        block.push(f32::from_le_bytes([smp[0], smp[1], smp[2], smp[3]]));
+                    }
+                    if tx.send(block).is_err() {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                let _ = event.wait_for_event(100);
+            }
+        }
+    }
+    let _ = client.stop_stream();
+    Ok(())
+}
+
+/// Find a process id by image name (e.g. "ffxvi.exe") via tasklist.
+pub fn find_process_pid(name: &str) -> Option<u32> {
+    let out = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("IMAGENAME eq {name}"), "/FO", "CSV", "/NH"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split("\",\"").collect();
+        if fields.len() >= 2 && fields[0].trim_matches('"').eq_ignore_ascii_case(name) {
+            return fields[1].parse().ok();
+        }
+    }
+    None
 }

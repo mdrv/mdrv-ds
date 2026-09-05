@@ -19,12 +19,39 @@ pub struct SinkConfig {
     pub seconds: u64,
     /// Use 0xFE in the control TLV (suppress the mic uplink / echo frames).
     pub no_mic: bool,
+    /// Derive haptics from the game process's RL/RR channels (requires
+    /// process-loopback source; stereo fallback sends zero haptics).
+    pub haptics: bool,
+    /// Haptics PCM gain (1.0 = direct RL/RR average).
+    pub haptic_gain: f32,
 }
 
 pub struct SinkStats {
     pub frames: u64,
     pub silence_frames: u64,
     pub dropped_pairs: u64,
+    /// Frames whose haptics TLV carried non-zero samples.
+    pub haptic_frames: u64,
+}
+
+/// Box-average a mono haptics window into the 64 s8 samples of the 0x36
+/// haptics TLV. Buckets are window/64 each (~8 input samples at the
+/// 512-in/480-out cadence -> ~6 kHz haptic rate, mdrv-ds parity).
+pub fn hap_from_window(window: &[f32], gain: f32) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    if window.is_empty() {
+        return out;
+    }
+    let n = window.len();
+    for (i, slot) in out.iter_mut().enumerate() {
+        let lo = n * i / 64;
+        let hi = (n * (i + 1) / 64).max(lo + 1).min(n);
+        let chunk = &window[lo..hi];
+        let mean = chunk.iter().sum::<f32>() / chunk.len() as f32;
+        let v = (mean * gain * 127.0).round().clamp(-128.0, 127.0) as i8;
+        *slot = v as u8;
+    }
+    out
 }
 
 /// Phase-1 test tone (mdrv-ds audio.rs parity): optional session INIT
@@ -128,7 +155,53 @@ pub fn probe(seconds: u64) -> std::io::Result<(u32, u64, u64, f32, f32)> {
     let mean = if samples > 0 { (sum / (samples * 2) as f64) as f32 } else { 0.0 };
     Ok((capture.sample_rate, packets, samples, peak, mean))
 }
-pub fn run(writer: &mut PadWriter, cfg: &SinkConfig) -> std::io::Result<SinkStats> {
+/// Uniform view over the two capture sources (stereo cable / quad
+/// process loopback).
+trait AudioSource {
+    fn sample_rate(&self) -> u32;
+    fn channels(&self) -> usize;
+    fn describe(&self) -> String;
+    fn next_block(&mut self) -> Option<Vec<f32>>;
+    fn stop(&mut self);
+}
+
+impl AudioSource for LoopbackCapture {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+    fn channels(&self) -> usize {
+        2
+    }
+    fn describe(&self) -> String {
+        "CABLE Output endpoint".to_string()
+    }
+    fn next_block(&mut self) -> Option<Vec<f32>> {
+        self.rx.try_recv().ok()
+    }
+    fn stop(&mut self) {
+        LoopbackCapture::stop(self);
+    }
+}
+
+impl AudioSource for crate::wasapi::ProcessCapture {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+    fn channels(&self) -> usize {
+        self.channels
+    }
+    fn describe(&self) -> String {
+        "process loopback".to_string()
+    }
+    fn next_block(&mut self) -> Option<Vec<f32>> {
+        self.rx.try_recv().ok()
+    }
+    fn stop(&mut self) {
+        crate::wasapi::ProcessCapture::stop(self);
+    }
+}
+
+pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> std::io::Result<SinkStats> {
     let frame_bytes = (cfg.bitrate / 800) as usize;
     if frame_bytes > OPUS_BYTES {
         return Err(std::io::Error::new(
@@ -136,14 +209,34 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig) -> std::io::Result<SinkStat
             "bitrate too high for the 0x36 audio slot (max 160000)",
         ));
     }
-    let mut capture = LoopbackCapture::start()?;
+    // Source: process loopback of the game (4 ch — real RL/RR haptics)
+    // when available, else the CABLE Output capture (stereo, no haptics).
+    let quad = match (cfg.haptics, game_pid) {
+        (true, Some(pid)) => {
+            let cap = crate::wasapi::ProcessCapture::start(pid, 4).ok();
+            if cap.is_some() {
+                eprintln!("sink: source = process loopback pid {pid} (4 ch, haptics from RL/RR)");
+            }
+            cap
+        }
+        _ => None,
+    };
+    let mut haptic_frames = 0u64;
+    let (mut capture, mut hap_in, mut hap): (Box<dyn AudioSource>, Vec<f32>, [u8; 64]) =
+        match quad {
+            Some(cap) => (Box::new(cap), Vec::with_capacity(4800), [0u8; 64]),
+            None => (Box::new(LoopbackCapture::start()?), Vec::new(), [0u8; 64]),
+        };
     let mut encoder = OpusEncoder::new(cfg.bitrate).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::Other, "opus encoder init failed")
     })?;
-    let mut resampler = StereoResampler::new(capture.sample_rate, 45_000);
+    let mut resampler = StereoResampler::new(capture.sample_rate(), 45_000);
     println!(
-        "sink: capturing default render endpoint @ {} Hz -> 45 kHz, Opus CBR {} ({} B/frame) -> 0x36",
-        capture.sample_rate, cfg.bitrate, frame_bytes
+        "sink: capturing {} @ {} Hz -> 45 kHz, Opus CBR {} ({} B/frame) -> 0x36",
+        capture.describe(),
+        capture.sample_rate(),
+        cfg.bitrate,
+        frame_bytes
     );
 
     // Volume unlock first (jack stays silent without it on PC-paired pads).
@@ -152,7 +245,6 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig) -> std::io::Result<SinkStat
     writer.write_state(&vol)?;
 
     let state = StateBlock::new();
-    let hap = [0u8; 64];
     let mut opus_frame = vec![0u8; frame_bytes];
     let mut pcm = [0i16; 480 * 2];
     let mut accum: Vec<f32> = Vec::with_capacity(4800 * 2);
@@ -168,20 +260,27 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig) -> std::io::Result<SinkStat
             break;
         }
         // Drain whatever capture produced so far.
-        while let Ok(block) = capture.rx.try_recv() {
-            let pairs = block.len() / 2;
-            for p in 0..pairs {
-                let (l, r) = (block[p * 2], block[p * 2 + 1]);
+        while let Some(block) = capture.next_block() {
+            let ch = capture.channels();
+            for f in 0..block.len() / ch {
+                let (l, r) = (block[f * ch], block[f * ch + 1]);
+                if ch >= 4 {
+                    // RL/RR haptic intent, averaged to mono (Linux parity).
+                    hap_in.push((block[f * ch + 2] + block[f * ch + 3]) * 0.5);
+                }
                 for (ol, or_) in resampler.push(l, r) {
                     accum.push(ol);
                     accum.push(or_);
                 }
             }
         }
-        // Backlog guard: keep at most ~100 ms of resampled audio.
+        // Backlog guard: keep at most ~100 ms of resampled audio / haptics.
         if accum.len() > 9600 {
             dropped_pairs += (accum.len() - 9600) as u64 / 2;
             accum.drain(..accum.len() - 9600);
+        }
+        if hap_in.len() > 4800 {
+            hap_in.drain(..hap_in.len() - 4800);
         }
         let have_real = accum.len() >= 960;
         if have_real {
@@ -192,9 +291,17 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig) -> std::io::Result<SinkStat
                 }
             }
             accum.drain(..960);
+            if !hap_in.is_empty() {
+                hap = hap_from_window(&hap_in, cfg.haptic_gain);
+                if hap.iter().any(|&v| v != 0) {
+                    haptic_frames += 1;
+                }
+                hap_in.clear();
+            }
         } else {
             silence_frames += 1;
             pcm.fill(0);
+            hap = [0u8; 64];
         }
         let Some(n) = encoder.encode(&pcm, &mut opus_frame) else {
             return Err(std::io::Error::new(std::io::ErrorKind::Other, "opus encode failed"));
@@ -239,5 +346,43 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig) -> std::io::Result<SinkStat
         frames,
         silence_frames,
         dropped_pairs,
+        haptic_frames,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn haptics_window_maps_to_64_buckets() {
+        // 512-sample window (48k input per 480-sample output frame):
+        // constant 1.0 * gain 1.0 -> all buckets max out at 127.
+        let w = vec![1.0f32; 512];
+        let h = hap_from_window(&w, 1.0);
+        assert!(h.iter().all(|&v| v == 127));
+        // half amplitude -> 64ish
+        let w = vec![0.5f32; 512];
+        let h = hap_from_window(&w, 1.0);
+        assert!(h.iter().all(|&v| (v as i8).abs() == 64));
+        // alternating sign -> averages near zero
+        let w: Vec<f32> = (0..512).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let h = hap_from_window(&w, 1.0);
+        assert!(h.iter().all(|&v| (v as i8).abs() <= 1));
+        // gain scales and clamps
+        let w = vec![0.9f32; 512];
+        let h = hap_from_window(&w, 2.0);
+        assert!(h.iter().all(|&v| v == 127));
+        // empty window -> zeros
+        assert!(hap_from_window(&[], 1.0).iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn haptics_sparse_window_covers_all_buckets() {
+        // window shorter than 64 still fills every bucket
+        let w = vec![0.25f32; 10];
+        let h = hap_from_window(&w, 1.0);
+        assert_eq!(h.len(), 64);
+        assert!(h.iter().all(|&v| (v as i8).abs() == 32));
+    }
 }
