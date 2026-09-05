@@ -25,9 +25,10 @@ Deployed and verified end-to-end:
    in `ffxvi.exe`; stick dead zone (`[input]`), PS-led chord masking
    (`[chords]`, Linux-parity semantics), PS swallow, and BT inter-frame
    neutralization. Selftest-verifiable without launching the game.
-2. **Daemon** (`mdrv-ds-windows daemon`): chords (touchpad-as-mouse via
-   SendInput, shell actions), transport-aware keep-alive, optional
-   continuous BT audio sink.
+2. **Daemon** (`mdrv-ds-windows daemon`): chords (touchpad-as-mouse with
+   laptop-style relative movement, tap-to-click, drag and long-press /
+   PS+press right click via SendInput), transport-aware keep-alive,
+   optional continuous BT audio sink, USB jack routing.
 3. **Native-BT audio** (`bt audio` / `[bt] audio = true`): WASAPI capture
    from VB-CABLE's **CABLE Output** endpoint → resample 45 kHz → Opus CBR
    160k → paced 0x36 reports → pad speaker/jack over BTHENUM. FF16 music,

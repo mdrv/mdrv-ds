@@ -122,6 +122,15 @@ Date: 2026-09-05. Do not re-try blind. Companion: [00-overview.md](00-overview.m
     relaunch the game (AudioClient is one-shot). `devices` verb prints
     the live mix channel counts.
 
+20. **Gesture thresholds vs accumulated path length** — a long-press
+    right click kept turning into a drag because the "did the finger
+    move" check summed |delta| over the WHOLE touch: sensor noise while
+    holding still accumulates and crosses any threshold given time.
+    Threshold decisions during a press must use displacement FROM THE
+    PRESS POSITION (Euclidean, re-anchored at press start), not path
+    length. Same discipline as jack-detect debouncing: pick the right
+    metric or the gesture lies.
+
 ## Confirmed-good (for contrast)
 
 - Exact-size `write()` reports + CRC + recovery bursts + 0xFE control

@@ -28,7 +28,7 @@ Engineering docs live in [docs/](docs/) (Linux-repo style):
 | Factory-value backup / restore + native 0x82 recalibration         | working  |
 | PS-led chords (`[chords]`), masked from the game (shim)            | working  |
 | PS swallow mode (`[ps] mode = 'swallow'`)                          | working  |
-| Touchpad-as-mouse daemon + `mdrv:mouse-toggle` chord               | working  |
+| Touchpad-as-mouse: relative mode + clicks (daemon)                | working  |
 | USB 3.5 mm jack routing (auto/forced, volume, mixer ownership)     | working  |
 | Bluetooth speaker/jack audio (music) with live volume/route tuning | working  |
 | **Bluetooth REAL haptics from the game's quad stream (RL/RR)**     | working  |
@@ -99,7 +99,14 @@ curve = 1.0
 # block = [741, 826, 738, 853, 3342, 3315, 3279, 3326, 2031, 2079, 1978, 2012]
 
 [daemon]
-margin = 24              # touchpad mouse active-area margin (pad pixels)
+margin = 24              # touchpad mouse active-area margin (absolute mode)
+# Touchpad gestures (touch_mode = 'relative', the default):
+#   slide = move cursor   tap / short press = left click
+#   press + move = drag   long press (or PS + press) = right click
+touch_mode = 'relative'  # or 'absolute' (pad surface maps 1:1 to desktop)
+touch_sens = 1.5         # relative gain (pad pixels -> cursor pixels)
+tap_ms = 200             # max tap duration
+long_ms = 450            # press duration that becomes a right click
 
 [usb]
 # USB transport: FF16's native UAC quad stream carries music + haptics;
@@ -222,10 +229,23 @@ same thing).
 
 ```powershell
 .\mdrv-ds-windows.ps1 daemon-start        # resident; chords + touchpad mouse
-.\mdrv-ds-windows.ps1 mouse toggle        # or bind touchpad = 'mdrv:mouse-toggle'
+.\mdrv-ds-windows.ps1 mouse toggle        # or bind r3 = 'mdrv:mouse-toggle'
 .\mdrv-ds-windows.ps1 buttons             # verify the button map live
 .\mdrv-ds-windows.ps1 daemon-stop
 ```
+
+Touchpad gestures (mouse mode on, `touch_mode = 'relative'` default):
+
+| Gesture                          | Action                                    |
+| -------------------------------- | ----------------------------------------- |
+| slide finger                     | move cursor (relative, sub-pixel smooth)  |
+| quick surface tap / short press  | left click (taps emit individually)       |
+| physical press + move            | drag (left button held)                   |
+| physical press held ~450 ms      | right click                               |
+| **PS + press**                   | right click (one per press)               |
+
+Keep `PS+touchpad` unbound in `[chords]` — it collides with the
+PS+press right click; `PS+R3` is the mouse-mode toggle.
 
 The daemon reads the pad's reports concurrently with FF16 (HID broadcasts
 to all open handles) and runs the **keep-alive writer**: a zero-flag 0x02
@@ -237,7 +257,8 @@ down after a few minutes and input reads block — `monitor`/`buttons`/
 chord-involved buttons from the game's copy until PS is released
 (mdrv-ds swallow semantics), so PS+R3 mid-fight never toggles lock-on.
 `l2`/`r2` chords fire past ~25% press (0x40) with 0x30 release hysteresis,
-same thresholds as the Linux proxy.
+same thresholds as the Linux proxy. While PS is held, the touch engine is
+inert for movement (chords own the pad; no cursor wiggling mid-chord).
 
 ## Build & run
 
