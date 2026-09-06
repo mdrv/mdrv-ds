@@ -142,6 +142,38 @@ extern "system" {
     /// Detach the calling process from its console (closes the window a
     /// scheduled task would otherwise keep open).
     pub fn FreeConsole() -> i32;
+    pub fn GetLocalTime(system_time: *mut SystemTime);
+}
+
+/// Windows LOCALTIME structure (field order per winbase.h).
+#[repr(C)]
+pub struct SystemTime {
+    pub year: u16,
+    pub month: u16,
+    pub day_of_week: u16,
+    pub day: u16,
+    pub hour: u16,
+    pub minute: u16,
+    pub second: u16,
+    pub milliseconds: u16,
+}
+
+/// Local time as HH:MM:SS for log lines.
+pub fn local_hms() -> String {
+    unsafe {
+        let mut st = SystemTime {
+            year: 0,
+            month: 0,
+            day_of_week: 0,
+            day: 0,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            milliseconds: 0,
+        };
+        GetLocalTime(&mut st);
+        format!("{:02}:{:02}:{:02}", st.hour, st.minute, st.second)
+    }
 }
 
 pub fn wide0(s: &str) -> Vec<u16> {

@@ -252,8 +252,9 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
         (true, Some(pid)) => {
             let cap = crate::wasapi::ProcessCapture::start(pid, 4).ok();
             if cap.is_some() {
-                eprintln!("sink: source = process loopback pid {pid} (4 ch, haptics from RL/RR)");
-            }
+                crate::logln(&format!(
+            "sink: source = process loopback pid {pid} (4 ch, haptics from RL/RR)"
+        ));            }
             cap
         }
         _ => None,
@@ -268,13 +269,13 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
         std::io::Error::new(std::io::ErrorKind::Other, "opus encoder init failed")
     })?;
     let mut resampler = StereoResampler::new(capture.sample_rate(), 45_000);
-    println!(
+    crate::logln(&format!(
         "sink: capturing {} @ {} Hz -> 45 kHz, Opus CBR {} ({} B/frame) -> 0x36",
         capture.describe(),
         capture.sample_rate(),
         cfg.bitrate,
         frame_bytes
-    );
+    ));
 
     // Volume unlock + routing first (jack stays silent without the unlock
     // on PC-paired pads). The route is re-evaluated every frame (Auto
@@ -310,9 +311,9 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
     let mut forward_dead = false;
     if cfg.forward {
         match crate::wasapi::ForwardRender::start(&cfg.forward_device) {
-            Ok(Some(f)) => println!("sink: forward -> {}", f.describe),
+            Ok(Some(f)) => crate::logln(&format!("sink: forward -> {}", f.describe)),
             Ok(None) => {}
-            Err(e) => println!("sink: forward unavailable ({e}) — pad keeps the music"),
+            Err(e) => crate::logln(&format!("sink: forward unavailable ({e}) - pad keeps the music")),
         }
     }
     let mut pcm = [0i16; 480 * 2];
@@ -334,10 +335,10 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
         // the report routing state and whether music forwards off-pad.
         let route_now = cfg.jack_now();
         if route_now != last_route {
-            println!(
+            crate::logln(&format!(
                 "sink: route -> {}",
                 if route_now { "jack" } else { "speaker" }
-            );
+            ));
             vol.audio_route(cur_vol, route_now);
             let _ = writer.write_state(&vol);
             last_route = route_now;
@@ -360,7 +361,7 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
                             }
                             if f.tx.send(stereo).is_err() {
                                 // render thread died: fall back to the pad
-                                println!("sink: forward render died — falling back to pad audio");
+                                crate::logln("sink: forward render died - falling back to pad audio");
                                 forward_dead = true;
                             }
                         }
@@ -385,7 +386,7 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
             }
         };
         if !source_alive {
-            println!("sink: source closed (game process exited?) — ending stream");
+            crate::logln("sink: source closed (game process exited?) - ending stream");
             break;
         }
         // A terminated process's loopback does NOT disconnect — it just
@@ -396,9 +397,9 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
             if pid_check >= 100 {
                 pid_check = 0;
                 if crate::wasapi::find_process_pid("ffxvi.exe") != Some(pid) {
-                    println!(
-                        "sink: game pid {pid} gone or replaced — ending stream for re-target"
-                    );
+                    crate::logln(&format!(
+                        "sink: game pid {pid} gone or replaced - ending stream for re-target"
+                    ));
                     break;
                 }
             }
@@ -504,22 +505,24 @@ mod tests {
 
     #[test]
     fn audio_route_flag_table() {
+        // The PROVEN shape: all volume enables + audio2 ON (the vds
+        // one-sided table left the headphone amp unconfigured on this
+        // firmware); routing comes from the path bits + TLV tag.
         let mut s = bt::StateBlock::new();
         s.audio_route(100, true);
-        assert_eq!(s.0[0] & 0x10, 0x10, "hp enable set on jack");
-        assert_eq!(s.0[0] & 0x20, 0x00, "speaker enable CLEAR on jack");
+        assert_eq!(s.0[0] & 0xF0, 0xF0, "all volume enables set");
         assert_eq!(s.0[7] & 0x30, 0x00, "path bits = jack");
-        assert_eq!(s.0[1] & 0x80, 0x00, "audio2 off on jack");
+        assert_eq!(s.0[1] & 0x80, 0x80, "audio2 on");
+        assert_eq!(s.0[4], 100, "state[4] hp vol");
         let mut s = bt::StateBlock::new();
         s.audio_route(100, false);
-        assert_eq!(s.0[0] & 0x10, 0x00, "hp enable CLEAR on speaker");
-        assert_eq!(s.0[0] & 0x20, 0x20, "speaker enable set");
+        assert_eq!(s.0[0] & 0xF0, 0xF0, "all volume enables set");
+        assert_eq!(s.0[5], 100, "state[5] spk vol");
         assert_eq!(s.0[7] & 0x30, 0x30, "path bits = speaker");
-        assert_eq!(s.0[1] & 0x80, 0x80, "audio2 on for speaker");
+        assert_eq!(s.0[1] & 0x80, 0x80, "audio2 on");
         // neither route claims rumble/trigger authority
         assert_eq!(s.0[0] & 0x0F, 0x00);
     }
-
 
     #[test]
     fn haptics_window_maps_to_64_buckets() {

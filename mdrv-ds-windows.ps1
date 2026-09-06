@@ -29,12 +29,9 @@ if ($Action -eq 'daemon-start') {
     $run = "$env:LOCALAPPDATA\mdrv-ds-windows"
     New-Item -ItemType Directory -Force -Path $run > $null
     Copy-Item $cli "$run\mdrv-ds-daemon.exe" -Force
-    # Intermediate hidden shell so the daemon (with redirected logs) is a
-    # grandchild - launcher-tree kills cannot reach it.
-    Start-Process powershell -WindowStyle Hidden -ArgumentList @(
-        '-NoProfile', '-Command',
-        "& '$run\mdrv-ds-daemon.exe' daemon *> '$run\daemon.log'"
-    )
+    # --detach: the CLI closes its console, re-spawns itself windowless
+    # with output on daemon.log (truncated per run, UTF-8), and exits.
+    & $cli daemon --detach
     "daemon started (from $run - target\release stays unlocked for rebuilds; log: $run\daemon.log)"
     exit 0
 }

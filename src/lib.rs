@@ -13,3 +13,9 @@ pub mod pad;
 pub mod resample;
 pub mod sink;
 pub mod wasapi;
+
+/// Timestamped log line to stdout (the daemon redirects stdout to
+/// daemon.log).
+pub fn logln(s: &str) {
+    println!("[{}] {}", crate::ffi::local_hms(), s);
+}

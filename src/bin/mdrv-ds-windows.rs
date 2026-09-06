@@ -25,11 +25,10 @@ fn main() {
         let run = std::env::var("LOCALAPPDATA").unwrap_or_default();
         let dir = std::path::Path::new(&run).join("mdrv-ds-windows");
         let _ = std::fs::create_dir_all(&dir);
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("daemon.log"))
-            .expect("open daemon.log");
+        // TRUNCATE per run: daemon.log always reflects the CURRENT daemon,
+        // in a single encoding (UTF-8). Mixed UTF-16 redirects from other
+        // launchers previously made the file undecodable.
+        let log = std::fs::File::create(dir.join("daemon.log")).expect("open daemon.log");
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let me = std::env::current_exe().expect("current_exe");
         let child = std::process::Command::new(me)
@@ -727,10 +726,10 @@ fn usb_routing_loop(path: &str, rx: std::sync::mpsc::Receiver<bool>, cfg_path: s
                 let vol = mdrv_ds::config::vol_byte(s.usb.volume, s.usb.curve);
                 if engaged != Some(jack) {
                     engaged = Some(jack);
-                    println!(
+                    mdrv_ds::logln(&format!(
                         "[daemon] usb route -> {} (vol {vol})",
                         if jack { "jack" } else { "speaker" }
-                    );
+                    ));
                     if f.write_all(&mdrv_ds::jack::usb_engage_report(jack, vol))
                         .is_err()
                     {
@@ -845,7 +844,7 @@ fn daemon() -> i32 {
                 continue;
             }
         };
-        println!("[daemon] pad connected: {}", p.path);
+        mdrv_ds::logln(&format!("[daemon] pad connected: {}", p.path));
         let usb = mdrv_ds::bt::Transport::from_path(&p.path) == mdrv_ds::bt::Transport::Usb;
         // USB: the routing thread doubles as the keep-alive (its 2 s
         // re-asserts are output traffic). The pad drops its audio-config
@@ -880,7 +879,7 @@ fn daemon() -> i32 {
                         continue;
                     }
                     if let Some(j) = mdrv_ds::jack::feed_report(&mut latch, &buf[..n], shape, now) {
-                        println!("[daemon] jack: latch -> {j}");
+                        mdrv_ds::logln(&format!("[daemon] jack: latch -> {j}"));
                         mdrv_ds::jack::JACK_STATE.store(j, std::sync::atomic::Ordering::Relaxed);
                         if let Some(tx) = &jack_tx {
                             let _ = tx.send(j);
