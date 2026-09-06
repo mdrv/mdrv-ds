@@ -10,32 +10,32 @@ game byte patches.
 
 Engineering docs live in [docs/](docs/) (Linux-repo style):
 
-| Doc                                          | Topic                                                |
-| -------------------------------------------- | ---------------------------------------------------- |
-| [docs/00-overview.md](docs/00-overview.md)   | Architecture, deployed components, hard rules        |
-| [docs/10-bt-audio-bthenum.md](docs/10-bt-audio-bthenum.md) | Native-BT audio: rate model, session discipline, the 0xFE fix |
+| Doc                                                        | Topic                                                              |
+| ---------------------------------------------------------- | ------------------------------------------------------------------ |
+| [docs/00-overview.md](docs/00-overview.md)                 | Architecture, deployed components, hard rules                      |
+| [docs/10-bt-audio-bthenum.md](docs/10-bt-audio-bthenum.md) | Native-BT audio: rate model, session discipline, the 0xFE fix      |
 | [docs/15-usb-jack-routing.md](docs/15-usb-jack-routing.md) | USB 3.5 mm jack routing: detect bit, engage/re-assert, sticky path |
-| [docs/20-dead-ends.md](docs/20-dead-ends.md) | What failed and why (do not re-try blind)            |
-| [docs/30-shim-and-input.md](docs/30-shim-and-input.md) | FF16 shim: IAT hooking traps, report layouts, selftest |
-| [docs/40-calibration.md](docs/40-calibration.md) | Firmware stick calibration: NVS block, recipes, hardware record |
+| [docs/20-dead-ends.md](docs/20-dead-ends.md)               | What failed and why (do not re-try blind)                          |
+| [docs/30-shim-and-input.md](docs/30-shim-and-input.md)     | FF16 shim: IAT hooking traps, report layouts, selftest             |
+| [docs/40-calibration.md](docs/40-calibration.md)           | Firmware stick calibration: NVS block, recipes, hardware record    |
 
 ## What it does
 
-| Feature                                                            | Status   |
-| ------------------------------------------------------------------ | -------- |
-| Radial inner+outer stick dead zone via in-game shim (USB + BT)     | working  |
-| Firmware-level stick calibration (NVS finetune block 0x80/0x81)    | working  |
-| Factory-value backup / restore + native 0x82 recalibration         | working  |
-| PS-led chords (`[chords]`), masked from the game (shim)            | working  |
-| PS swallow mode (`[ps] mode = 'swallow'`)                          | working  |
-| Touchpad-as-mouse: relative mode + clicks (daemon)                | working  |
-| USB 3.5 mm jack routing (auto/forced, volume, mixer ownership)     | working  |
-| Bluetooth speaker/jack audio (music) with live volume/route tuning | working  |
-| **Bluetooth REAL haptics from the game's quad stream (RL/RR)**     | working  |
-| Audio diagnostics: `devices`, `loopback-probe`, `bt audio probe`   | working  |
+| Feature                                                                  | Status  |
+| ------------------------------------------------------------------------ | ------- |
+| Radial inner+outer stick dead zone via in-game shim (USB + BT)           | working |
+| Firmware-level stick calibration (NVS finetune block 0x80/0x81)          | working |
+| Factory-value backup / restore + native 0x82 recalibration               | working |
+| PS-led chords (`[chords]`), masked from the game (shim)                  | working |
+| PS swallow mode (`[ps] mode = 'swallow'`)                                | working |
+| Touchpad-as-mouse: relative mode + clicks (daemon)                       | working |
+| USB 3.5 mm jack routing (auto/forced, volume, mixer ownership)           | working |
+| Bluetooth speaker/jack audio (music) with live volume/route tuning       | working |
+| **Bluetooth REAL haptics from the game's quad stream (RL/RR)**           | working |
+| Audio diagnostics: `devices`, `loopback-probe`, `bt audio probe`         | working |
 | Live tuning: `monitor` (sticks), `buttons` (buttons + sticks + triggers) | working |
-| Idle keep-alive (zero-flag output every 2 s, pad never sleeps)     | working  |
-| End-to-end hook selftest (no game launch needed)                   | working  |
+| Idle keep-alive (zero-flag output every 2 s, pad never sleeps)           | working |
+| End-to-end hook selftest (no game launch needed)                         | working |
 
 ## Architecture
 
@@ -68,7 +68,7 @@ DualSense (unmodified, unhidden)
 
 ## Config
 
-`%USERPROFILE%\.config\mdrv-ds\config.toml` (mirrors the Linux layout;
+`%APPDATA%\mdrv-ds\config.toml` (Windows Roaming profile;
 the shim also accepts `mdrv-ds.toml` next to the game exe as an override).
 Shim-side keys (`[ps]`/`[chords]`/`[input]`) are read once per game
 launch; daemon-side audio keys (`[usb]`/`[bt]` volume, curve, route,
@@ -76,7 +76,7 @@ haptic_gain) **hot-reload within ~2 s** — just save the file.
 
 ```toml
 [ps]
-mode = 'pass'            # 'swallow' strips the PS bit from the game's reports
+mode = "pass" # 'swallow' strips the PS bit from the game's reports
 
 [chords]
 # Button names: south|cross, east|circle, west|square, north|triangle,
@@ -99,33 +99,33 @@ curve = 1.0
 # block = [741, 826, 738, 853, 3342, 3315, 3279, 3326, 2031, 2079, 1978, 2012]
 
 [daemon]
-margin = 24              # touchpad mouse active-area margin (absolute mode)
+margin = 24 # touchpad mouse active-area margin (absolute mode)
 # Touchpad gestures (touch_mode = 'relative', the default):
 #   slide = move cursor   tap / short press = left click
 #   press + move = drag   long press (or PS + press) = right click
-touch_mode = 'relative'  # or 'absolute' (pad surface maps 1:1 to desktop)
-touch_sens = 1.5         # relative gain (pad pixels -> cursor pixels)
-tap_ms = 200             # max tap duration
-long_ms = 450            # press duration that becomes a right click
+touch_mode = "relative" # or 'absolute' (pad surface maps 1:1 to desktop)
+touch_sens = 1.5 # relative gain (pad pixels -> cursor pixels)
+tap_ms = 200 # max tap duration
+long_ms = 450 # press duration that becomes a right click
 
 [usb]
 # USB transport: FF16's native UAC quad stream carries music + haptics;
 # these shape the audible side only (haptics never pass that amp).
 # RUNTIME loudness = the Windows mixer (persistent, haptics-safe);
 # volume below is only the default written at plug-in moments.
-volume = 100             # percent, perceptual curve: byte = 127*cbrt(p/100)
-curve = 'perceptual'     # or 'linear' (raw byte semantics)
+volume = 100 # percent, perceptual curve: byte = 127*cbrt(p/100)
+curve = "perceptual" # or 'linear' (raw byte semantics)
 # route = 'auto'         # 'auto' (default, follows the 3.5 mm jack) | 'jack' | 'speaker'
 
 [bt]
 # Bluetooth transport: the daemon streams 0x36 reports (music + REAL
 # haptics from the game's RL/RR channels via process loopback).
 audio = true
-volume = 30              # percent, perceptual curve; the ONLY loudness
-                         # knob over BT (no mixer endpoint) — hot-reloads
-route = 'auto'           # follows the 3.5 mm jack | 'jack' | 'speaker' — hot-reloads
-haptics = true           # RL/RR -> 0x36 haptics TLV (needs the quad recipe below)
-haptic_gain = 1.0        # 1.0 = direct RL/RR average = "100%" — hot-reloads
+volume = 30 # percent, perceptual curve; the ONLY loudness
+# knob over BT (no mixer endpoint) — hot-reloads
+route = "auto" # follows the 3.5 mm jack | 'jack' | 'speaker' — hot-reloads
+haptics = true # RL/RR -> 0x36 haptics TLV (needs the quad recipe below)
+haptic_gain = 1.0 # 1.0 = direct RL/RR average = "100%" — hot-reloads
 bitrate = 160000
 ```
 
@@ -140,7 +140,7 @@ rings-mounted story) and gotchas live in
 [docs/40-calibration.md](docs/40-calibration.md).
 
 ```powershell
-.\mdrv-ds-windows.ps1 calibrate dump      # ALWAYS first: backup -> %USERPROFILE%\.config\mdrv-ds\calibration-backup.toml
+.\mdrv-ds-windows.ps1 calibrate dump      # ALWAYS first: backup -> %APPDATA%\mdrv-ds\calibration-backup.toml
 # edit block = [...] in config.toml
 .\mdrv-ds-windows.ps1 calibrate apply     # unlock -> write -> commit (prompts; --yes skips)
 .\mdrv-ds-windows.ps1 calibrate restore   # write the dumped backup back
@@ -202,6 +202,13 @@ independently). All hot-reload.
 .\mdrv-ds-windows.ps1 loopback-probe <pid> --seconds 30 --channels 4
 ```
 
+**Forward to external speakers** (Linux `speaker_output = "forward"`
+parity): set `[bt] forward = true` (+ `forward_device = 'JA11'`, a
+friendly-name substring; empty = Windows default output). While the pad's
+jack is EMPTY the game's music renders to that device and the pad gets a
+silent Opus TLV — haptics keep flowing; plug the jack and music returns
+to the headset. Daemon restart to toggle the feature itself.
+
 **Hazard (learned the hard way):** a 0x36 stream that stops abruptly with
 the audio-sections-enable flag set can wedge the pad's input path (held
 buttons drop in-game) until the pad is power-cycled (hold PS ~10 s, PS to
@@ -236,13 +243,13 @@ same thing).
 
 Touchpad gestures (mouse mode on, `touch_mode = 'relative'` default):
 
-| Gesture                          | Action                                    |
-| -------------------------------- | ----------------------------------------- |
-| slide finger                     | move cursor (relative, sub-pixel smooth)  |
-| quick surface tap / short press  | left click (taps emit individually)       |
-| physical press + move            | drag (left button held)                   |
-| physical press held ~450 ms      | right click                               |
-| **PS + press**                   | right click (one per press)               |
+| Gesture                         | Action                                   |
+| ------------------------------- | ---------------------------------------- |
+| slide finger                    | move cursor (relative, sub-pixel smooth) |
+| quick surface tap / short press | left click (taps emit individually)      |
+| physical press + move           | drag (left button held)                  |
+| physical press held ~450 ms     | right click                              |
+| **PS + press**                  | right click (one per press)              |
 
 Keep `PS+touchpad` unbound in `[chords]` — it collides with the
 PS+press right click; `PS+R3` is the mouse-mode toggle.
@@ -265,8 +272,17 @@ inert for movement (chords own the pad; no cursor wiggling mid-chord).
 ```powershell
 .\mdrv-ds-windows.ps1 build      # cargo build --release + install shim
 .\mdrv-ds-windows.ps1 status
+.\mdrv-ds-windows.ps1 autostart on    # daemon at logon (hidden task, no time cap)
 .\mdrv-ds-windows.ps1 restore    # remove shim (config kept)
 ```
+
+`autostart on` self-deploys the daemon to
+`%LOCALAPPDATA%\mdrv-ds-windows\` and registers a hidden logon scheduled
+task (`mdrv-ds-windows daemon`, no execution-time cap, duplicates
+ignored). The task runs `daemon --detach`: the CLI detaches from its
+console and re-spawns itself windowless with output on
+`daemon.log` — no terminal coupling, closing windows never kills it.
+`autostart off` / `autostart status` manage it.
 
 Install = copy `mdrv_ds.dll` as `mdrv-ds.asi` into the FF16 dir (loaded by
 the Ultimate ASI loader already present for FFXVIFix). No drivers, no
@@ -314,24 +330,24 @@ PS swallow; the daemon and `calibrate` work without any game files.
 
 ## Files
 
-| File                         | Purpose                                             |
-| ---------------------------- | --------------------------------------------------- |
-| `src/asi.rs`                 | DllMain, IAT hooks (read + write), transform tap    |
-| `src/chords.rs`              | PS-led chord engine (fire + mask semantics)         |
-| `src/buttons.rs`             | USB/BT button maps, touch decode, masking helpers   |
-| `src/jack.rs`                | Jack-detect latch, USB routing reports, sticky path |
-| `src/bt.rs`                  | BT dialect: state/report builders, CRC, PadWriter   |
-| `src/sink.rs`                | 0x36 audio sink: sources, resample, haptics TLV     |
-| `src/wasapi.rs`              | WASAPI capture (CABLE endpoint, process loopback)   |
-| `src/resample.rs`, `src/opusenc.rs` | 48k->45k resampler, Opus CBR wrapper         |
-| `src/calibration.rs`         | NVS finetune + native 0x82 calibration protocol     |
-| `src/deadzone.rs`            | Radial inner/outer math + report shape dispatch     |
-| `src/mouse.rs`               | SendInput absolute cursor (virtual desktop)         |
-| `src/pad.rs`                 | SetupDi/HidD pad enumeration (gamepad collection)   |
-| `src/config.rs`              | TOML schema, Linux-parity config resolution         |
-| `src/ffi.rs`                 | Raw Windows FFI (kernel32/setupapi/hid/user32)      |
-| `src/bin/mdrv-ds-windows.rs` | CLI (status/install/daemon/devices/calibrate/bt/..) |
-| `mdrv-ds-windows.ps1`        | PowerShell wrapper (build/daemon-start/..)          |
+| File                                | Purpose                                             |
+| ----------------------------------- | --------------------------------------------------- |
+| `src/asi.rs`                        | DllMain, IAT hooks (read + write), transform tap    |
+| `src/chords.rs`                     | PS-led chord engine (fire + mask semantics)         |
+| `src/buttons.rs`                    | USB/BT button maps, touch decode, masking helpers   |
+| `src/jack.rs`                       | Jack-detect latch, USB routing reports, sticky path |
+| `src/bt.rs`                         | BT dialect: state/report builders, CRC, PadWriter   |
+| `src/sink.rs`                       | 0x36 audio sink: sources, resample, haptics TLV     |
+| `src/wasapi.rs`                     | WASAPI capture (CABLE endpoint, process loopback)   |
+| `src/resample.rs`, `src/opusenc.rs` | 48k->45k resampler, Opus CBR wrapper                |
+| `src/calibration.rs`                | NVS finetune + native 0x82 calibration protocol     |
+| `src/deadzone.rs`                   | Radial inner/outer math + report shape dispatch     |
+| `src/mouse.rs`                      | SendInput absolute cursor (virtual desktop)         |
+| `src/pad.rs`                        | SetupDi/HidD pad enumeration (gamepad collection)   |
+| `src/config.rs`                     | TOML schema, Linux-parity config resolution         |
+| `src/ffi.rs`                        | Raw Windows FFI (kernel32/setupapi/hid/user32)      |
+| `src/bin/mdrv-ds-windows.rs`        | CLI (status/install/daemon/devices/calibrate/bt/..) |
+| `mdrv-ds-windows.ps1`               | PowerShell wrapper (build/daemon-start/..)          |
 
 Daemon log: `%LOCALAPPDATA%\mdrv-ds-windows\daemon.log` (truncated per
 start; jack latch edges, route engages, sink source lines, chord fires).

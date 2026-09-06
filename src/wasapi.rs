@@ -346,6 +346,171 @@ pub fn find_process_pid(name: &str) -> Option<u32> {
     None
 }
 
+// ---- forward render (Linux `speaker_output = "forward"` parity) -----------
+
+/// Plays stereo f32 48 kHz audio on a RENDER endpoint (e.g. a USB DAC).
+/// The BT sink feeds it the game's FL/FR when the pad's speaker would
+/// otherwise be the target (jack empty); the pad then gets a silent
+/// Opus TLV while haptics continue uninterrupted.
+pub struct ForwardRender {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    pub tx: std::sync::mpsc::Sender<Vec<f32>>,
+    pub describe: String,
+}
+
+impl ForwardRender {
+    /// `device_substring`: case-insensitive friendly-name match; empty =
+    /// the default render device. Returns None if no endpoint matches.
+    pub fn start(device_substring: &str) -> std::io::Result<Option<ForwardRender>> {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thr_stop = stop.clone();
+        let want = device_substring.trim().to_ascii_lowercase();
+        let (dtx, drx) = std::sync::mpsc::channel::<Result<String, String>>();
+        let handle = std::thread::spawn(move || {
+            // All WASAPI objects stay inside this thread (they are !Send).
+            if let Err(e) = render_setup_and_loop(&want, rx, thr_stop, &|d| {
+                let _ = dtx.send(Ok(d));
+            }) {
+                let _ = dtx.send(Err(e));
+            }
+        });
+        match drx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(describe)) => Ok(Some(ForwardRender {
+                stop,
+                handle: Some(handle),
+                tx,
+                describe,
+            })),
+            Ok(Err(e)) => Err(std::io::Error::new(std::io::ErrorKind::Other, e)),
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "forward render setup timed out",
+            )),
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for ForwardRender {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn render_setup_and_loop(
+    want: &str,
+    rx: std::sync::mpsc::Receiver<Vec<f32>>,
+    stop: Arc<AtomicBool>,
+    report: &dyn Fn(String),
+) -> Result<(), String> {
+    wasapi::initialize_mta().ok();
+    let collection = DeviceCollection::new(&Direction::Render).map_err(|e| format!("render enum: {e}"))?;
+    let mut device = None;
+    if want.is_empty() {
+        device = Some(
+            wasapi::get_default_device(&Direction::Render).map_err(|e| format!("default render: {e}"))?,
+        );
+    } else {
+        for i in 0..collection.get_nbr_devices().unwrap_or(0) {
+            let d = match collection.get_device_at_index(i) {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            if let Ok(name) = d.get_friendlyname() {
+                if name.to_ascii_lowercase().contains(want) {
+                    device = Some(d);
+                    break;
+                }
+            }
+        }
+    }
+    let device = device.ok_or_else(|| format!("no render endpoint matching '{want}'"))?;
+    let describe = device.get_friendlyname().unwrap_or_else(|_| "?".into());
+    report(describe.clone());
+    let mut client = device.get_iaudioclient().map_err(|e| format!("get_iaudioclient: {e}"))?;
+    let fmt = client.get_mixformat().map_err(|e| format!("mixformat: {e}"))?;
+    let channels = fmt.get_nchannels() as usize;
+    let _rate = fmt.get_samplespersec();
+    if channels < 2 {
+        return Err(format!("render mix is {channels} ch"));
+    }
+    client
+        .initialize_client(&fmt, 0, &Direction::Render, &ShareMode::Shared, true)
+        .map_err(|e| format!("init: {e}"))?;
+    let event = client
+        .set_get_eventhandle()
+        .map_err(|e| format!("event: {e}"))?;
+    struct SendHandle(wasapi::Handle);
+    // The event handle is a kernel HANDLE — valid across threads; the
+    // crate's NonNull wrapper just predates a Send impl.
+    unsafe impl Send for SendHandle {}
+    let event = SendHandle(event);
+    client.start_stream().map_err(|e| format!("start: {e}"))?;
+    let render = client
+        .get_audiorenderclient()
+        .map_err(|e| format!("renderclient: {e}"))?;
+    let blockalign = fmt.get_blockalign() as usize;
+    // ring of pending stereo f32 samples
+    let mut ring: std::collections::VecDeque<f32> = std::collections::VecDeque::new();
+    const RING_CAP: usize = 96_000; // ~1 s of stereo pairs at 48k
+    while !stop.load(Ordering::Relaxed) {
+        // drain everything pending into the ring (drop oldest on overflow)
+        loop {
+            match rx.try_recv() {
+                Ok(block) => {
+                    for v in block {
+                        if ring.len() >= RING_CAP {
+                            ring.pop_front();
+                        }
+                        ring.push_back(v);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let _ = client.stop_stream();
+                    return Ok(());
+                }
+            }
+        }
+        // write as much as the endpoint accepts: pairs -> endpoint channels
+        let avail = client.get_available_space_in_frames().unwrap_or(0) as usize;
+        if avail > 0 {
+            let pairs = ring.len() / 2;
+            let frames = pairs.min(avail);
+            if frames > 0 {
+                let mut buf = vec![0u8; frames * blockalign];
+                for f in 0..frames {
+                    let l = ring.pop_front().unwrap_or(0.0);
+                    let r = ring.pop_front().unwrap_or(0.0);
+                    for c in 0..channels {
+                        let v = if c == 0 {
+                            l
+                        } else if c == 1 {
+                            r
+                        } else {
+                            0.0
+                        };
+                        let b = v.to_le_bytes();
+                        buf[f * blockalign + c * 4..f * blockalign + c * 4 + 4].copy_from_slice(&b);
+                    }
+                }
+                let _ = render.write_to_device(frames, &buf, None);
+            }
+        }
+        let _ = event.0.wait_for_event(50);
+    }
+    let _ = client.stop_stream();
+    Ok(())
+}
+
 /// Render endpoints: (friendly name, is default, mix-format channels,
 /// mix-format rate). The shared-mix channel count decides whether the
 /// game's quad stream survives (channels beyond the mix get folded).

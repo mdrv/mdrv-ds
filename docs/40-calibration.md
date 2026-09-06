@@ -21,12 +21,12 @@ reach 1.0 at less physical travel (outer saturation / dead zone);
 moving it away requires more travel.
 
 **This pad's hardware record** (see also
-`%USERPROFILE%\.config\mdrv-ds\calibration-backup.toml`):
+`%APPDATA%\mdrv-ds\calibration-backup.toml`):
 
-| Block            | Values                                                              |
-| ---------------- | ------------------------------------------------------------------- |
-| stored (dumped)  | `750, 808, 674, 846, 3373, 3357, 3330, 3329, 2031, 2079, 1978, 2012` |
-| ringless raw     | `598, 687, 600, 724, 3488, 3452, 3424, 3472, 2031, 2079, 1978, 2012` |
+| Block           | Values                                                               |
+| --------------- | -------------------------------------------------------------------- |
+| stored (dumped) | `750, 808, 674, 846, 3373, 3357, 3330, 3329, 2031, 2079, 1978, 2012` |
+| ringless raw    | `598, 687, 600, 724, 3488, 3452, 3424, 3472, 2031, 2079, 1978, 2012` |
 
 Centers identical; the stored block was captured **with travel-limiting
 inner rings mounted** — its range is ~90–95% of the ringless mechanical

@@ -21,6 +21,11 @@ if ($Action -eq 'build') {
 
 if ($Action -eq 'daemon-start') {
     if (-not (Test-Path $cli)) { throw "CLI not built: $cli (run: .\mdrv-ds-windows.ps1 build)" }
+    $existing = Get-Process mdrv-ds-daemon -ErrorAction SilentlyContinue
+    if ($existing) {
+        "daemon already running (pid $($existing.Id)) - use daemon-stop first"
+        exit 0
+    }
     $run = "$env:LOCALAPPDATA\mdrv-ds-windows"
     New-Item -ItemType Directory -Force -Path $run > $null
     Copy-Item $cli "$run\mdrv-ds-daemon.exe" -Force
@@ -32,6 +37,15 @@ if ($Action -eq 'daemon-start') {
     )
     "daemon started (from $run - target\release stays unlocked for rebuilds; log: $run\daemon.log)"
     exit 0
+}
+
+if ($Action -eq 'autostart') {
+    # Delegates to the CLI verb (self-deploys the daemon exe + registers
+    # the hidden logon task via schtasks XML).
+    if (-not (Test-Path $cli)) { throw "CLI not built: $cli (run: .\mdrv-ds-windows.ps1 build)" }
+    $mode = if ($Rest) { $Rest[0] } else { 'status' }
+    & $cli autostart $mode
+    exit $LASTEXITCODE
 }
 
 if ($Action -eq 'daemon-stop') {

@@ -137,6 +137,13 @@ extern "system" {
     pub fn HidD_GetFeature(hid_device_object: isize, report_buffer: *mut c_void, report_buffer_len: u32) -> i32;
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    /// Detach the calling process from its console (closes the window a
+    /// scheduled task would otherwise keep open).
+    pub fn FreeConsole() -> i32;
+}
+
 pub fn wide0(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }

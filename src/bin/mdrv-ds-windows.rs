@@ -1,5 +1,6 @@
-use mdrv_ds::{buttons, calibration, chords, config, deadzone, pad};
+use mdrv_ds::{buttons, calibration, chords, config, deadzone, ffi, pad};
 use std::io::Read;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -10,6 +11,38 @@ fn main() {
         return;
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `daemon --detach`: used by the logon scheduled task (and anyone who
+    // wants a background daemon). The parent closes its console (no
+    // terminal coupling, no window), re-spawns itself windowless with
+    // stdout/stderr on the log file, and exits — the daemon survives
+    // terminal closes and outlives every launcher.
+    if args.first().map(String::as_str) == Some("daemon")
+        && args.contains(&"--detach".to_string())
+    {
+        unsafe {
+            ffi::FreeConsole();
+        }
+        let run = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let dir = std::path::Path::new(&run).join("mdrv-ds-windows");
+        let _ = std::fs::create_dir_all(&dir);
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("daemon.log"))
+            .expect("open daemon.log");
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let me = std::env::current_exe().expect("current_exe");
+        let child = std::process::Command::new(me)
+            .arg("daemon")
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone().expect("clone log"))
+            .stderr(log)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn detached daemon");
+        let _ = child.id();
+        return;
+    }
     let cmd = args.first().map(String::as_str).unwrap_or("status");
     let game_dir = flag_value(&args, "--game-dir");
     let exit = match cmd {
@@ -28,6 +61,7 @@ fn main() {
         "calibrate" => calibrate(&args[1..]),
         "bt" => bt_verb(&args[1..]),
         "loopback-probe" => loopback_probe(&args[1..]),
+        "autostart" => autostart_verb(&args[1..]),
         "devices" => match mdrv_ds::wasapi::describe_render_endpoints() {
             Ok(list) => {
                 for (name, is_default, ch, rate) in list {
@@ -82,12 +116,14 @@ fn usage() {
              native range               guided Sony range calibration (0x82)\n\
              reboot                     reboot the pad (applies pending NVS state)\n\
            selftest                   end-to-end hook verification\n\
+           autostart on|off|status    register/remove the daemon at logon\n\
+                                      (scheduled task, hidden, no time cap)\n\
            loopback-probe <pid> [--seconds N] [--channels N]\n\
                                       per-channel stats of a process's audio\n\
                                       (WASAPI process loopback; diagnoses\n\
                                       whether FF16's haptic ch3/4 survive)\n\
          \n\
-         config: %USERPROFILE%\\.config\\mdrv-ds\\config.toml (mirrors the Linux layout)"
+         config: %APPDATA%\\mdrv-ds\\config.toml (Windows Roaming profile)"
     );
 }
 
@@ -96,6 +132,159 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
         .position(|a| a == flag)
         .and_then(|i| args.get(i + 1))
         .cloned()
+}
+
+// ---- logon autostart (scheduled task via schtasks XML) ---------------------
+
+const AUTOSTART_TASK: &str = "mdrv-ds-windows daemon";
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn autostart_xml(exe: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>mdrv-ds-windows daemon (DualSense toolkit for FF16)</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+    <Hidden>true</Hidden>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{exe}</Command>
+      <Arguments>daemon --detach</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#,
+        exe = xml_escape(exe),
+    )
+}
+
+fn schtasks(args: &[&str]) -> (i32, String) {
+    let out = Command::new("schtasks")
+        .args(args)
+        .output()
+        .expect("schtasks spawn");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.code().unwrap_or(-1), text)
+}
+
+fn daemon_deploy_self() -> Result<std::path::PathBuf, String> {
+    let run = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let dir = std::path::Path::new(&run).join("mdrv-ds-windows");
+    let _ = std::fs::create_dir_all(&dir);
+    let deployed = dir.join("mdrv-ds-daemon.exe");
+    let me = std::env::current_exe().unwrap_or(deployed.clone());
+    if me != deployed {
+        std::fs::copy(&me, &deployed).map_err(|e| {
+            format!(
+                "deploying daemon exe failed ({e}) - is the daemon running? daemon-stop first"
+            )
+        })?;
+    }
+    Ok(deployed)
+}
+
+/// `autostart on|off|status`: register/remove a hidden logon scheduled task
+/// running the daemon (with the intermediate-shell log pattern).
+fn autostart_verb(args: &[String]) -> i32 {
+    let mode = args.first().map(String::as_str).unwrap_or("status");
+    if mode == "status" {
+        let (code, _) = schtasks(&["/Query", "/TN", AUTOSTART_TASK]);
+        println!(
+            "autostart: {}",
+            if code == 0 { "registered (logon, hidden)" } else { "not registered" }
+        );
+        return 0;
+    }
+    if mode == "off" {
+        let (code, text) = schtasks(&["/Delete", "/TN", AUTOSTART_TASK, "/F"]);
+        if code == 0 {
+            println!("autostart: removed");
+        } else {
+            println!("autostart: not removed ({})", text.trim());
+        }
+        return 0;
+    }
+    if mode != "on" {
+        eprintln!("usage: autostart on|off|status");
+        return 2;
+    }
+    let running = mdrv_ds::wasapi::find_process_pid("mdrv-ds-daemon.exe");
+    let deployed = match daemon_deploy_self() {
+        Ok(p) => p,
+        Err(_) if running.is_some() => {
+            // daemon holds the exe lock; registering still works
+            std::path::Path::new(&std::env::var("LOCALAPPDATA").unwrap_or_default())
+                .join("mdrv-ds-windows")
+                .join("mdrv-ds-daemon.exe")
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let log = deployed.parent().unwrap().join("daemon.log");
+    let xml = autostart_xml(&deployed.to_string_lossy());
+    let tmp = std::env::temp_dir().join("mdrv-ds-autostart-task.xml");
+    // schtasks demands UTF-16 for task XML (UTF-8 fails with "unable to
+    // switch the encoding"); BOM + LE, declaration must match.
+    let mut xml16: Vec<u8> = vec![0xFF, 0xFE];
+    for u in xml.encode_utf16() {
+        xml16.extend_from_slice(&u.to_le_bytes());
+    }
+    if let Err(e) = std::fs::write(&tmp, xml16) {
+        eprintln!("writing task xml failed: {e}");
+        return 1;
+    }
+    let (code, text) = schtasks(&["/Create", "/TN", AUTOSTART_TASK, "/XML", &tmp.to_string_lossy(), "/F"]);
+    if code != 0 {
+        eprintln!("schtasks failed: {}", text.trim());
+        eprintln!("(if access is denied, run once from an elevated prompt)");
+        return 1;
+    }
+    println!("autostart: registered (logon, hidden; log: {})", log.display());
+    // Convenience: start it now if not already running.
+    if running.is_none() {
+        let _ = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &format!("& '{}' daemon *> '{}'", deployed.display(), log.display()),
+            ])
+            .spawn();
+        println!("daemon started now (subsequent runs at logon)");
+    }
+    0
 }
 
 /// Diagnostics for the BT-haptics source question: capture a process's
@@ -107,8 +296,12 @@ fn loopback_probe(args: &[String]) -> i32 {
         eprintln!("usage: loopback-probe <pid> [--seconds N] [--channels N]");
         return 2;
     };
-    let seconds = flag_value(args, "--seconds").and_then(|v| v.parse().ok()).unwrap_or(15u64);
-    let channels = flag_value(args, "--channels").and_then(|v| v.parse().ok()).unwrap_or(4usize);
+    let seconds = flag_value(args, "--seconds")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(15u64);
+    let channels = flag_value(args, "--channels")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4usize);
     println!("process loopback: pid {pid}, {seconds} s, requesting {channels} ch @ 48 kHz f32...");
     let stats = match mdrv_ds::wasapi::probe_process(pid, seconds, channels) {
         Ok(s) => s,
@@ -117,7 +310,11 @@ fn loopback_probe(args: &[String]) -> i32 {
             return 1;
         }
     };
-    println!("captured {} frames ({:.1} s of audio)", stats.frames, stats.frames as f64 / 48_000.0);
+    println!(
+        "captured {} frames ({:.1} s of audio)",
+        stats.frames,
+        stats.frames as f64 / 48_000.0
+    );
     let labels = ["FL", "FR", "RL(haptics)", "RR(haptics)"];
     let mut any_haptic = false;
     let mut any_audio = false;
@@ -215,7 +412,10 @@ fn status(game_dir: Option<&str>) -> i32 {
         "loader: dinput8.dll (ASI loader) {}",
         present(dir.join("dinput8.dll").as_path())
     );
-    println!("shim:   mdrv-ds.asi {}", present(dir.join("mdrv-ds.asi").as_path()));
+    println!(
+        "shim:   mdrv-ds.asi {}",
+        present(dir.join("mdrv-ds.asi").as_path())
+    );
     let (cfg_path, cfg) = load_settings();
     println!(
         "config: {} (ps={}, chords={}, input inner/outer={:.2}/{:.2})",
@@ -228,7 +428,10 @@ fn status(game_dir: Option<&str>) -> i32 {
     for (k, v) in &cfg.chords.map {
         println!("chord:  PS+{k} -> {v}");
     }
-    println!("mouse:  touchpad-as-mouse {}", if mouse_mode_on() { "on" } else { "off" });
+    println!(
+        "mouse:  touchpad-as-mouse {}",
+        if mouse_mode_on() { "on" } else { "off" }
+    );
     0
 }
 
@@ -239,7 +442,10 @@ fn install(game_dir: Option<&str>) -> i32 {
     };
     let shim = exe_dir().join("mdrv_ds.dll");
     if !shim.exists() {
-        eprintln!("built shim not found: {} (cargo build --release first)", shim.display());
+        eprintln!(
+            "built shim not found: {} (cargo build --release first)",
+            shim.display()
+        );
         return 1;
     }
     let dest = dir.join("mdrv-ds.asi");
@@ -279,7 +485,8 @@ fn restore(game_dir: Option<&str>) -> i32 {
 }
 
 fn mouse_state_path() -> PathBuf {
-    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into());
+    let base = std::env::var("LOCALAPPDATA")
+        .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into());
     Path::new(&base).join("mdrv-ds-windows").join("mouse-mode")
 }
 
@@ -300,7 +507,10 @@ fn write_mouse_mode(on: bool) {
 fn mouse(arg: Option<&str>) -> i32 {
     match arg {
         None | Some("status") => {
-            println!("touchpad-as-mouse: {}", if mouse_mode_on() { "on" } else { "off" });
+            println!(
+                "touchpad-as-mouse: {}",
+                if mouse_mode_on() { "on" } else { "off" }
+            );
             0
         }
         Some("on") => {
@@ -377,7 +587,12 @@ fn buttons_verb(bt_only: bool, keepalive: bool, raw: bool) -> i32 {
                         .map(|b| format!("{b:02x}"))
                         .collect::<Vec<_>>()
                         .join(" ");
-                    println!("[{:?}] {} | {}", shape, head, buttons::dump(&buf[..n], shape));
+                    println!(
+                        "[{:?}] {} | {}",
+                        shape,
+                        head,
+                        buttons::dump(&buf[..n], shape)
+                    );
                 } else {
                     println!("[{:?}] {}", shape, buttons::dump(&buf[..n], shape));
                 }
@@ -423,7 +638,9 @@ fn monitor() -> i32 {
         match file.read(&mut buf) {
             Ok(0) => continue,
             Ok(n) => {
-                let Some(raw) = deadzone::sticks(&buf[..n]) else { continue };
+                let Some(raw) = deadzone::sticks(&buf[..n]) else {
+                    continue;
+                };
                 if last.elapsed() < Duration::from_millis(100) {
                     continue;
                 }
@@ -458,7 +675,10 @@ fn run_action(action: &chords::Action) {
         chords::Action::MouseToggle => {
             let now = !mouse_mode_on();
             write_mouse_mode(now);
-            println!("[daemon] touchpad-as-mouse {}", if now { "on" } else { "off" });
+            println!(
+                "[daemon] touchpad-as-mouse {}",
+                if now { "on" } else { "off" }
+            );
         }
         chords::Action::Shell(cmd) => {
             let _ = Command::new("powershell")
@@ -487,7 +707,11 @@ fn usb_routing_loop(path: &str, rx: std::sync::mpsc::Receiver<bool>, cfg_path: s
     let mut latched = false; // physical jack state
     let mut engaged: Option<bool> = None; // effective route last engaged
     loop {
-        if let Ok(mut f) = std::fs::OpenOptions::new().read(true).write(true).open(path) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+        {
             engaged = None; // force a fresh engage after (re)connect
             loop {
                 std::thread::sleep(Duration::from_secs(2));
@@ -503,8 +727,13 @@ fn usb_routing_loop(path: &str, rx: std::sync::mpsc::Receiver<bool>, cfg_path: s
                 let vol = mdrv_ds::config::vol_byte(s.usb.volume, s.usb.curve);
                 if engaged != Some(jack) {
                     engaged = Some(jack);
-                    println!("[daemon] usb route -> {} (vol {vol})", if jack { "jack" } else { "speaker" });
-                    if f.write_all(&mdrv_ds::jack::usb_engage_report(jack, vol)).is_err() {
+                    println!(
+                        "[daemon] usb route -> {} (vol {vol})",
+                        if jack { "jack" } else { "speaker" }
+                    );
+                    if f.write_all(&mdrv_ds::jack::usb_engage_report(jack, vol))
+                        .is_err()
+                    {
                         break;
                     }
                     continue;
@@ -533,9 +762,21 @@ fn daemon() -> i32 {
         };
         println!("    PS+{} -> {}", c.button.name(), a);
     }
-    println!("  touchpad-as-mouse: {} (toggle via chord or `mouse` verb)", if mouse_mode_on() { "on" } else { "off" });
+    println!(
+        "  touchpad-as-mouse: {} (toggle via chord or `mouse` verb)",
+        if mouse_mode_on() { "on" } else { "off" }
+    );
     if cfg.bt.audio {
-        println!("  bt-audio: ENABLED ({} , vol {}, Opus {})", match cfg.bt.route { mdrv_ds::config::Route::Auto => "auto", mdrv_ds::config::Route::Jack => "jack", mdrv_ds::config::Route::Speaker => "speaker" }, cfg.bt.volume, cfg.bt.bitrate);
+        println!(
+            "  bt-audio: ENABLED ({} , vol {}, Opus {})",
+            match cfg.bt.route {
+                mdrv_ds::config::Route::Auto => "auto",
+                mdrv_ds::config::Route::Jack => "jack",
+                mdrv_ds::config::Route::Speaker => "speaker",
+            },
+            cfg.bt.volume,
+            cfg.bt.bitrate
+        );
         let cfg_bt = cfg.bt.clone();
         let cfg_path_bt = cfg_path.clone();
         // Retry loop re-checks the transport every cycle so the sink
@@ -558,6 +799,8 @@ fn daemon() -> i32 {
                 no_mic: cfg_bt.no_mic,
                 haptics: cfg_bt.haptics,
                 haptic_gain: cfg_bt.haptic_gain,
+                forward: cfg_bt.forward,
+                forward_device: cfg_bt.forward_device.clone(),
                 cfg_path: Some(cfg_path_bt.clone()),
             };
             sc.route = cfg_bt.route;
@@ -576,7 +819,9 @@ fn daemon() -> i32 {
             } else {
                 None
             };
-            let Ok(mut w) = mdrv_ds::bt::PadWriter::open(&info.path, info.output_report_len as usize) else {
+            let Ok(mut w) =
+                mdrv_ds::bt::PadWriter::open(&info.path, info.output_report_len as usize)
+            else {
                 std::thread::sleep(std::time::Duration::from_secs(5));
                 continue;
             };
@@ -651,7 +896,11 @@ fn daemon() -> i32 {
                     if mouse_mode_on() {
                         let ps = buttons::down(&buf[..n], shape, buttons::Btn::Ps);
                         let t0 = buttons::touch0(&buf[..n], shape).and_then(|(t, x, y)| {
-                            if t { Some((x, y)) } else { None }
+                            if t {
+                                Some((x, y))
+                            } else {
+                                None
+                            }
                         });
                         let bd = buttons::down(&buf[..n], shape, buttons::Btn::Touchpad);
                         match cfg.daemon.touch_mode {
@@ -691,15 +940,27 @@ fn bt_verb(args: &[String]) -> i32 {
             return 1;
         }
     };
-    println!("pad: {} [{}] (out {} B)", info.path, transport.name(), info.output_report_len);
+    println!(
+        "pad: {} [{}] (out {} B)",
+        info.path,
+        transport.name(),
+        info.output_report_len
+    );
     let arg = |i: usize| args.get(i).map(String::as_str);
     match sub {
         "info" => {
-            println!("transport: {} (seq 0..15, BT reports CRC-32 seed 0xA2)", transport.name());
+            println!(
+                "transport: {} (seq 0..15, BT reports CRC-32 seed 0xA2)",
+                transport.name()
+            );
             0
         }
         "lightbar" => {
-            let (r, g, b) = match (arg(1).and_then(|v| v.parse().ok()), arg(2).and_then(|v| v.parse().ok()), arg(3).and_then(|v| v.parse().ok())) {
+            let (r, g, b) = match (
+                arg(1).and_then(|v| v.parse().ok()),
+                arg(2).and_then(|v| v.parse().ok()),
+                arg(3).and_then(|v| v.parse().ok()),
+            ) {
                 (Some(r), Some(g), Some(b)) => (r, g, b),
                 _ => {
                     eprintln!("usage: bt lightbar <r> <g> <b>   (0-255)");
@@ -720,7 +981,10 @@ fn bt_verb(args: &[String]) -> i32 {
             }
         }
         "rumble" => {
-            let (l, r) = match (arg(1).and_then(|v| v.parse().ok()), arg(2).and_then(|v| v.parse().ok())) {
+            let (l, r) = match (
+                arg(1).and_then(|v| v.parse().ok()),
+                arg(2).and_then(|v| v.parse().ok()),
+            ) {
                 (Some(l), Some(r)) => (l, r),
                 _ => {
                     eprintln!("usage: bt rumble <left 0-255> <right 0-255>   (300 ms burst)");
@@ -755,7 +1019,10 @@ fn bt_verb(args: &[String]) -> i32 {
                     st.trigger(Some((bt::TRIGGER_OFF, 0, 0)), Some((bt::TRIGGER_OFF, 0, 0)));
                 }
                 Some("resistance") => {
-                    let (start, force) = match (arg(2).and_then(|v| v.parse().ok()), arg(3).and_then(|v| v.parse().ok())) {
+                    let (start, force) = match (
+                        arg(2).and_then(|v| v.parse().ok()),
+                        arg(3).and_then(|v| v.parse().ok()),
+                    ) {
                         (Some(s), Some(f)) => (s, f),
                         _ => {
                             eprintln!("usage: bt trigger resistance <start 0-9> <force 0-8>");
@@ -790,7 +1057,11 @@ fn bt_verb(args: &[String]) -> i32 {
             st.volumes(hp, speaker);
             match w.write_state(&st) {
                 Ok(_) => {
-                    println!("volume unlock sent (hp=0x{:02x}, {})", hp, if speaker { "speaker" } else { "jack" });
+                    println!(
+                        "volume unlock sent (hp=0x{:02x}, {})",
+                        hp,
+                        if speaker { "speaker" } else { "jack" }
+                    );
                     0
                 }
                 Err(e) => {
@@ -811,7 +1082,12 @@ fn bt_verb(args: &[String]) -> i32 {
         },
         "audio" => {
             if args.get(1).map(String::as_str) == Some("probe") {
-                let seconds: u64 = args.iter().position(|a| a == "--seconds").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(5);
+                let seconds: u64 = args
+                    .iter()
+                    .position(|a| a == "--seconds")
+                    .and_then(|i| args.get(i + 1))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(5);
                 return match mdrv_ds::sink::probe(seconds) {
                     Ok((rate, packets, samples, peak, mean)) => {
                         println!(
@@ -834,6 +1110,8 @@ fn bt_verb(args: &[String]) -> i32 {
                 no_mic: false,
                 haptics: false,
                 haptic_gain: 1.0,
+                forward: args.contains(&"--forward".to_string()),
+                forward_device: flag_value(args, "--forward-device").unwrap_or_default(),
                 cfg_path: None,
             };
             cfg.route = if args.contains(&"--speaker".to_string()) {
@@ -863,7 +1141,8 @@ fn bt_verb(args: &[String]) -> i32 {
             }
             if let Some(v) = flag_value(args, "--volume").and_then(|v| v.parse().ok()) {
                 // percent -> amp byte, perceptual (matches the daemon)
-                cfg.hp_volume = mdrv_ds::config::vol_byte(v, mdrv_ds::config::VolumeCurve::Perceptual);
+                cfg.hp_volume =
+                    mdrv_ds::config::vol_byte(v, mdrv_ds::config::VolumeCurve::Perceptual);
             }
             if let Some(v) = flag_value(args, "--bitrate").and_then(|v| v.parse().ok()) {
                 cfg.bitrate = v;
@@ -876,8 +1155,8 @@ fn bt_verb(args: &[String]) -> i32 {
             match mdrv_ds::sink::run(&mut w, &cfg, game_pid) {
                 Ok(s) => {
                     println!(
-                        "sink: frames={} silence-frames={} dropped-pairs={} haptic-frames={}",
-                        s.frames, s.silence_frames, s.dropped_pairs, s.haptic_frames
+                        "sink: frames={} silence-frames={} dropped-pairs={} haptic-frames={} forwarded={}",
+                        s.frames, s.silence_frames, s.dropped_pairs, s.haptic_frames, s.forwarded_frames
                     );
                     0
                 }
@@ -888,13 +1167,33 @@ fn bt_verb(args: &[String]) -> i32 {
             }
         }
         "tone" => {
-            let seconds: u64 = args.iter().position(|a| a == "--seconds").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(10);
+            let seconds: u64 = args
+                .iter()
+                .position(|a| a == "--seconds")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(10);
             let jack = !args.contains(&"--speaker".to_string());
-            let hp: u8 = args.iter().position(|a| a == "--volume").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(0x64);
+            let hp: u8 = args
+                .iter()
+                .position(|a| a == "--volume")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0x64);
             let do_init = !args.contains(&"--no-init".to_string());
             let pitch_comp = !args.contains(&"--no-pitch".to_string());
-            let interval_us: u64 = args.iter().position(|a| a == "--interval-us").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(10_667);
-            let amplitude: i16 = args.iter().position(|a| a == "--amp").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(10000);
+            let interval_us: u64 = args
+                .iter()
+                .position(|a| a == "--interval-us")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(10_667);
+            let amplitude: i16 = args
+                .iter()
+                .position(|a| a == "--amp")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(10000);
             let silence = args.contains(&"--silence".to_string());
             println!(
                 "test tone: 440 Hz ({}), {} µs cadence, via 0x35 ladder reports for {seconds}s -> {}",
@@ -902,7 +1201,17 @@ fn bt_verb(args: &[String]) -> i32 {
                 interval_us,
                 if jack { "jack" } else { "speaker" }
             );
-            match mdrv_ds::sink::tone(&mut w, seconds, jack, hp, do_init, pitch_comp, interval_us, amplitude, silence) {
+            match mdrv_ds::sink::tone(
+                &mut w,
+                seconds,
+                jack,
+                hp,
+                do_init,
+                pitch_comp,
+                interval_us,
+                amplitude,
+                silence,
+            ) {
                 Ok(frames) => {
                     println!("tone: {frames} frames sent");
                     0
@@ -922,7 +1231,13 @@ fn bt_verb(args: &[String]) -> i32 {
                     let _ = w.recover(10);
                     println!(
                         "writes={} errors={} late-frames={} write-us min/avg/p95/max = {}/{}/{}/{}",
-                        s.writes, s.errors, s.late_frames, s.write_us_min, s.write_us_avg, s.write_us_p95, s.write_us_max
+                        s.writes,
+                        s.errors,
+                        s.late_frames,
+                        s.write_us_min,
+                        s.write_us_avg,
+                        s.write_us_p95,
+                        s.write_us_max
                     );
                     0
                 }
@@ -1015,7 +1330,9 @@ fn calibrate(args: &[String]) -> i32 {
         }
         "restore" => {
             let assume_yes = args.contains(&"--yes".to_string());
-            let file = flag_value(args, "--file").map(PathBuf::from).unwrap_or(backup_path);
+            let file = flag_value(args, "--file")
+                .map(PathBuf::from)
+                .unwrap_or(backup_path);
             match calibration::restore_backup(&pad, &file, assume_yes) {
                 Ok(msg) => {
                     println!("{msg}");
@@ -1236,7 +1553,8 @@ fn selftest_child() {
     unsafe {
         mdrv_ds::ffi::LoadLibraryW(mdrv_ds::ffi::wide0("dinput8.dll").as_ptr());
     }
-    let shim_mod = unsafe { mdrv_ds::ffi::GetModuleHandleW(mdrv_ds::ffi::wide0("mdrv-ds.asi").as_ptr()) };
+    let shim_mod =
+        unsafe { mdrv_ds::ffi::GetModuleHandleW(mdrv_ds::ffi::wide0("mdrv-ds.asi").as_ptr()) };
     println!("child: dinput8 loaded, mdrv-ds.asi module = {shim_mod:#x}");
     std::thread::sleep(Duration::from_millis(500));
     let pads = pad::find_pads();
@@ -1264,7 +1582,10 @@ fn selftest_child() {
     let mut buf = [0u8; 128];
     while reads < 300 {
         if Instant::now() > deadline {
-            println!("SELFTEST READS={reads} MISMATCH={mismatch} HOOKCOUNT={} TIMEOUT", hook_count());
+            println!(
+                "SELFTEST READS={reads} MISMATCH={mismatch} HOOKCOUNT={} TIMEOUT",
+                hook_count()
+            );
             print_diag();
             return;
         }

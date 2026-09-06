@@ -28,6 +28,14 @@ pub struct SinkConfig {
     /// `haptic_gain` and route re-apply at each ~2.7 s re-assert.
     /// None = no reload (CLI runs are flag-driven).
     pub cfg_path: Option<std::path::PathBuf>,
+    /// Linux `speaker_output = "forward"` parity: while the jack is
+    /// EMPTY, the game's music renders to an external device (USB DAC /
+    /// desktop speakers) and the pad gets a silent Opus TLV (haptics
+    /// continue); with the jack plugged, music returns to the headset.
+    pub forward: bool,
+    /// Friendly-name substring of the forward render endpoint
+    /// (e.g. "JA11"); empty = default render device.
+    pub forward_device: String,
 }
 
 impl SinkConfig {
@@ -47,6 +55,8 @@ pub struct SinkStats {
     pub dropped_pairs: u64,
     /// Frames whose haptics TLV carried non-zero samples.
     pub haptic_frames: u64,
+    /// Frames forwarded to the external endpoint (pad music silent).
+    pub forwarded_frames: u64,
 }
 
 /// Box-average a mono haptics window into the 64 s8 samples of the 0x36
@@ -285,11 +295,31 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
     };
 
     let mut opus_frame = vec![0u8; frame_bytes];
+    // Pre-encoded silence frame: used while forwarding (pad gets a valid
+    // 0x36 to keep haptics flowing; music plays on the external device).
+    let mut silence_frame = vec![0u8; frame_bytes];
+    {
+        let pcm0 = [0i16; 480 * 2];
+        if let Some(n) = encoder.encode(&pcm0, &mut silence_frame) {
+            if n == frame_bytes {
+                opus_frame.copy_from_slice(&silence_frame);
+            }
+        }
+    }
+    let mut forward: Option<crate::wasapi::ForwardRender> = None;
+    if cfg.forward {
+        match crate::wasapi::ForwardRender::start(&cfg.forward_device) {
+            Ok(Some(f)) => println!("sink: forward -> {}", f.describe),
+            Ok(None) => {}
+            Err(e) => println!("sink: forward unavailable ({e}) — pad keeps the music"),
+        }
+    }
     let mut pcm = [0i16; 480 * 2];
     let mut accum: Vec<f32> = Vec::with_capacity(4800 * 2);
     let mut counter: u8 = 0xFF;
     let mut frames = 0u64;
     let mut silence_frames = 0u64;
+    let mut forwarded_frames = 0u64;
     let mut dropped_pairs = 0u64;
     let mut since_volume = 0u32;
     let deadline = Instant::now() + Duration::from_secs(cfg.seconds);
@@ -298,17 +328,44 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
         if Instant::now() >= deadline {
             break;
         }
+        // Route first (Auto follows the physical jack latch): decides both
+        // the report routing state and whether music forwards off-pad.
+        let route_now = cfg.jack_now();
+        if route_now != last_route {
+            println!(
+                "sink: route -> {}",
+                if route_now { "jack" } else { "speaker" }
+            );
+            vol.audio_route(cur_vol, route_now);
+            let _ = writer.write_state(&vol);
+            last_route = route_now;
+        }
+        let forward_on = forward.is_some() && !route_now;
         // Drain whatever capture produced so far. None = source closed
         // (game exited) — stop the stream so the daemon re-targets.
         let source_alive = loop {
             match capture.next_block() {
                 Some(block) if !block.is_empty() => {
                     let ch = capture.channels();
+                    if forward_on {
+                        if let Some(f) = forward.as_ref() {
+                            // feed the render endpoint the raw 48k stereo
+                            let mut stereo = Vec::with_capacity(block.len() / ch * 2);
+                            for f2 in 0..block.len() / ch {
+                                stereo.push(block[f2 * ch]);
+                                stereo.push(block[f2 * ch + 1]);
+                            }
+                            let _ = f.tx.send(stereo);
+                        }
+                    }
                     for f in 0..block.len() / ch {
                         let (l, r) = (block[f * ch], block[f * ch + 1]);
                         if ch >= 4 {
                             // RL/RR haptic intent, averaged to mono (Linux parity).
                             hap_in.push((block[f * ch + 2] + block[f * ch + 3]) * 0.5);
+                        }
+                        if forward_on {
+                            continue; // music bypasses the pad path
                         }
                         for (ol, or_) in resampler.push(l, r) {
                             accum.push(ol);
@@ -332,15 +389,12 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
         if hap_in.len() > 4800 {
             hap_in.drain(..hap_in.len() - 4800);
         }
-        let have_real = accum.len() >= 960;
-        if have_real {
-            for s in 0..480 {
-                for c in 0..2 {
-                    let v = accum[s * 2 + c].clamp(-1.0, 1.0);
-                    pcm[s * 2 + c] = (v * 32767.0) as i16;
-                }
-            }
-            accum.drain(..960);
+        if forward_on {
+            // Pad music silent (pre-encoded silence frame reused);
+            // haptics keep flowing; music is on the forward endpoint.
+            forwarded_frames += 1;
+            accum.clear();
+            pcm.fill(0);
             if !hap_in.is_empty() {
                 hap = hap_from_window(&hap_in, haptic_gain);
                 if hap.iter().any(|&v| v != 0) {
@@ -348,31 +402,38 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
                 }
                 hap_in.clear();
             }
+            opus_frame.copy_from_slice(&silence_frame);
         } else {
-            silence_frames += 1;
-            pcm.fill(0);
-            hap = [0u8; 64];
-        }
-        let Some(n) = encoder.encode(&pcm, &mut opus_frame) else {
-            return Err(std::io::Error::new(std::io::ErrorKind::Other, "opus encode failed"));
-        };
-        if n != frame_bytes {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("opus CBR violated: {n} != {frame_bytes}"),
-            ));
-        }
-        // Route: Auto follows the physical jack latch; transitions
-        // re-engage the routing state immediately.
-        let route_now = cfg.jack_now();
-        if route_now != last_route {
-            println!(
-                "sink: route -> {}",
-                if route_now { "jack" } else { "speaker" }
-            );
-            vol.audio_route(cur_vol, route_now);
-            let _ = writer.write_state(&vol);
-            last_route = route_now;
+            let have_real = accum.len() >= 960;
+            if have_real {
+                for s in 0..480 {
+                    for c in 0..2 {
+                        let v = accum[s * 2 + c].clamp(-1.0, 1.0);
+                        pcm[s * 2 + c] = (v * 32767.0) as i16;
+                    }
+                }
+                accum.drain(..960);
+                if !hap_in.is_empty() {
+                    hap = hap_from_window(&hap_in, haptic_gain);
+                    if hap.iter().any(|&v| v != 0) {
+                        haptic_frames += 1;
+                    }
+                    hap_in.clear();
+                }
+            } else {
+                silence_frames += 1;
+                pcm.fill(0);
+                hap = [0u8; 64];
+            }
+            let Some(n) = encoder.encode(&pcm, &mut opus_frame) else {
+                return Err(std::io::Error::new(std::io::ErrorKind::Other, "opus encode failed"));
+            };
+            if n != frame_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("opus CBR violated: {n} != {frame_bytes}"),
+                ));
+            }
         }
         let report = bt::audio_report_036_flags(
             writer.seq(),
@@ -411,6 +472,7 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
         silence_frames,
         dropped_pairs,
         haptic_frames,
+        forwarded_frames,
     })
 }
 

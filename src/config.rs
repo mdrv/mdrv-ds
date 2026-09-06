@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
-pub const CONFIG_DIR: &str = ".config\\mdrv-ds";
+pub const CONFIG_DIR: &str = "mdrv-ds";
 pub const CONFIG_FILE_NAME: &str = "config.toml";
 pub const GAME_CONFIG_FILE_NAME: &str = "mdrv-ds.toml";
 
@@ -14,7 +14,9 @@ pub struct PsCfg {
 
 impl Default for PsCfg {
     fn default() -> Self {
-        Self { mode: "pass".into() }
+        Self {
+            mode: "pass".into(),
+        }
     }
 }
 
@@ -148,6 +150,14 @@ pub struct BtCfg {
     pub haptics: bool,
     /// Haptics PCM gain (1.0 = direct RL/RR average into s8).
     pub haptic_gain: f32,
+    /// Forward the game's music to an external render endpoint whenever
+    /// the pad's jack is EMPTY (pad speaker would otherwise play it);
+    /// with the jack plugged, music returns to the headset. Haptics
+    /// always stay on the pad. Daemon restart to toggle.
+    pub forward: bool,
+    /// Friendly-name substring of the forward endpoint (e.g. "JA11");
+    /// empty = Windows default render device.
+    pub forward_device: String,
 }
 
 impl Default for BtCfg {
@@ -161,6 +171,8 @@ impl Default for BtCfg {
             no_mic: true,
             haptics: true,
             haptic_gain: 1.0,
+            forward: false,
+            forward_device: String::new(),
         }
     }
 }
@@ -234,8 +246,8 @@ pub struct Settings {
 impl Settings {
     pub fn load(path: &Path) -> std::io::Result<Settings> {
         let raw = std::fs::read_to_string(path)?;
-        let s: Settings =
-            toml::from_str(&raw).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let s: Settings = toml::from_str(&raw)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         Ok(s)
     }
 
@@ -244,11 +256,14 @@ impl Settings {
     }
 }
 
-/// Primary config root on Windows: %USERPROFILE%\.config\mdrv-ds\config.toml
-/// (mirrors the Linux layout).
+/// Primary config root on Windows: %APPDATA%\mdrv-ds\config.toml.
 pub fn home_config_path() -> PathBuf {
-    let home = std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\Administrator".into());
-    Path::new(&home).join(CONFIG_DIR).join(CONFIG_FILE_NAME)
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| {
+        let home =
+            std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\Administrator".into());
+        format!("{home}\\AppData\\Roaming")
+    });
+    Path::new(&base).join(CONFIG_DIR).join(CONFIG_FILE_NAME)
 }
 
 /// Resolution order for the in-game shim: game-dir mdrv-ds.toml override,
@@ -265,7 +280,7 @@ pub fn resolve_for_shim(exe_dir: &Path) -> (PathBuf, Settings) {
 }
 
 pub const DEFAULT_CONFIG: &str = r#"# mdrv-ds-windows configuration
-# Copy to %USERPROFILE%\.config\mdrv-ds\config.toml
+# Copy to %APPDATA%\mdrv-ds\config.toml
 #
 # Chords: hold PS, press a bound button -> action. The chord button press
 # (and PS, in swallow mode) is masked from the game's report copy until
@@ -366,10 +381,9 @@ mod tests {
         // regression: without #[serde(flatten)] the inline bindings were
         // silently ignored (unknown fields) and the map defaulted EMPTY —
         // "chords: 0" with valid-looking configs
-        let s: Settings = toml::from_str(
-            "[chords]\ntouchpad = 'mdrv:mouse-toggle'\nr3 = 'mdrv:mouse-toggle'\n",
-        )
-        .unwrap();
+        let s: Settings =
+            toml::from_str("[chords]\ntouchpad = 'mdrv:mouse-toggle'\nr3 = 'mdrv:mouse-toggle'\n")
+                .unwrap();
         assert_eq!(s.chords.map.len(), 2, "inline bindings must be captured");
         assert_eq!(s.chords.map.get("r3").unwrap(), "mdrv:mouse-toggle");
         let e: Settings = toml::from_str("").unwrap();

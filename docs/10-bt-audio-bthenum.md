@@ -145,6 +145,15 @@ re-assert checkpoint. Over BT there is no mixer endpoint — `[bt] volume`
 is THE loudness knob (unlike USB, where the Windows mixer owns the
 shared amp register).
 
+**Forward (Linux `speaker_output = "forward"` parity):** `[bt] forward
+= true` + `forward_device` (friendly-name substring, empty = default
+render). While the jack is EMPTY the game's music renders to that
+endpoint (raw 48k stereo shared-mode stream) and the pad's Opus TLV
+carries a pre-encoded silence frame — a valid 0x36 must keep flowing or
+haptics would starve; with the jack plugged the music returns to the
+pad and the forward endpoint goes quiet. Route flip is per-frame;
+starting/stopping the feature needs a daemon restart.
+
 ## 7. Hazards, in one list
 
 - Abrupt 0x36 stop → pad input wedge until power-cycle (PS ~10 s).

@@ -100,7 +100,7 @@ directory offset, the RVA math, and the NtReadFile bypass.
 ## 6. Operational notes
 
 - Config is resolved once per game launch: game-dir `mdrv-ds.toml`
-  override → `%USERPROFILE%\.config\mdrv-ds\config.toml` → defaults.
+  override → `%APPDATA%\mdrv-ds\config.toml` → defaults.
 - Chord semantics are Linux-parity: fire once per PS press cycle; the
   combo button (and PS in swallow mode) is masked until PS release, so
   releases never surface as fresh presses. Analog L2/R2 chords fire past
