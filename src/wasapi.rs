@@ -453,11 +453,25 @@ fn render_setup_and_loop(
     // crate's NonNull wrapper just predates a Send impl.
     unsafe impl Send for SendHandle {}
     let event = SendHandle(event);
-    client.start_stream().map_err(|e| format!("start: {e}"))?;
     let render = client
         .get_audiorenderclient()
         .map_err(|e| format!("renderclient: {e}"))?;
     let blockalign = fmt.get_blockalign() as usize;
+    // Event-driven render REQUIRES a pre-filled buffer before Start —
+    // starting on an empty buffer fails (or never fires the event).
+    let buf_frames = client
+        .get_bufferframecount()
+        .map_err(|e| format!("bufferframecount: {e}"))? as usize;
+    let silence = vec![0u8; buf_frames * blockalign];
+    render
+        .write_to_device(buf_frames, &silence, None)
+        .map_err(|e| format!("pre-fill: {e}"))?;
+    client
+        .start_stream()
+        .map_err(|e| format!("start: {e}"))?;
+    // Report success ONLY after the endpoint is live — the spawner takes
+    // the first channel message as the setup verdict.
+    report(describe.clone());
     // ring of pending stereo f32 samples
     let mut ring: std::collections::VecDeque<f32> = std::collections::VecDeque::new();
     const RING_CAP: usize = 96_000; // ~1 s of stereo pairs at 48k

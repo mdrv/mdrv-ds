@@ -307,6 +307,7 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
         }
     }
     let mut forward: Option<crate::wasapi::ForwardRender> = None;
+    let mut forward_dead = false;
     if cfg.forward {
         match crate::wasapi::ForwardRender::start(&cfg.forward_device) {
             Ok(Some(f)) => println!("sink: forward -> {}", f.describe),
@@ -341,7 +342,8 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
             let _ = writer.write_state(&vol);
             last_route = route_now;
         }
-        let forward_on = forward.is_some() && !route_now;
+        // A dead render thread must fall back to the pad, never eat music.
+        let forward_on = forward.is_some() && !forward_dead && !route_now;
         // Drain whatever capture produced so far. None = source closed
         // (game exited) — stop the stream so the daemon re-targets.
         let source_alive = loop {
@@ -356,7 +358,11 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
                                 stereo.push(block[f2 * ch]);
                                 stereo.push(block[f2 * ch + 1]);
                             }
-                            let _ = f.tx.send(stereo);
+                            if f.tx.send(stereo).is_err() {
+                                // render thread died: fall back to the pad
+                                println!("sink: forward render died — falling back to pad audio");
+                                forward_dead = true;
+                            }
                         }
                     }
                     for f in 0..block.len() / ch {
