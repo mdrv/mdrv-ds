@@ -311,7 +311,13 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
     let mut forward_dead = false;
     if cfg.forward {
         match crate::wasapi::ForwardRender::start(&cfg.forward_device) {
-            Ok(Some(f)) => crate::logln(&format!("sink: forward -> {}", f.describe)),
+            Ok(Some(f)) => {
+                crate::logln(&format!("sink: forward -> {}", f.describe));
+                // keep it alive - the match arm used to log-and-DROP the
+                // render thread, leaving forward=None forever (pad always
+                // played, JA11 always silent)
+                forward = Some(f);
+            }
             Ok(None) => {}
             Err(e) => crate::logln(&format!("sink: forward unavailable ({e}) - pad keeps the music")),
         }
@@ -325,6 +331,26 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
     let mut dropped_pairs = 0u64;
     let mut since_volume = 0u32;
     let mut pid_check = 0u32;
+    let mut status_check = 0u32;
+    // Game-pid liveness runs on a BACKGROUND poller thread: tasklist
+    // costs 200-300 ms, and doing that inline stalled the sink loop
+    // every ~1 s (audible dropouts). The sink only reads the atomic.
+    let live_pid = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
+        game_pid.unwrap_or(0),
+    ));
+    let poll_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let poller = game_pid.map(|_| {
+        let lp = live_pid.clone();
+        let ps = poll_stop.clone();
+        std::thread::spawn(move || loop {
+            if ps.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let pid = crate::wasapi::find_process_pid("ffxvi.exe").unwrap_or(0);
+            lp.store(pid, std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(2000));
+        })
+    });
     let deadline = Instant::now() + Duration::from_secs(cfg.seconds);
     let mut next = Instant::now();
     loop {
@@ -390,15 +416,18 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
             break;
         }
         // A terminated process's loopback does NOT disconnect — it just
-        // delivers silence. Poll the pid (every ~2 s) so a game exit or
-        // relaunch re-targets instead of streaming silence forever.
+        // delivers silence. The background poller tracks the game pid;
+        // a mismatch ends the stream so the daemon re-targets. (This
+        // check is a non-blocking atomic read — the tasklist spawn lives
+        // on the poller thread.)
         if let Some(pid) = game_pid {
             pid_check += 1;
             if pid_check >= 100 {
                 pid_check = 0;
-                if crate::wasapi::find_process_pid("ffxvi.exe") != Some(pid) {
+                let live = live_pid.load(std::sync::atomic::Ordering::Relaxed);
+                if live != pid {
                     crate::logln(&format!(
-                        "sink: game pid {pid} gone or replaced - ending stream for re-target"
+                        "sink: game pid {pid} gone or replaced (now {live}) - ending stream for re-target"
                     ));
                     break;
                 }
@@ -477,6 +506,16 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
             reload(cfg, &mut vol, &mut cur_vol, &mut haptic_gain, last_route);
             writer.write_state(&vol)?;
             since_volume = 0;
+        }
+        status_check += 1;
+        if status_check >= 470 {
+            // ~5 s heartbeat: what the sink believes, for live debugging.
+            status_check = 0;
+            crate::logln(&format!(
+                "sink: hb frames={frames} fwd_on={} route_jack={} fwd_frames={forwarded_frames} hap_frames={haptic_frames} silent={silence_frames}",
+                forward.is_some() && !forward_dead && !route_now,
+                route_now,
+            ));
         }
         next += bt::SEND_INTERVAL;
         let now = Instant::now();

@@ -60,6 +60,7 @@ fn main() {
         "calibrate" => calibrate(&args[1..]),
         "bt" => bt_verb(&args[1..]),
         "loopback-probe" => loopback_probe(&args[1..]),
+        "forward-test" => forward_test(&args[1..]),
         "autostart" => autostart_verb(&args[1..]),
         "devices" => match mdrv_ds::wasapi::describe_render_endpoints() {
             Ok(list) => {
@@ -286,12 +287,66 @@ fn autostart_verb(args: &[String]) -> i32 {
     0
 }
 
+/// Play a 440 Hz test tone through the ForwardRender path (the exact
+/// render code the sink uses) — proves the endpoint independently of
+/// the game/capture side. `forward-test [device-substring] [seconds]`;
+/// no args = the configured [bt] forward_device.
+fn forward_test(args: &[String]) -> i32 {
+    let (device, seconds) = match (args.first(), args.get(1)) {
+        (Some(d), s) => (d.clone(), s.and_then(|v| v.parse().ok()).unwrap_or(10u64)),
+        (None, _) => {
+            let (_, cfg) = load_settings();
+            (cfg.bt.forward_device.clone(), 10)
+        }
+    };
+    let mut fw = match mdrv_ds::wasapi::ForwardRender::start(&device) {
+        Ok(Some(f)) => f,
+        Ok(None) => {
+            eprintln!("no endpoint started");
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("forward render failed: {e}");
+            return 1;
+        }
+    };
+    println!("forward-test: 440 Hz tone -> {} for {seconds} s (listen now)", fw.describe);
+    let mut phase = 0.0f32;
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let mut next = Instant::now();
+    while Instant::now() < deadline {
+        let mut chunk = Vec::with_capacity(480 * 2);
+        for _ in 0..480 {
+            let v = phase.sin() * 0.4;
+            chunk.push(v);
+            chunk.push(v);
+            phase += 2.0 * std::f32::consts::PI * 440.0 / 48000.0;
+            if phase > 2.0 * std::f32::consts::PI * 1000.0 {
+                phase -= 2.0 * std::f32::consts::PI * 1000.0;
+            }
+        }
+        if fw.tx.send(chunk).is_err() {
+            eprintln!("render thread died mid-tone");
+            return 1;
+        }
+        next += Duration::from_millis(10);
+        let now = Instant::now();
+        if next > now {
+            std::thread::sleep(next - now);
+        } else {
+            next = now;
+        }
+    }
+    fw.stop();
+    println!("forward-test: done");
+    0
+}
+
 /// Diagnostics for the BT-haptics source question: capture a process's
 /// audio via WASAPI process loopback and report per-channel energy. If
 /// FF16's quad stream survives (ch3/4 active), haptics can be derived
 /// straight from loopback.
-fn loopback_probe(args: &[String]) -> i32 {
-    let Some(pid) = args.first().and_then(|v| v.parse::<u32>().ok()) else {
+fn loopback_probe(args: &[String]) -> i32 {    let Some(pid) = args.first().and_then(|v| v.parse::<u32>().ok()) else {
         eprintln!("usage: loopback-probe <pid> [--seconds N] [--channels N]");
         return 2;
     };
