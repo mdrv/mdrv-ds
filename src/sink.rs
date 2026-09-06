@@ -322,6 +322,7 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
     let mut forwarded_frames = 0u64;
     let mut dropped_pairs = 0u64;
     let mut since_volume = 0u32;
+    let mut pid_check = 0u32;
     let deadline = Instant::now() + Duration::from_secs(cfg.seconds);
     let mut next = Instant::now();
     loop {
@@ -380,6 +381,21 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
         if !source_alive {
             println!("sink: source closed (game process exited?) — ending stream");
             break;
+        }
+        // A terminated process's loopback does NOT disconnect — it just
+        // delivers silence. Poll the pid (every ~2 s) so a game exit or
+        // relaunch re-targets instead of streaming silence forever.
+        if let Some(pid) = game_pid {
+            pid_check += 1;
+            if pid_check >= 100 {
+                pid_check = 0;
+                if crate::wasapi::find_process_pid("ffxvi.exe") != Some(pid) {
+                    println!(
+                        "sink: game pid {pid} gone or replaced — ending stream for re-target"
+                    );
+                    break;
+                }
+            }
         }
         // Backlog guard: keep at most ~100 ms of resampled audio / haptics.
         if accum.len() > 9600 {

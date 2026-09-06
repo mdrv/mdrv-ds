@@ -128,7 +128,10 @@ daemon waits for ffxvi.exe before streaming when haptics are on.
 process-loopback channel DISCONNECTS — the sink distinguishes
 "Empty" (no packets yet) from "Disconnected" (source dead) and ends its
 stream with the recovery burst, and the daemon loop re-waits for a fresh
-pid. Before that distinction existed, a dead source looked like silence:
+pid. A terminated process's loopback does not ALWAYS disconnect though —
+sometimes it just delivers silent packets — so the sink additionally
+polls the game pid every ~2 s and re-targets when it disappears or
+changes. Before either check existed, a dead source looked like silence:
 the sink streamed quiet 0x36s for its whole hour budget and the new game
 process never got audio.
 
