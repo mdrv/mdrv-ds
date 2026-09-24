@@ -7,9 +7,9 @@ what is disabled on this host, and how to undo it — future agents
 **must know** that Windows Update and VBS are intentionally off here,
 or they will "helpfully" re-enable them.
 
-The tooling lives OUTSIDE the repo at
-`C:\Users\Administrator\Documents\win-gaming-tune\` (`gaming-tune.ps1`,
-its own README, and `gaming-tune-state.json` = the revert snapshot).
+The tooling lives IN THIS REPO at `tools/gaming-tune\` (`gaming-tune.ps1`
++ its README; `gaming-tune-state.json` = the revert snapshot, which is
+machine-local runtime state and gitignored — do not commit it).
 
 ```
 powershell -ExecutionPolicy Bypass -File C:\Users\Administrator\Documents\win-gaming-tune\gaming-tune.ps1 -Action disable  # apply
@@ -101,6 +101,11 @@ Widgets (already off), GameBarPresenceWriter (never ran here).
   monthly cycle), re-run `status` — CBS may have restored task/service
   defaults; re-run `disable` to re-apply (snapshot semantics keep the
   original revert point).
+- **Drift is real even without updates**: observed 2026-09-24 — the
+  update stack opportunistically re-enabled its own `Schedule Scan` /
+  `Schedule Scan Static Task` tasks within hours while everything was
+  disabled. `status` catches exactly this; the workflow is "run status,
+  if it flags items re-run disable". Expect to do this occasionally.
 
 ## 5. Relation to mdrv-ds
 
