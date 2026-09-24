@@ -18,6 +18,7 @@ Engineering docs live in [docs/](docs/) (Linux-repo style):
 | [docs/20-dead-ends.md](docs/20-dead-ends.md)               | What failed and why (do not re-try blind)                          |
 | [docs/30-shim-and-input.md](docs/30-shim-and-input.md)     | FF16 shim: IAT hooking traps, report layouts, selftest             |
 | [docs/40-calibration.md](docs/40-calibration.md)           | Firmware stick calibration: NVS block, recipes, hardware record    |
+| [docs/60-gaming-tune.md](docs/60-gaming-tune.md)           | Host-side background-process tune (update/search/VBS off) - do not revert "helpfully" |
 
 ## What it does
 

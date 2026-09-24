@@ -157,6 +157,19 @@ Date: 2026-09-05. Do not re-try blind. Companion: [00-overview.md](00-overview.m
     store it; and when a feature silently does nothing, print its state
     periodically instead of re-reading the code hoping to spot it.
 
+24. **Protected scheduled tasks (UpdateOrchestrator/WaaSMedic etc.)** —
+    three approaches fail before the working one: (a) the task
+    definitions are SYSTEM-only (`A;;FA;;;SY`, admins read+execute), so
+    `Disable-ScheduledTask` as admin dies with Access Denied; (b) raw
+    TaskCache registry edits (Tree `Index=4`) stick on disk but the
+    running scheduler ignores them - state stays Ready; (c) ownership
+    takeovers invite CBS/servicing to restore ACLs later. The working,
+    tool-free pattern: run the SAME official API as SYSTEM via a
+    throwaway scheduled task (`schtasks /Create /RU SYSTEM` -> run ->
+    delete). No ACL hacking, no cache divergence. Live-tested
+    (disabled 11 protected tasks this way; see
+    [60-gaming-tune.md](60-gaming-tune.md)).
+
 ## Confirmed-good (for contrast)
 
 - Exact-size `write()` reports + CRC + recovery bursts + 0xFE control
