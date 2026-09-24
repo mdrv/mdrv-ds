@@ -191,6 +191,19 @@ Date: 2026-09-05. Do not re-try blind. Companion: [00-overview.md](00-overview.m
     around it. Verify resurrection is actually dead by waiting an idle
     period or forcing one (see [60-gaming-tune.md](60-gaming-tune.md)).
 
+26. **`git add -A` before `.gitignore` existed** — the initial commit
+    (made before the ignore file) captured the entire cargo `target/`
+    tree: 1174 objects, 108.88 MiB pushed to GitHub for a source repo
+    whose real content is ~160 KiB. Fix that worked:
+    `git filter-branch -f --index-filter 'git rm -rq --cached
+    --ignore-unmatch target' --prune-empty -- --all`, then delete
+    `refs/original/*`, `reflog expire --expire=now --all`,
+    `git gc --prune=now --aggressive`, then `push --force`. Local pack
+    went 108.82 MiB -> 162.04 KiB. GitHub's reported repo size lags
+    (their GC is async) but new clones only receive the small pack.
+    Lesson: the FIRST commit must already carry .gitignore, or history
+    rewrites are the only cure.
+
 ## Confirmed-good (for contrast)
 
 - Exact-size `write()` reports + CRC + recovery bursts + 0xFE control
