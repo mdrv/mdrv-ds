@@ -287,8 +287,16 @@ fn process_capture_thread(
     let mut client = wasapi::AudioClient::new_application_loopback_client(pid, true)
         .map_err(|e| format!("process loopback activation: {e}"))?;
     let fmt = WaveFormat::new(32, 32, &SampleType::Float, 48_000, channels, None);
+    // Small explicit capture buffer (the default can add fixed latency to
+    // the forwarded music).
     client
-        .initialize_client(&fmt, 0, &Direction::Capture, &ShareMode::Shared, true)
+        .initialize_client(
+            &fmt,
+            200_000, // 20 ms in 100-ns units
+            &Direction::Capture,
+            &ShareMode::Shared,
+            true,
+        )
         .map_err(|e| format!("initialize_client: {e}"))?;
     let event = client
         .set_get_eventhandle()
