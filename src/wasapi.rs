@@ -558,7 +558,7 @@ fn render_setup_and_loop(
                 }
             }
         }
-        let _ = event.0.wait_for_event(50);
+        let _ = event.0.wait_for_event(5);
     }
     let _ = client.stop_stream();
     Ok(())

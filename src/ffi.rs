@@ -142,6 +142,12 @@ extern "system" {
     pub fn HidD_GetFeature(hid_device_object: isize, report_buffer: *mut c_void, report_buffer_len: u32) -> i32;
 }
 
+#[link(name = "winmm")]
+extern "system" {
+    pub fn timeBeginPeriod(period: u32) -> u32;
+    pub fn timeEndPeriod(period: u32) -> u32;
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     /// Detach the calling process from its console (closes the window a

@@ -914,7 +914,9 @@ fn usb_forward_loop(cfg_bt: mdrv_ds::config::BtCfg, usb_buffer_ms: u32, _cfg_pat
                 mdrv_ds::logln("[usb-forward] game pid gone - engine restart");
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            // 2 ms poll (1 ms timer resolution): the 20 ms capture buffer
+            // must be drained before it overflows
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
         done.store(true, std::sync::atomic::Ordering::Relaxed);
         cap.stop();
@@ -924,6 +926,13 @@ fn usb_forward_loop(cfg_bt: mdrv_ds::config::BtCfg, usb_buffer_ms: u32, _cfg_pat
 }
 
 fn daemon() -> i32 {
+    // 1 ms system timer resolution for the daemon's lifetime: the default
+    // ~15.6 ms granularity makes sleeps overshoot (10 ms -> 15.6 ms),
+    // which starved the forward feed loop (crackles) and jittered the
+    // 0x36 cadence. Standard for audio processes.
+    unsafe {
+        ffi::timeBeginPeriod(1);
+    }
     // Single-instance guard (named mutex = flock equivalent): name-based,
     // so it catches every daemon regardless of which exe path launched it;
     // released automatically on exit or crash.
