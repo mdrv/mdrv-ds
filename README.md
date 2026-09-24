@@ -202,12 +202,35 @@ independently). All hot-reload.
 .\mdrv-ds-windows.ps1 loopback-probe <pid> --seconds 30 --channels 4
 ```
 
-**Forward to external speakers** (Linux `speaker_output = "forward"`
-parity): set `[bt] forward = true` (+ `forward_device = 'JA11'`, a
-friendly-name substring; empty = Windows default output). While the pad's
-jack is EMPTY the game's music renders to that device and the pad gets a
-silent Opus TLV — haptics keep flowing; plug the jack and music returns
-to the headset. Daemon restart to toggle the feature itself.
+**Forward to external speakers/DAC** (Linux `speaker_output = "forward"`
+parity, works on BOTH transports): set `[bt] forward = true` +
+`forward_device` (friendly-name substring, e.g. `'Q15'`; empty = Windows
+default output). While the pad's jack is EMPTY the game's music renders
+to that device and the pad carries only haptics; plug the jack and music
+returns to the headset. Haptics are never affected (separate path on
+both transports). Daemon restart to toggle the feature itself; the
+endpoint buffer is per-transport: `[bt] forward_buffer_ms` and
+`[usb] forward_buffer_ms` (lower = tighter sync, higher crackle risk
+under load; the daemon holds a 1 ms system timer resolution so the
+feed/render loops keep their timing).
+
+**Launch matrix — the game picks its audio endpoint ONCE at launch
+(RE Engine one-shot AudioClient):**
+
+| Pad at FF16 launch | Windows default output must be | Result |
+| --- | --- | --- |
+| USB | "Wireless Controller" (the pad) | native quad: music + haptics on pad (+ forward split) |
+| Bluetooth | "CABLE In 16ch", format 4 ch @ 48000 Hz | BT sink quad: music + haptics via 0x36 (+ forward split) |
+
+Launching with the wrong default = no haptics (USB case) or no audio at
+all (BT case) until relaunch. Mid-game transport switches also require
+a relaunch. The forward path renders the game's ch1/2 to the external
+device via process loopback (20 ms capture buffer, endpoint buffer
+above, feed loop at 2 ms on the 1 ms timer); over USB the pad's music
+amp is muted via the HID bytes while forwarding, and haptics ride the
+native UAC channels untouched. Verify the split any time with
+`loopback-probe <ffxvi-pid>` (ch1/2 music, ch3/4 haptics) and test the
+render path without the game via `forward-test Q15 10`.
 
 **Hazard (learned the hard way):** a 0x36 stream that stops abruptly with
 the audio-sections-enable flag set can wedge the pad's input path (held
@@ -282,7 +305,11 @@ task (`mdrv-ds-windows daemon`, no execution-time cap, duplicates
 ignored). The task runs `daemon --detach`: the CLI detaches from its
 console and re-spawns itself windowless with output on
 `daemon.log` — no terminal coupling, closing windows never kills it.
-`autostart off` / `autostart status` manage it.
+`autostart off` / `autostart status` manage it. The daemon is
+single-instance via a named mutex (`Local\mdrv-ds-windows-daemon`,
+flock equivalent): name-based, catches every launch path, and
+kernel-released on exit or crash — a second instance (or a leftover
+zombie) can never fight the live one for the pad.
 
 Install = copy `mdrv_ds.dll` as `mdrv-ds.asi` into the FF16 dir (loaded by
 the Ultimate ASI loader already present for FFXVIFix). No drivers, no

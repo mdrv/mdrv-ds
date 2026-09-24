@@ -157,6 +157,26 @@ haptics would starve; with the jack plugged the music returns to the
 pad and the forward endpoint goes quiet. Route flip is per-frame;
 starting/stopping the feature needs a daemon restart.
 
+**USB parity:** `usb_forward_loop` mirrors this over USB — game quad
+captured via loopback, ch1/2 rendered to the external endpoint while
+the jack is empty. Two differences: the pad's music muting happens via
+the HID amp bytes (the routing loop forces the volume byte to 0 while
+forwarding — haptics ride the native UAC channels and are untouched),
+and the haptics themselves are native UAC on USB (the ch3/4 capture
+data is discarded).
+
+**Buffers = the fixed delay:** the forward endpoint buffer is
+pre-filled at start and IS the music delay — with buffer duration 0
+some USB DAC drivers hand out ~1 SECOND buffers. `[bt]
+forward_buffer_ms` and `[usb] forward_buffer_ms` (defaults 40/25;
+20-25 tunes tighter at slight crackle risk) set it explicitly; the
+loopback capture uses a 20 ms buffer. The daemon holds
+`timeBeginPeriod(1)` for its lifetime — the default ~15.6 ms Windows
+timer granularity made sleeps overshoot, starving the feed loop
+(crackles) and jittering the 0x36 cadence.
+`forward-test <device> [seconds]` plays a tone through the exact
+render path without the game.
+
 ## 7. Hazards, in one list
 
 - Abrupt 0x36 stop → pad input wedge until power-cycle (PS ~10 s).

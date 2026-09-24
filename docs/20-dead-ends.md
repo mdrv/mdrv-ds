@@ -131,6 +131,32 @@ Date: 2026-09-05. Do not re-try blind. Companion: [00-overview.md](00-overview.m
     length. Same discipline as jack-detect debouncing: pick the right
     metric or the gesture lies.
 
+21. **Windows timer granularity (~15.6 ms)** — `sleep(10 ms)` actually
+    sleeps ~15.6 ms unless the process holds `timeBeginPeriod(1)`. An
+    audio feed loop draining a 20 ms capture buffer every "10 ms"
+    therefore overflowed it every pass: periodic crackles, exactly one
+    per second per the arithmetic. Any loop pacing audio must either
+    hold the 1 ms resolution or tolerate the overshoot by design.
+
+22. **Multiple daemon instances** — two daemons on one pad = interleaved
+    0x36 writers: doubled/echoing audio, colliding keep-alives, flaky
+    input. The strays evaded the old `Get-Process mdrv-ds-daemon` guard
+    because they ran under a different exe name (target-path builds).
+    Fix: a named mutex (`Local\mdrv-ds-windows-daemon`, flock
+    equivalent) — name-based, kernel-released on death — plus killing
+    ALL `mdrv-ds-*` processes when state gets weird. Diagnose by
+    counting processes, not by reading logs (multi-writer logs interleave
+    into garbage).
+
+23. **ForwardRender dropped in a match arm** — `Ok(Some(f)) =>
+    println!(f.describe)` compiled fine and destroyed the render thread
+    at the end of the arm: `forward` stayed None forever, the pad always
+    played, JA11 stayed silent, and NO error existed anywhere. The
+    heartbeat instrumentation (`fwd_on=false` with forward "engaged")
+    exposed it. Lesson: a match arm that binds a resource must use it or
+    store it; and when a feature silently does nothing, print its state
+    periodically instead of re-reading the code hoping to spot it.
+
 ## Confirmed-good (for contrast)
 
 - Exact-size `write()` reports + CRC + recovery bursts + 0xFE control
