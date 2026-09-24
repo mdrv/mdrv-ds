@@ -499,6 +499,7 @@ fn render_setup_and_loop(
     report(describe.clone());
     // ring of pending stereo f32 samples
     let mut ring: std::collections::VecDeque<f32> = std::collections::VecDeque::new();
+    let mut write_errs = 0u32;
     const RING_CAP: usize = 19_200; // ~200 ms of stereo pairs at 48k
     while !stop.load(Ordering::Relaxed) {
         // drain everything pending into the ring (drop oldest on overflow)
@@ -541,7 +542,20 @@ fn render_setup_and_loop(
                         buf[f * blockalign + c * 4..f * blockalign + c * 4 + 4].copy_from_slice(&b);
                     }
                 }
-                let _ = render.write_to_device(frames, &buf, None);
+                // A failing write means the endpoint died (USB DAC unplugged:
+                // Windows mints a NEW endpoint on replug). Exit so the
+                // spawner re-opens against the fresh endpoint - silently
+                // looping here would mute the device forever.
+                if render.write_to_device(frames, &buf, None).is_err() {
+                    write_errs += 1;
+                    if write_errs >= 10 {
+                        crate::logln("forward render: endpoint writes failing - closing for re-open");
+                        let _ = client.stop_stream();
+                        return Ok(());
+                    }
+                } else {
+                    write_errs = 0;
+                }
             }
         }
         let _ = event.0.wait_for_event(50);

@@ -225,6 +225,10 @@ pub struct UsbCfg {
     /// physical 3.5 mm jack. The shim's sticky-path rewrite honors the
     /// same value (game-dir config wins there).
     pub route: Route,
+    /// USB-forward render buffer in milliseconds (the fixed music delay
+    /// on the USB path; the BT path uses [bt] forward_buffer_ms). Lower =
+    /// less delay, higher underrun risk.
+    pub forward_buffer_ms: u32,
 }
 
 impl Default for UsbCfg {
@@ -233,6 +237,7 @@ impl Default for UsbCfg {
             volume: 100,
             curve: VolumeCurve::Perceptual,
             route: Route::Auto,
+            forward_buffer_ms: 25,
         }
     }
 }

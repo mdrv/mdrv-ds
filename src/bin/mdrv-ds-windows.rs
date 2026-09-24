@@ -829,7 +829,7 @@ let mut muted: Option<bool> = None; // forward-mute state last engaged
 /// is empty (jack_plugged() == false); with the jack plugged the pad's
 /// native UAC jack carries the music and the Q15 stays silent. Haptics
 /// (ch3/4) are NEVER touched here — the pad plays them natively via UAC.
-fn usb_forward_loop(cfg_bt: mdrv_ds::config::BtCfg, cfg_path: std::path::PathBuf) {
+fn usb_forward_loop(cfg_bt: mdrv_ds::config::BtCfg, usb_buffer_ms: u32, _cfg_path: std::path::PathBuf) {
     loop {
         // gate on transport: USB only (BT forwarding belongs to the sink)
         match mdrv_ds::bt::find_output_pad() {
@@ -848,12 +848,12 @@ fn usb_forward_loop(cfg_bt: mdrv_ds::config::BtCfg, cfg_path: std::path::PathBuf
         };
         let mut fw = match mdrv_ds::wasapi::ForwardRender::start(
             &cfg_bt.forward_device,
-            cfg_bt.forward_buffer_ms,
+            usb_buffer_ms,
         ) {
             Ok(Some(f)) => {
                 mdrv_ds::logln(&format!(
-                    "[usb-forward] -> {} (buffer {} ms)",
-                    f.describe, cfg_bt.forward_buffer_ms
+                    "[usb-forward] -> {} (buffer {usb_buffer_ms} ms)",
+                    f.describe
                 ));
                 f
             }
@@ -1025,7 +1025,8 @@ fn daemon() -> i32 {
         // sink's forward semantics.
         let cfg_bt = cfg.bt.clone();
         let cfg_path_fwd = cfg_path.clone();
-        std::thread::spawn(move || usb_forward_loop(cfg_bt, cfg_path_fwd));
+        let usb_buf = cfg.usb.forward_buffer_ms;
+        std::thread::spawn(move || usb_forward_loop(cfg_bt, usb_buf, cfg_path_fwd));
     }
     println!("Ctrl+C stops.");
     let mut engine = engine;

@@ -341,7 +341,7 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
         game_pid.unwrap_or(0),
     ));
     let poll_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let poller = game_pid.map(|_| {
+    let _poller = game_pid.map(|_| {
         let lp = live_pid.clone();
         let ps = poll_stop.clone();
         std::thread::spawn(move || loop {
