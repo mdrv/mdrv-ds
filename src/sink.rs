@@ -36,6 +36,8 @@ pub struct SinkConfig {
     /// Friendly-name substring of the forward render endpoint
     /// (e.g. "JA11"); empty = default render device.
     pub forward_device: String,
+    /// Forward endpoint buffer in ms (the fixed music delay).
+    pub forward_buffer_ms: u32,
 }
 
 impl SinkConfig {
@@ -310,9 +312,9 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
     let mut forward: Option<crate::wasapi::ForwardRender> = None;
     let mut forward_dead = false;
     if cfg.forward {
-        match crate::wasapi::ForwardRender::start(&cfg.forward_device) {
+        match crate::wasapi::ForwardRender::start(&cfg.forward_device, cfg.forward_buffer_ms) {
             Ok(Some(f)) => {
-                crate::logln(&format!("sink: forward -> {}", f.describe));
+                crate::logln(&format!("sink: forward -> {} (buffer {} ms)", f.describe, cfg.forward_buffer_ms));
                 // keep it alive - the match arm used to log-and-DROP the
                 // render thread, leaving forward=None forever (pad always
                 // played, JA11 always silent)

@@ -158,6 +158,11 @@ pub struct BtCfg {
     /// Friendly-name substring of the forward endpoint (e.g. "JA11");
     /// empty = Windows default render device.
     pub forward_device: String,
+    /// Forward render endpoint buffer in milliseconds — this IS the fixed
+    /// music delay (the buffer is pre-filled at start). Lower = less
+    /// delay, higher underrun risk under load. 40 default; 20-25 works on
+    /// most USB DACs. Applies at sink (re)start.
+    pub forward_buffer_ms: u32,
 }
 
 impl Default for BtCfg {
@@ -173,6 +178,7 @@ impl Default for BtCfg {
             haptic_gain: 1.0,
             forward: false,
             forward_device: String::new(),
+            forward_buffer_ms: 40,
         }
     }
 }

@@ -361,8 +361,9 @@ pub struct ForwardRender {
 
 impl ForwardRender {
     /// `device_substring`: case-insensitive friendly-name match; empty =
-    /// the default render device. Returns None if no endpoint matches.
-    pub fn start(device_substring: &str) -> std::io::Result<Option<ForwardRender>> {
+    /// the default render device. `buffer_ms` = endpoint buffer (the
+    /// fixed delay).
+    pub fn start(device_substring: &str, buffer_ms: u32) -> std::io::Result<Option<ForwardRender>> {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
         let stop = Arc::new(AtomicBool::new(false));
         let thr_stop = stop.clone();
@@ -370,7 +371,7 @@ impl ForwardRender {
         let (dtx, drx) = std::sync::mpsc::channel::<Result<String, String>>();
         let handle = std::thread::spawn(move || {
             // All WASAPI objects stay inside this thread (they are !Send).
-            if let Err(e) = render_setup_and_loop(&want, rx, thr_stop, &|d| {
+            if let Err(e) = render_setup_and_loop(&want, rx, thr_stop, buffer_ms, &|d| {
                 let _ = dtx.send(Ok(d));
             }) {
                 let _ = dtx.send(Err(e));
@@ -409,6 +410,7 @@ fn render_setup_and_loop(
     want: &str,
     rx: std::sync::mpsc::Receiver<Vec<f32>>,
     stop: Arc<AtomicBool>,
+    buffer_ms: u32,
     report: &dyn Fn(String),
 ) -> Result<(), String> {
     wasapi::initialize_mta().ok();
@@ -443,7 +445,13 @@ fn render_setup_and_loop(
         return Err(format!("render mix is {channels} ch"));
     }
     client
-        .initialize_client(&fmt, 0, &Direction::Render, &ShareMode::Shared, true)
+        .initialize_client(
+            &fmt,
+            (buffer_ms as i64) * 10_000, // ms -> 100-ns units
+            &Direction::Render,
+            &ShareMode::Shared,
+            true,
+        )
         .map_err(|e| format!("init: {e}"))?;
     let event = client
         .set_get_eventhandle()
@@ -457,8 +465,17 @@ fn render_setup_and_loop(
         .get_audiorenderclient()
         .map_err(|e| format!("renderclient: {e}"))?;
     let blockalign = fmt.get_blockalign() as usize;
+    crate::logln(&format!(
+        "sink: forward buffer = {} frames ({:.0} ms) on {}",
+        client.get_bufferframecount().unwrap_or(0),
+        client.get_bufferframecount().unwrap_or(0) as f64 / fmt.get_samplespersec() as f64 * 1000.0,
+        describe
+    ));
     // Event-driven render REQUIRES a pre-filled buffer before Start —
-    // starting on an empty buffer fails (or never fires the event).
+    // starting on an empty buffer fails (or never fires the event). The
+    // pre-fill IS the fixed latency (music queues behind it), so the
+    // buffer must stay small - the default (engine/driver chosen) can be
+    // ~1 SECOND on some USB DACs.
     let buf_frames = client
         .get_bufferframecount()
         .map_err(|e| format!("bufferframecount: {e}"))? as usize;
@@ -474,7 +491,7 @@ fn render_setup_and_loop(
     report(describe.clone());
     // ring of pending stereo f32 samples
     let mut ring: std::collections::VecDeque<f32> = std::collections::VecDeque::new();
-    const RING_CAP: usize = 96_000; // ~1 s of stereo pairs at 48k
+    const RING_CAP: usize = 19_200; // ~200 ms of stereo pairs at 48k
     while !stop.load(Ordering::Relaxed) {
         // drain everything pending into the ring (drop oldest on overflow)
         loop {

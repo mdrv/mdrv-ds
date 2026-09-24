@@ -305,7 +305,8 @@ fn forward_test(args: &[String]) -> i32 {
             (cfg.bt.forward_device.clone(), 10)
         }
     };
-    let mut fw = match mdrv_ds::wasapi::ForwardRender::start(&device) {
+    let buffer_ms = flag_value(args, "--buffer-ms").and_then(|v| v.parse().ok()).unwrap_or(40u32);
+    let mut fw = match mdrv_ds::wasapi::ForwardRender::start(&device, buffer_ms) {
         Ok(Some(f)) => f,
         Ok(None) => {
             eprintln!("no endpoint started");
@@ -872,6 +873,7 @@ fn daemon() -> i32 {
                 haptic_gain: cfg_bt.haptic_gain,
                 forward: cfg_bt.forward,
                 forward_device: cfg_bt.forward_device.clone(),
+                forward_buffer_ms: cfg_bt.forward_buffer_ms,
                 cfg_path: Some(cfg_path_bt.clone()),
             };
             sc.route = cfg_bt.route;
@@ -1183,6 +1185,9 @@ fn bt_verb(args: &[String]) -> i32 {
                 haptic_gain: 1.0,
                 forward: args.contains(&"--forward".to_string()),
                 forward_device: flag_value(args, "--forward-device").unwrap_or_default(),
+                forward_buffer_ms: flag_value(args, "--forward-buffer-ms")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(40),
                 cfg_path: None,
             };
             cfg.route = if args.contains(&"--speaker".to_string()) {
