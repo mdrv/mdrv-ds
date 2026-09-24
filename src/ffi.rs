@@ -90,6 +90,11 @@ extern "system" {
     ) -> i32;
     pub fn GetLastError() -> u32;
     pub fn OutputDebugStringW(text: *const u16);
+    pub fn CreateMutexW(
+        attributes: *mut c_void,
+        initial_owner: i32,
+        name: *const u16,
+    ) -> isize;
     pub fn CreateFileW(
         file_name: *const u16,
         desired_access: u32,
@@ -173,6 +178,82 @@ pub fn local_hms() -> String {
         };
         GetLocalTime(&mut st);
         format!("{:02}:{:02}:{:02}", st.hour, st.minute, st.second)
+    }
+}
+
+// ---- single-instance guard (Windows flock equivalent) ---------------------
+
+/// Named-mutex namespace + name guarding one daemon per logon session.
+pub const DAEMON_MUTEX_NAME: &str = "Local\\mdrv-ds-windows-daemon";
+
+/// A held named mutex; released on drop or process death (flock parity:
+/// crashes cannot leave the lock stuck).
+pub struct DaemonMutex {
+    handle: isize,
+}
+
+impl DaemonMutex {
+    /// Try to acquire. `Err(())` = another daemon already holds it.
+    pub fn acquire(name: &str) -> Result<DaemonMutex, ()> {
+        let w = wide0(name);
+        let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 1, w.as_ptr()) };
+        if handle == 0 {
+            return Err(());
+        }
+        if unsafe { GetLastError() } == 183 {
+            // ERROR_ALREADY_EXISTS: another instance owns it
+            unsafe {
+                CloseHandle(handle);
+            }
+            return Err(());
+        }
+        Ok(DaemonMutex { handle })
+    }
+}
+
+impl Drop for DaemonMutex {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+/// True when a daemon instance already holds the guard mutex (used by
+/// `daemon --detach` to fail fast before spawning a child).
+pub fn mutex_held_elsewhere(name: &str) -> bool {
+    let w = wide0(name);
+    let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, w.as_ptr()) };
+    if handle == 0 {
+        return false;
+    }
+    let exists = unsafe { GetLastError() } == 183;
+    unsafe {
+        CloseHandle(handle);
+    }
+    exists
+}
+
+#[cfg(test)]
+mod mutex_tests {
+    use super::*;
+
+    #[test]
+    fn daemon_mutex_excludes_and_releases() {
+        let name = "Local\\mdrv-ds-windows-test-mutex";
+        let g1 = DaemonMutex::acquire(name);
+        assert!(g1.is_ok(), "first acquire succeeds");
+        assert!(
+            DaemonMutex::acquire(name).is_err(),
+            "second acquire while held must fail"
+        );
+        assert!(mutex_held_elsewhere(name), "held_elsewhere sees it");
+        drop(g1);
+        assert!(
+            DaemonMutex::acquire(name).is_ok(),
+            "acquire succeeds after release"
+        );
+        assert!(!mutex_held_elsewhere(name.replace("test-", "never-").as_str()));
     }
 }
 

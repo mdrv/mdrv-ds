@@ -19,6 +19,12 @@ fn main() {
     if args.first().map(String::as_str) == Some("daemon")
         && args.contains(&"--detach".to_string())
     {
+        // flock-equivalent: fail fast if a daemon already holds the mutex
+        // (before opening a console or spawning anything)
+        if ffi::mutex_held_elsewhere(ffi::DAEMON_MUTEX_NAME) {
+            eprintln!("mdrv-ds: daemon already running - not starting another");
+            return;
+        }
         unsafe {
             ffi::FreeConsole();
         }
@@ -803,6 +809,17 @@ fn usb_routing_loop(path: &str, rx: std::sync::mpsc::Receiver<bool>, cfg_path: s
 }
 
 fn daemon() -> i32 {
+    // Single-instance guard (named mutex = flock equivalent): name-based,
+    // so it catches every daemon regardless of which exe path launched it;
+    // released automatically on exit or crash.
+    let lock = match ffi::DaemonMutex::acquire(ffi::DAEMON_MUTEX_NAME) {
+        Ok(l) => l,
+        Err(()) => {
+            eprintln!("daemon: another instance is already running - exiting");
+            return 1;
+        }
+    };
+    std::mem::forget(lock); // hold for the process lifetime
     let (cfg_path, cfg) = load_settings();
     let engine = chords::Engine::new(&cfg.chords);
     let margin = cfg.daemon.margin;
