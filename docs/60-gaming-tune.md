@@ -38,7 +38,7 @@ powershell -ExecutionPolicy Bypass -File C:\Users\Administrator\Documents\win-ga
 | 15 update tasks | Schedule Scan / PerformRemediation / Scheduled Start ... | official API as admin (4) and **as SYSTEM (11 protected)** |
 | Auto-update policy | — | `NoAutoUpdate=1` |
 | GameDVR | background capture hook | HKCU `GameConfigStore\GameDVR_Enabled=0`, `GameDVR\AppCaptureEnabled=0` |
-| VBS / HVCI / Credential Guard | hypervisor in the kernel path (3-15% worse 1% lows, CPU-bound) | `DeviceGuard\EnableVirtualizationBasedSecurity=0` + `...Scenarios\HypervisorEnforcedCodeIntegrity\Enabled=0` (+ LsaCfgFlags if present). **REBOOT required** — status flags "pending" until then |
+| VBS / HVCI / Credential Guard | hypervisor in the kernel path (3-15% worse 1% lows, CPU-bound) | **SEPARATE toggle** `vbs-off` / `vbs-on` (own snapshot file, survives main cycles): `DeviceGuard\EnableVirtualizationBasedSecurity=0` + `...Scenarios\HypervisorEnforcedCodeIntegrity\Enabled=0` (+ LsaCfgFlags if present). **REBOOT required** — status flags "pending" until then |
 
 Already-off before the tune (left off by design): DiagTrack (telemetry),
 MapsBroker. Untouched on purpose: UsoSvc (idles once its tasks are off;
@@ -76,9 +76,17 @@ Widgets (already off), GameBarPresenceWriter (never ran here).
   peering entirely.
 - **VBS/HVCI**: Microsoft's own guidance acknowledges gaming overhead;
   benchmarks put it at 3-15% of 1%-lows in CPU-bound titles. The owner
-  explicitly opted out of Windows-side hardening; `enable` restores the
-  exact prior flags (snapshot: EnableVirtualizationBasedSecurity=1,
-  HVCI was already off, no Credential Guard).
+  explicitly opted out of Windows-side hardening; `vbs-on` restores the
+  exact prior flags.
+- **Why VBS is a separate toggle** (researched): Valorant's Vanguard
+  *enforces* VBS on Windows 10 (error VAN 9005); on Windows 11 it wants
+  TPM 2.0 + Secure Boot instead (VAN 9001/9003) — never touched by the
+  script. CoD Ricochet and EA Javelin (BF6) require Secure Boot
+  (firmware, unrelated). WSL2/Docker/Hyper-V/Sandbox depend on
+  **Virtual Machine Platform + firmware virtualization**, not VBS —
+  they keep working with VBS off. No game performance feature needs
+  VBS; only anti-cheat policy. So: main `disable`/`enable` cycles leave
+  VBS alone; the owner flips it per need with `vbs-off`/`vbs-on`.
 
 ## 4. Known quirks on this host
 
