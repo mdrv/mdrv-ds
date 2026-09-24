@@ -765,8 +765,9 @@ fn usb_vol(cfg_path: &std::path::Path) -> u8 {
 /// "jack"/"speaker" override it.
 fn usb_routing_loop(path: &str, rx: std::sync::mpsc::Receiver<bool>, cfg_path: std::path::PathBuf) {
     use std::io::Write;
-    let mut latched = false; // physical jack state
-    let mut engaged: Option<bool> = None; // effective route last engaged
+let mut latched = false; // physical jack state
+let mut engaged: Option<bool> = None; // effective route last engaged
+let mut muted: Option<bool> = None; // forward-mute state last engaged
     loop {
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .read(true)
@@ -785,16 +786,29 @@ fn usb_routing_loop(path: &str, rx: std::sync::mpsc::Receiver<bool>, cfg_path: s
                     mdrv_ds::config::Route::Jack => true,
                     mdrv_ds::config::Route::Speaker => false,
                 };
-                let vol = mdrv_ds::config::vol_byte(s.usb.volume, s.usb.curve);
-                if engaged != Some(jack) {
+                // Forward muting: while [bt] forward is active and the jack
+                // is empty, the pad's audible amp is forced to 0 (the music
+                // plays on the external device; haptics are unaffected -
+                // they never pass this amp). The Windows mixer multiplies
+                // on top, so 0 here is always full mute.
+                let mute = s.bt.forward && !jack;
+                let vol = if mute {
+                    0
+                } else {
+                    mdrv_ds::config::vol_byte(s.usb.volume, s.usb.curve)
+                };
+                if engaged != Some(jack) || muted != Some(mute) {
+                    let first = engaged.is_none();
                     engaged = Some(jack);
-                    mdrv_ds::logln(&format!(
-                        "[daemon] usb route -> {} (vol {vol})",
-                        if jack { "jack" } else { "speaker" }
-                    ));
-                    if f.write_all(&mdrv_ds::jack::usb_engage_report(jack, vol))
-                        .is_err()
-                    {
+                    muted = Some(mute);
+                    if !first {
+                        mdrv_ds::logln(&format!(
+                            "[daemon] usb route -> {} (vol {vol}{})",
+                            if jack { "jack" } else { "speaker" },
+                            if mute { ", muted (forward)" } else { "" }
+                        ));
+                    }
+                    if f.write_all(&mdrv_ds::jack::usb_engage_report(jack, vol)).is_err() {
                         break;
                     }
                     continue;
@@ -806,6 +820,106 @@ fn usb_routing_loop(path: &str, rx: std::sync::mpsc::Receiver<bool>, cfg_path: s
             }
         }
         std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// USB-side forward engine (mirror of the BT sink's forward semantics):
+/// while the pad is on USB and FF16 runs, render the game's music (ch1/2
+/// of its quad stream) to the external endpoint — but ONLY while the jack
+/// is empty (jack_plugged() == false); with the jack plugged the pad's
+/// native UAC jack carries the music and the Q15 stays silent. Haptics
+/// (ch3/4) are NEVER touched here — the pad plays them natively via UAC.
+fn usb_forward_loop(cfg_bt: mdrv_ds::config::BtCfg, cfg_path: std::path::PathBuf) {
+    loop {
+        // gate on transport: USB only (BT forwarding belongs to the sink)
+        match mdrv_ds::bt::find_output_pad() {
+            Some((_, t)) if t == mdrv_ds::bt::Transport::Usb => {}
+            _ => {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                continue;
+            }
+        }
+        // wait for the game (the stream only exists while it runs)
+        let pid = loop {
+            if let Some(p) = mdrv_ds::wasapi::find_process_pid("ffxvi.exe") {
+                break p;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        };
+        let mut fw = match mdrv_ds::wasapi::ForwardRender::start(
+            &cfg_bt.forward_device,
+            cfg_bt.forward_buffer_ms,
+        ) {
+            Ok(Some(f)) => {
+                mdrv_ds::logln(&format!(
+                    "[usb-forward] -> {} (buffer {} ms)",
+                    f.describe, cfg_bt.forward_buffer_ms
+                ));
+                f
+            }
+            _ => {
+                mdrv_ds::logln("[usb-forward] render unavailable - retrying");
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                continue;
+            }
+        };
+        let mut cap = match mdrv_ds::wasapi::ProcessCapture::start(pid, 4) {
+            Ok(c) => c,
+            Err(e) => {
+                mdrv_ds::logln(&format!("[usb-forward] capture failed: {e}"));
+                fw.stop();
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                continue;
+            }
+        };
+        mdrv_ds::logln(&format!("[usb-forward] capturing ffxvi pid {pid}"));
+        // liveness poller (tasklist stalls 200-300 ms - keep it off the
+        // feed path, same as the BT sink)
+        let live = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(pid));
+        let live2 = live.clone();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done2 = done.clone();
+        std::thread::spawn(move || loop {
+            if done2.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let p = mdrv_ds::wasapi::find_process_pid("ffxvi.exe").unwrap_or(0);
+            live2.store(p, std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        });
+        loop {
+            // feed ch1/2 while the jack is empty; drain+discard otherwise
+            match cap.rx.try_recv() {
+                Ok(block) => {
+                    if !mdrv_ds::jack::jack_plugged() {
+                        let mut stereo = Vec::with_capacity(block.len() / 4 * 2);
+                        for f in 0..block.len() / 4 {
+                            stereo.push(block[f * 4]);
+                            stereo.push(block[f * 4 + 1]);
+                        }
+                        if fw.tx.send(stereo).is_err() {
+                            mdrv_ds::logln("[usb-forward] render died - stopping engine");
+                            break;
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    mdrv_ds::logln("[usb-forward] capture ended (game exited?)");
+                    break;
+                }
+            }
+            // game died without disconnecting the loopback? poll the pid
+            if live.load(std::sync::atomic::Ordering::Relaxed) != pid {
+                mdrv_ds::logln("[usb-forward] game pid gone - engine restart");
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        cap.stop();
+        fw.stop();
+        std::thread::sleep(std::time::Duration::from_secs(2));
     }
 }
 
@@ -901,6 +1015,17 @@ fn daemon() -> i32 {
             let _ = mdrv_ds::sink::run(&mut w, &sc, pid);
             std::thread::sleep(std::time::Duration::from_secs(2));
         });
+    }
+    if cfg.bt.forward {
+        // USB-side forward: while the pad is on USB, capture FF16's music
+        // (ch1/2) via process loopback and render it to the external
+        // device whenever the jack is EMPTY. The pad's native UAC music is
+        // muted by the routing loop (amp bytes to 0); haptics ride the
+        // UAC channels natively and are never touched. Mirrors the BT
+        // sink's forward semantics.
+        let cfg_bt = cfg.bt.clone();
+        let cfg_path_fwd = cfg_path.clone();
+        std::thread::spawn(move || usb_forward_loop(cfg_bt, cfg_path_fwd));
     }
     println!("Ctrl+C stops.");
     let mut engine = engine;
