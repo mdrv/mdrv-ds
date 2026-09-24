@@ -30,7 +30,7 @@ powershell -ExecutionPolicy Bypass -File C:\Users\Administrator\Documents\win-ga
 
 | Item | Why it lagged | How it's off |
 | --- | --- | --- |
-| WSearch | SearchIndexer + 4x SearchFilterHost + SearchProtocolHost actively churning | service Disabled |
+| WSearch | SearchIndexer + 4x SearchFilterHost + SearchProtocolHost actively churning | service Disabled **+ SCM failure-actions cleared (was RESTART x5)** **+ \Microsoft\Windows\Shell\IndexerAutomaticMaintenance task disabled** — see dead-ends #25: the indexer is a DCOM server (`/Embedding`) and came back once via idle maintenance until all three paths were closed |
 | wuauserv | update scan wakes | service Disabled |
 | DoSvc (Delivery Optimization) | running constantly; P2P engine | service Disabled + `DODownloadMode=0` (HTTP-only, no peering, port 7680 closed) |
 | SysMain (Superfetch) | background prefetch I/O | service Disabled |

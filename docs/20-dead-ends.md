@@ -170,6 +170,27 @@ Date: 2026-09-05. Do not re-try blind. Companion: [00-overview.md](00-overview.m
     (disabled 11 protected tasks this way; see
     [60-gaming-tune.md](60-gaming-tune.md)).
 
+25. **Disabled is not inert: WSearch resurrection** — WSearch showed
+    Start=4 (Disabled) yet SearchIndexer + 4x SearchFilterHost were
+    back 30 minutes after a clean disable+stop. Three resurrection
+    paths, each needing its own defense: (a) `SearchIndexer.exe
+    /Embedding` is a DCOM COM server - COM activation launches it
+    regardless of the service's start type; the launcher here was the
+    `\Microsoft\Windows\Shell\IndexerAutomaticMaintenance` task during
+    idle Automatic Maintenance (a Search task OUTSIDE the usual paths
+    one thinks to disable); (b) WSearch ships with SCM failure-actions
+    RESTART x5, so a force-killed tree looks like a crash and gets
+    restarted (note: `sc failure <svc> actions=` with an empty list
+    silently no-ops - delete the `FailureActions` registry value
+    instead); (c) killing children without cleanly stopping the service
+    first is what arms (b). Working recipe: Stop-Service FIRST (clean
+    stop, no failure registered), then kill stragglers, then clear
+    failure actions, then disable the maintenance task. General
+    lesson: "service disabled" only blocks SCM-initiated starts, not
+    COM activation, recovery actions, or maintenance tasks that enable
+    around it. Verify resurrection is actually dead by waiting an idle
+    period or forcing one (see [60-gaming-tune.md](60-gaming-tune.md)).
+
 ## Confirmed-good (for contrast)
 
 - Exact-size `write()` reports + CRC + recovery bursts + 0xFE control
