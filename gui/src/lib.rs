@@ -462,6 +462,21 @@ fn row(
         .child(text(value).text_size(px(13.0)))
 }
 
+/// Hover surface for a `secondary` chip, one neutral step toward
+/// hover (darker in light, lighter in dark). The default theme's
+/// `accent` token equals `secondary` exactly (shadcn neutral:
+/// oklch 0.97 / 0.269 in both schemes), so it is useless as a hover.
+fn hover_pair() -> AdaptiveColor {
+    AdaptiveColor::rgb(0xe4e4e4, 0x404040)
+}
+
+/// Hover surface for the active (inverted) chip: dims it one neutral
+/// step instead of swapping to `accent` (which would flip it to the
+/// ordinary chip color).
+fn active_hover_pair() -> AdaptiveColor {
+    AdaptiveColor::rgb(0x525252, 0xd4d4d4)
+}
+
 fn chip(
     label: impl IntoReactive<nsh_core::element::SharedString>,
     on_press: impl Fn() + 'static,
@@ -476,7 +491,7 @@ fn chip(
         .border_color(AdaptiveColor::TRANSPARENT)
         .bg(move || theme().secondary)
         .text_color(move || theme().secondary_foreground)
-        .hover(|s| s.bg(move || theme().accent))
+        .hover(|s| s.bg(hover_pair()))
         .focus(|s| s.border_color(move || theme().ring))
         .on_press(on_press)
         .child(text(label).text_size(px(13.0)))
@@ -510,7 +525,7 @@ fn active_chip(
                 theme().secondary_foreground
             }
         })
-        .hover(|s| s.bg(move || theme().accent))
+        .hover(|s| s.bg(active_hover_pair()))
         .focus(|s| s.border_color(move || theme().ring))
         .on_press(on_press)
         .child(text(label).text_size(px(13.0)))
