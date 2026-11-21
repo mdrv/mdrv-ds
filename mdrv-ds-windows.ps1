@@ -51,6 +51,24 @@ if ($Action -eq 'daemon-stop') {
     exit 0
 }
 
+if ($Action -eq 'gui-start') {
+    # GUI is its own cargo workspace (gui/) - see docs/70-gui.md.
+    $guiSrc = Join-Path $PSScriptRoot 'gui\target\release\mdrv-ds-gui.exe'
+    if (-not (Test-Path $guiSrc)) {
+        throw "GUI not built: $guiSrc (run: cargo build --release --manifest-path gui/Cargo.toml)"
+    }
+    if (Get-Process mdrv-ds-gui -ErrorAction SilentlyContinue) {
+        "gui already running (tray icon should be visible) - quit via tray to relaunch"
+        exit 0
+    }
+    $run = "$env:LOCALAPPDATA\mdrv-ds-windows"
+    New-Item -ItemType Directory -Force -Path $run > $null
+    Copy-Item $guiSrc "$run\mdrv-ds-gui.exe" -Force
+    Start-Process "$run\mdrv-ds-gui.exe"
+    "gui started (tray icon; open the dashboard from the tray menu, quit via tray)"
+    exit 0
+}
+
 if (-not (Test-Path $cli)) {
     throw "CLI not built yet: $cli (run: .\mdrv-ds-windows.ps1 build)"
 }

@@ -1,0 +1,44 @@
+[package]
+name = "mdrv-ds-gui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Own workspace, on purpose: the nsh chain and the daemon's wasapi
+# chain unify windows-rs versions differently, and one shared workspace
+# breaks wgpu-hal. Two workspaces, two target dirs — daemon builds stay
+# untouched by nsh evolution (same isolation mdrv-oq uses).
+[workspace]
+
+[dependencies]
+nsh-core = "0.6.0"
+nsh-base = "0.6.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+env_logger = "0.11"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { version = "0.6.0", default-features = false, features = [
+    "shader",
+    "editor",
+    "emoji-picker",
+    "highlight",
+    "math",
+    "plot",
+    "rich-editor",
+    "term",
+    "svg",
+    "net",
+] }
+
+# Colored-SVG tray fixes live on the fork branch (mdrv-oq/tray-api).
+# The whole nsh chain must be patched together — nsh's crates use
+# workspace deps, so patching only the platform crate would create a
+# second, distinct nsh-core and break the Component impl.
+[patch.crates-io]
+nsh-core = { git = "https://github.com/mdrv/nsh", branch = "mdrv-oq/tray-api" }
+nsh-base = { git = "https://github.com/mdrv/nsh", branch = "mdrv-oq/tray-api" }
+nsh-engine = { git = "https://github.com/mdrv/nsh", branch = "mdrv-oq/tray-api" }
+nsh-macros = { git = "https://github.com/mdrv/nsh", branch = "mdrv-oq/tray-api" }
+nsh-platform-linux = { git = "https://github.com/mdrv/nsh", branch = "mdrv-oq/tray-api" }
+nsh-platform-windows = { git = "https://github.com/mdrv/nsh", branch = "mdrv-oq/tray-api" }

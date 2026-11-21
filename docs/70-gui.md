@@ -1,0 +1,97 @@
+# 70 · GUI (`mdrv-ds-gui`)
+
+Tray-resident dashboard for the daemon, built with the **nsh** Rust UI
+framework (fork `mdrv/nsh`, branch `mdrv-oq/tray-api` — carries the
+colored-SVG tray fixes). Standalone exe, **Rust-only** (no QuickJS/TSX),
+per the mdrv-oq precedent.
+
+## Decisions (grilled, 2026-11)
+
+- v1 scope: **status + knobs** (live subset) → phase 2: launch-matrix
+  wizard → deferred: calibration wizard, live forward tuning.
+- GUI = separate process; daemon stays headless and owns all audio/COM
+  authority. All existing CLI verbs unchanged.
+- Lifecycle: tray icon + hidden window; close = hide, quit via tray;
+  **no GUI autostart** (daemon autostart stays the scheduled task's job).
+- Deploys next to the daemon; `.ps1 gui-start` builds nothing, copies
+  `gui\target\release\mdrv-ds-gui.exe` → `%LOCALAPPDATA%\mdrv-ds-windows\`
+  and starts it (no-op when already running).
+- Toolchain: **no pin** (mdrv-oq's rustc 1.99.1 pin is turso-specific;
+  this repo builds on current stable).
+
+## Workspaces are separate — on purpose
+
+`gui/` has its own `[workspace]` + its own `[patch.crates-io]` block.
+Unifying windows-rs versions across the daemon's wasapi chain and the
+nsh chain in one workspace breaks `wgpu-hal` (D3D12 trait bounds).
+Two workspaces = daemon builds never touch nsh evolution, same
+isolation mdrv-oq uses. Costs: second `Cargo.lock`/`target/`.
+
+The fork patch must list the **whole chain** (`nsh-core`, `-base`,
+`-engine`, `-macros`, `-platform-{linux,windows}`): nsh crates use
+workspace deps, partial patches create a second nsh-core and break the
+`Component` impl.
+
+## Control protocol v1 (`\\.\pipe\mdrv-ds`, JSON lines)
+
+Client → daemon: `{"v":1,"cmd":"hello"|"get-status"|"reload"|"ping"}`.
+Daemon → client: `{"event":"hello","proto":1}`, `{"event":"status",
+"status":{...},"log":[...]}` pushed on every state change, `{"event":
+"reload","ok":true,"applied":[...]}` (or `ok:false` + `error`), and
+`{"event":"error","msg":...}` for unknown/malformed input.
+
+`Status` schema: `pad, transport ("bt"|"usb"|""), jack, route,
+bt_volume, usb_volume, forward, forward_device, haptics, haptic_gain,
+config_valid` + `log` = last 200 `daemon.log` lines (ring in
+`mdrv_ds::pipe`, fed from `logln`).
+
+Implementation notes (dead-end-informed):
+
+- Blocking-mode pipe handles serialize their I/O: one session thread
+  that both reads and **writes** (an out-queue pumped at 50 ms +
+  `PeekNamedPipe` for reads). A separate pusher thread only *enqueues*;
+  writing from two threads on one handle deadlocks.
+- The GUI reconnects forever (2 s backoff); commands go through a
+  `VecDeque` that survives reconnects instead of an mpsc tied to one
+  session.
+- Signals are only touched on the nsh runtime thread: the pipe thread
+  fills a `Mutex<Cell>`, a 1 s `set_interval` syncs it into signals and
+  repaints the tray when the label changed.
+- `signal()` requires `T: PartialEq`; the wire `Status` derives it.
+  The `App` component must end with a **bare `view()` expression** — a
+  trailing semicolon silently makes the component return `()`
+  (`: IntoElement` bound error on the fn signature line).
+
+## Live vs restart-required knobs
+
+Live (daemon re-reads `config.toml` per cycle — usb routing loop, BT
+sink reload closure): `bt.route`, `bt.volume`+curve, `bt.haptic_gain`,
+`usb.route`, `usb.volume`, forward-mute. `reload` (or any edit + ~2 s)
+applies these without a restart.
+
+Structural (baked into audio threads at spawn → daemon restart):
+`bt.forward`, `bt.forward_device`, `bt/usb.forward_buffer_ms`,
+`bt.bitrate`, `bt.audio`, `bt.haptics`, `bt.no_mic`, `chords.*`,
+`daemon.touch_*`/`margin`. The GUI lists them as "restart-only" text —
+it never pretends they applied.
+
+## Config editing
+
+GUI writes `%APPDATA%\mdrv-ds\config.toml` via a comment/format
+preserving splice (`set_toml_key`, unit-tested), then queues `reload`.
+TOML literal forms: route = `'auto'` (quoted lowercase), `haptic_gain`
+needs a decimal point (`1.0`), bools `true`/`false`.
+
+## Verification trail
+
+- Rust probe client (`examples/pipe_probe.exe`): hello, get-status,
+  push-on-change (edit + restore) all received; daemon log shows
+  enqueue/pump lines.
+- **The .NET `NamedPipeClientStream` test client was the liar** — it
+  never surfaced pushes the daemon provably sent (v-increase + probe
+  received them). Don't debug the daemon against a PS 5.1 pipe client.
+- GUI smoke test: process up, `[pipe] client connected` in daemon.log.
+
+Phase 2 (planned): launch-matrix wizard; endpoint switching will be a
+daemon-side `set-default-endpoint` pipe command (`IPolicyConfig`), GUI
+stays COM-free. Dashboard icons: iconary MCP (Iconify) for free SVGs.

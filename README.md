@@ -19,6 +19,7 @@ Engineering docs live in [docs/](docs/) (Linux-repo style):
 | [docs/30-shim-and-input.md](docs/30-shim-and-input.md)     | FF16 shim: IAT hooking traps, report layouts, selftest             |
 | [docs/40-calibration.md](docs/40-calibration.md)           | Firmware stick calibration: NVS block, recipes, hardware record    |
 | [docs/60-gaming-tune.md](docs/60-gaming-tune.md)           | Host-side background-process tune (update/search/VBS off) - do not revert "helpfully" |
+| [docs/70-gui.md](docs/70-gui.md)                           | Tray GUI over the daemon control pipe (nsh fork, protocol v1)       |
 
 ## What it does
 

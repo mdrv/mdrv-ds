@@ -961,6 +961,24 @@ fn daemon() -> i32 {
         "  touchpad-as-mouse: {} (toggle via chord or `mouse` verb)",
         if mouse_mode_on() { "on" } else { "off" }
     );
+    // Control plane: named-pipe status/control server + a 2 s status
+    // poller. The GUI connects to the pipe; CLI verbs are unchanged.
+    // Config edits apply live to the knobs the routing loop / BT sink
+    // re-read per cycle; `reload` reports that honestly.
+    let shared = std::sync::Arc::new(mdrv_ds::pipe::Shared::default());
+    {
+        let shared = shared.clone();
+        let cfg_path = cfg_path.clone();
+        std::thread::spawn(move || loop {
+            shared.set_status(mdrv_ds::pipe::collect_status(&cfg_path));
+            std::thread::sleep(Duration::from_secs(2));
+        });
+    }
+    {
+        let shared = shared.clone();
+        let reload_path = cfg_path.clone();
+        mdrv_ds::pipe::spawn(shared, Box::new(move || mdrv_ds::pipe::do_reload(&reload_path)));
+    }
     if cfg.bt.audio {
         println!(
             "  bt-audio: ENABLED ({} , vol {}, Opus {})",

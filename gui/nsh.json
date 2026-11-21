@@ -1,0 +1,9 @@
+{
+  "name": "mdrv-ds",
+  "id": "id.mdrv.ds",
+  "version": "0.1.0",
+  "build": 0,
+  "rust": ".",
+  "root": "App",
+  "icon": "icon.png"
+}
