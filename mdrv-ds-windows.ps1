@@ -64,6 +64,9 @@ if ($Action -eq 'gui-start') {
     $run = "$env:LOCALAPPDATA\mdrv-ds-windows"
     New-Item -ItemType Directory -Force -Path $run > $null
     Copy-Item $guiSrc "$run\mdrv-ds-gui.exe" -Force
+    # Taskbar/titlebar icon source (LoadImageW); tray glyph is embedded in the exe.
+    $icoSrc = Join-Path $PSScriptRoot 'gui\icon.ico'
+    if (Test-Path $icoSrc) { Copy-Item $icoSrc "$run\icon.ico" -Force }
     Start-Process "$run\mdrv-ds-gui.exe"
     "gui started (tray icon; open the dashboard from the tray menu, quit via tray)"
     exit 0

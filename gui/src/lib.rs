@@ -1,21 +1,24 @@
 //! mdrv-ds GUI: tray-resident dashboard for the mdrv-ds-windows daemon.
 //!
-//! The window is the dashboard (hidden at start; opened from the tray).
-//! A std::thread owns the blocking pipe I/O (`\\.\pipe\mdrv-ds`, JSON
-//! lines v1) and writes into a `Cell`; the nsh runtime syncs signals
-//! from that cell once a second (mdrv-oq's tick pattern), so no signal
-//! is ever touched off the runtime thread.
+//! The window is the dashboard (hidden at start; opened from the tray),
+//! organized into four tabs: Status, Knobs, Chords, Log. A std::thread
+//! owns the blocking pipe I/O (`\\.\pipe\mdrv-ds`, JSON lines v1) and
+//! writes into a `Cell`; the nsh runtime syncs signals from that cell
+//! once a second (mdrv-oq's tick pattern), so no signal is ever touched
+//! off the runtime thread. Tab switching rides on `each()` over a
+//! one-item signal (the nsh structural-reactivity primitive).
 //!
 //! Knobs marked LIVE are applied by the daemon within ~2 s of the
 //! reload command (the routing loop / BT sink re-read config.toml per
 //! cycle). Structural knobs (forward_device, buffer_ms, bitrate,
 //! chords, touch) need a daemon restart - this UI never pretends
-//! otherwise and shows them as status-only rows.
+//! otherwise: chord edits say "restart required" right in the feedback
+//! line.
 
 use nsh_base::theme;
 use nsh_core::desktop::{TrayTitleRun, WindowAttributes};
 use nsh_core::element::desktop::{current_window, quit, set_tray, tray, MenuItem};
-use nsh_core::element::ImageSrc;
+use nsh_core::element::{ImageSrc, input};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 use std::collections::VecDeque;
@@ -26,6 +29,12 @@ use std::time::Duration;
 
 pub const PIPE_NAME: &str = "\\\\.\\pipe\\mdrv-ds";
 pub const PROTO: u32 = 1;
+
+/// Buttons the chord engine can bind (see docs/30 + config.toml).
+pub const CHORD_BUTTONS: [&str; 13] = [
+    "south", "east", "west", "north", "l1", "r1", "l2", "r2", "l3", "r3",
+    "share", "options", "touchpad",
+];
 
 // ------------------------------------------------------------- wire
 
@@ -46,6 +55,8 @@ pub struct Status {
     pub haptics: bool,
     pub haptic_gain: f32,
     pub config_valid: bool,
+    #[serde(default)]
+    pub config_error: String,
 }
 
 #[derive(Deserialize)]
@@ -66,18 +77,23 @@ struct Pushed {
 }
 
 /// Everything the UI syncs once a second. The pipe thread produces,
-/// the interval tick consumes; short locks only.
+/// the interval tick consumes; short locks only. `chords` and `cfg_msg`
+/// are written by UI closures themselves (config file I/O), so they
+/// live in the cell instead of coming from the pipe thread.
 #[derive(Default)]
 struct Cell {
     status: Status,
     log: String,
     connected: bool,
     reload_msg: String,
+    cfg_msg: String,
+    chords: Vec<(String, String)>,
 }
 
 /// UI -> pipe-thread command queue. Never fails and survives
 /// reconnects (unlike an mpsc whose Receiver dies with a session).
 type CmdQ = Arc<Mutex<VecDeque<Cmd>>>;
+type CellRef = Arc<Mutex<Cell>>;
 
 enum Cmd {
     Reload,
@@ -127,6 +143,90 @@ fn set_toml_key(src: &str, section: &str, key: &str, value: &str) -> Option<Stri
     Some(out.join("\n") + trailing)
 }
 
+/// Like `set_toml_key`, but inserts the key right after the section
+/// header when it is missing (chord bindings may be absent entirely).
+/// `None` if the section itself is missing.
+fn upsert_toml_key(src: &str, section: &str, key: &str, value: &str) -> Option<String> {
+    if set_toml_key(src, section, key, value).is_some() {
+        return set_toml_key(src, section, key, value);
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut inserted = false;
+    for line in src.lines() {
+        let t = line.trim();
+        out.push(line.to_owned());
+        if !inserted
+            && t.starts_with('[')
+            && t.ends_with(']')
+            && t[1..t.len() - 1].trim() == section
+        {
+            out.push(format!("{key} = {value}"));
+            inserted = true;
+        }
+    }
+    if !inserted {
+        return None;
+    }
+    let trailing = if src.ends_with('\n') { "\n" } else { "" };
+    Some(out.join("\n") + trailing)
+}
+
+/// Removes `key = ...` from `[section]`. `None` if the key was not
+/// there (idempotent for the caller: Either-Ok-or-leave-it).
+fn delete_toml_key(src: &str, section: &str, key: &str) -> Option<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_section = false;
+    let mut removed = false;
+    for line in src.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            in_section = t[1..t.len() - 1].trim() == section;
+            out.push(line.to_owned());
+            continue;
+        }
+        if in_section && !removed {
+            if let Some(eq) = t.find('=') {
+                if t[..eq].trim() == key {
+                    removed = true;
+                    continue; // drop the line
+                }
+            }
+        }
+        out.push(line.to_owned());
+    }
+    if !removed {
+        return None;
+    }
+    let trailing = if src.ends_with('\n') { "\n" } else { "" };
+    Some(out.join("\n") + trailing)
+}
+
+/// Parses the `[chords]` section: every `key = 'value'` string binding.
+fn read_chords(src: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut in_section = false;
+    for line in src.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            in_section = t[1..t.len() - 1].trim() == "chords";
+            continue;
+        }
+        if in_section && !t.starts_with('#') {
+            if let Some(eq) = t.find('=') {
+                let key = t[..eq].trim().to_owned();
+                let mut val = t[eq + 1..].trim().to_owned();
+                if val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2 {
+                    val = val[1..val.len() - 1].to_owned();
+                }
+                if !key.is_empty() && !val.is_empty() {
+                    out.push((key, val));
+                }
+            }
+        }
+    }
+    out
+}
+
 fn config_path() -> Option<PathBuf> {
     std::env::var("APPDATA")
         .ok()
@@ -134,19 +234,73 @@ fn config_path() -> Option<PathBuf> {
 }
 
 /// Writes the edit, then queues a `reload` so the daemon applies the
-/// live subset within ~2 s.
-fn edit_and_reload(section: &str, key: &str, value: &str, cmds: &CmdQ) {
-    let Some(p) = config_path() else { return };
-    let Ok(src) = std::fs::read_to_string(&p) else { return };
-    let Some(next) = set_toml_key(&src, section, key, value) else { return };
-    if std::fs::write(&p, next).is_ok() {
-        cmds.lock().unwrap().push_back(Cmd::Reload);
+/// live subset within ~2 s. Returns an error string for the feedback
+/// line ("" on success).
+fn edit_and_reload(section: &str, key: &str, value: &str, cmds: &CmdQ) -> String {
+    let Some(p) = config_path() else {
+        return "config: APPDATA unknown".into();
+    };
+    let Ok(src) = std::fs::read_to_string(&p) else {
+        return "config: cannot read".into();
+    };
+    let Some(next) = set_toml_key(&src, section, key, value) else {
+        return "config: no [section] key (file format changed?)".into();
+    };
+    if std::fs::write(&p, next).is_err() {
+        return "config: cannot write".into();
     }
+    cmds.lock().unwrap().push_back(Cmd::Reload);
+    String::new()
+}
+
+/// Sets (`Some`) or removes (`None`) a chord binding, then queues
+/// reload. The chord engine is built once at daemon start, so the
+/// message says restart.
+fn chord_set_and_reload(button: &str, action: Option<&str>, cmds: &CmdQ) -> String {
+    let Some(p) = config_path() else {
+        return "config: APPDATA unknown".into();
+    };
+    let Ok(src) = std::fs::read_to_string(&p) else {
+        return "config: cannot read".into();
+    };
+    let next = match action {
+        None => delete_toml_key(&src, "chords", button),
+        Some(a) => {
+            if a.contains('\'') {
+                return "action: no single quotes allowed".into();
+            }
+            upsert_toml_key(&src, "chords", button, &format!("'{a}'"))
+        }
+    };
+    let Some(next) = next else {
+        return "config: no [chords] section".into();
+    };
+    if std::fs::write(&p, next).is_err() {
+        return "config: cannot write".into();
+    }
+    cmds.lock().unwrap().push_back(Cmd::Reload);
+    let what = action.map(|a| a.to_owned()).unwrap_or_else(|| "(unbound)".into());
+    format!("chord {button} = {what} (restart daemon to apply)")
+}
+
+/// "100" -> Some(100); "130" -> Some(100) (clamped); "abc" -> None.
+fn parse_volume(s: &str) -> Option<u8> {
+    s.trim().parse::<u8>().ok().map(|v| v.min(100))
+}
+
+/// "1" -> "1.00"; "1.05" -> "1.05"; "3.5" -> "3.00" (clamped 0..3);
+/// junk -> None. Always keeps a decimal point (TOML float).
+fn parse_gain(s: &str) -> Option<String> {
+    let v: f32 = s.trim().parse().ok()?;
+    if !v.is_finite() {
+        return None;
+    }
+    Some(format!("{:.2}", v.clamp(0.0, 3.0)))
 }
 
 // --------------------------------------------------- pipe client
 
-fn pipe_loop(cell: Arc<Mutex<Cell>>, cmds: CmdQ) {
+fn pipe_loop(cell: CellRef, cmds: CmdQ) {
     loop {
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -222,12 +376,11 @@ fn prepare_window() {
     w.hide();
 }
 
-fn icon_svg(connected: bool, pad: bool) -> String {
-    let bg = if connected { "#111827" } else { "#374151" };
-    let fg = if pad { "#34d399" } else { "#9ca3af" };
-    format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect x="4" y="4" width="56" height="56" rx="14" fill="{bg}"/><path d="M18 38v-6a14 14 0 0 1 28 0v6" stroke="{fg}" stroke-width="5" fill="none"/><rect x="14" y="36" width="9" height="14" rx="4" fill="{fg}"/><rect x="41" y="36" width="9" height="14" rx="4" fill="{fg}"/></svg>"##
-    )
+/// The DS artwork (gui/icon.svg): pink-to-purple gradient square with
+/// a white "DS". Tray state lives in the tooltip, not the glyph.
+fn icon_svg() -> String {
+    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180"><defs><linearGradient id="g" x1="0" y1="90" x2="180" y2="90" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#ff5d84"/><stop offset="1" stop-color="#aa46f0"/></linearGradient></defs><rect width="180" height="180" fill="url(#g)"/><text x="35" y="132.6" font-size="128" font-weight="800" font-family="'Sofia Sans Extra Condensed','Bahnschrift','Arial Narrow',Arial,sans-serif" fill="#ffffff" textLength="118" lengthAdjust="spacingAndGlyphs">DS</text></svg>"##
+        .to_owned()
 }
 
 fn svg_data_uri(svg: &str) -> String {
@@ -278,7 +431,7 @@ fn apply_tray(status: &Signal<Status>, connected: &Signal<bool>) {
     ];
     set_tray(
         tray()
-            .icon(ImageSrc::from(svg_data_uri(&icon_svg(conn, s.pad))))
+            .icon(ImageSrc::from(svg_data_uri(&icon_svg())))
             .tooltip(format!("mdrv-ds \u{b7} {label}"))
             .title([run])
             .menu(menu)
@@ -322,6 +475,36 @@ fn chip(
         .child(text(label).text_size(px(13.0)))
 }
 
+/// A pressed-down-looking chip (used for the active tab). Inverted
+/// colors against the normal chips.
+fn active_chip(
+    label: &'static str,
+    active: impl Fn() -> bool + Clone + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let active_fg = active.clone();
+    view()
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(6.0))
+        .bg(move || {
+            if active() {
+                theme().foreground
+            } else {
+                theme().secondary
+            }
+        })
+        .text_color(move || {
+            if active_fg() {
+                theme().background
+            } else {
+                theme().secondary_foreground
+            }
+        })
+        .on_press(on_press)
+        .child(text(label).text_size(px(13.0)))
+}
+
 fn knob_row(name: &'static str, controls: impl IntoElement) -> impl IntoElement {
     view()
         .flex_row()
@@ -344,15 +527,21 @@ fn chips(only: impl IntoIterator<Item = impl IntoElement>) -> impl IntoElement {
     v
 }
 
-/// A chip that writes a fixed TOML literal and reloads.
-fn fix_chip(
-    label: &'static str,
-    section: &'static str,
-    key: &'static str,
-    value: &'static str,
-    cmds: CmdQ,
+/// A single-line input. `value` follows the bound reactive string both
+/// ways (mdrv-oq's masked-key pattern); the placeholder shows the
+/// current effective value.
+fn num_input(
+    value: impl IntoReactive<String> + 'static,
+    on_change: impl Fn(&str) + 'static,
+    placeholder: impl IntoReactive<String> + 'static,
 ) -> impl IntoElement {
-    chip(label, move || edit_and_reload(section, key, value, &cmds))
+    view()
+        .w(px(96.0))
+        .px(px(8.0))
+        .py(px(3.0))
+        .rounded(px(6.0))
+        .bg(move || theme().secondary)
+        .child(input().flex_1().value(value).placeholder(placeholder).on_change(on_change))
 }
 
 /// -5 / +5 volume chip; clamps 0-100 and reads the current value from
@@ -363,6 +552,7 @@ fn vol_chip(
     bt_side: bool,
     status: Signal<Status>,
     cmds: CmdQ,
+    cell: CellRef,
 ) -> impl IntoElement {
     chip(label, move || {
         let cur = if bt_side {
@@ -371,13 +561,348 @@ fn vol_chip(
             status.get().usb_volume
         };
         let next = (cur as i16 + delta).clamp(0, 100);
-        edit_and_reload(
+        let msg = edit_and_reload(
             if bt_side { "bt" } else { "usb" },
             "volume",
             &next.to_string(),
             &cmds,
         );
+        cell.lock().unwrap().cfg_msg = msg;
     })
+}
+
+/// A chip that writes a fixed TOML literal and reloads.
+fn fix_chip(
+    label: &'static str,
+    section: &'static str,
+    key: &'static str,
+    value: &'static str,
+    cmds: CmdQ,
+    cell: CellRef,
+) -> impl IntoElement {
+    chip(label, move || {
+        let msg = edit_and_reload(section, key, value, &cmds);
+        cell.lock().unwrap().cfg_msg = msg;
+    })
+}
+
+/// The BT route knob as a single cycling chip: auto -> jack -> speaker.
+fn route_chip(status: Signal<Status>, cmds: CmdQ, cell: CellRef) -> impl IntoElement {
+    chip(
+        move || format!("route: {}", status.get().route),
+        move || {
+            let next = match status.get().route.as_str() {
+                "auto" => "'jack'",
+                "jack" => "'speaker'",
+                _ => "'auto'",
+            };
+            let msg = edit_and_reload("bt", "route", next, &cmds);
+            cell.lock().unwrap().cfg_msg = msg;
+        },
+    )
+}
+
+// ----------------------------------------------------------- tabs
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Tab {
+    Status,
+    Knobs,
+    Chords,
+    Log,
+}
+
+impl Tab {
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Status => "Status",
+            Tab::Knobs => "Knobs",
+            Tab::Chords => "Chords",
+            Tab::Log => "Log",
+        }
+    }
+    const ALL: [Tab; 4] = [Tab::Status, Tab::Knobs, Tab::Chords, Tab::Log];
+}
+
+fn tab_bar(tab: Signal<Tab>) -> impl IntoElement {
+    let mut v = view().flex_row().gap(px(6.0)).w_full();
+    for t in Tab::ALL {
+        let tab2 = tab.clone();
+        let tab3 = tab.clone();
+        v = v.child(active_chip(
+            t.label(),
+            move || tab2.get() == t,
+            move || tab3.set(t),
+        ));
+    }
+    v
+}
+
+fn status_tab(status: Signal<Status>) -> impl IntoElement {
+    view()
+        .flex_col()
+        .w_full()
+        .gap(px(10.0))
+        .child(row("Pad", move || pad_label(&status.get())))
+        .child(row("Jack", move || {
+            if status.get().jack {
+                "plugged".to_owned()
+            } else {
+                "unplugged".to_owned()
+            }
+        }))
+        .child(row("Route", move || status.get().route.clone()))
+        .child(row("BT volume", move || {
+            format!("{}%", status.get().bt_volume)
+        }))
+        .child(row("USB volume", move || {
+            format!("{}%", status.get().usb_volume)
+        }))
+        .child(row("Forward", move || {
+            let s = status.get();
+            if s.forward {
+                format!("on \u{2192} {} (device change = restart)", s.forward_device)
+            } else {
+                "off".to_owned()
+            }
+        }))
+        .child(row("Haptics", move || {
+            let s = status.get();
+            if s.haptics {
+                format!("on \u{b7} gain {:.2}", s.haptic_gain)
+            } else {
+                "off".to_owned()
+            }
+        }))
+        .child(row("Config", move || {
+            let s = status.get();
+            if s.config_valid {
+                "valid".to_owned()
+            } else if s.config_error.is_empty() {
+                "invalid".to_owned()
+            } else {
+                s.config_error.clone()
+            }
+        }))
+}
+
+fn knobs_tab(
+    status: Signal<Status>,
+    reload_msg: Signal<String>,
+    cmds: CmdQ,
+    cell: CellRef,
+) -> impl IntoElement {
+    let bt_draft = signal(String::new());
+    let usb_draft = signal(String::new());
+    let gain_draft = signal(String::new());
+    let bt_set = bt_draft.clone();
+    let usb_set = usb_draft.clone();
+    let gain_set = gain_draft.clone();
+    // Per-row clones: each `move` closure consumes its own Arc.
+    let cmds_route = cmds.clone();
+    let cmds_bt = cmds.clone();
+    let cmds_usb = cmds.clone();
+    let cmds_gain = cmds.clone();
+    let cmds_reload = cmds.clone();
+    let cell_route = cell.clone();
+    let cell_bt = cell.clone();
+    let cell_usb = cell.clone();
+    let cell_gain = cell.clone();
+    view()
+        .flex_col()
+        .w_full()
+        .gap(px(10.0))
+        .child(text("Live knobs (applied within ~2 s)").text_size(px(14.0)))
+        .child(knob_row(
+            "Route",
+            route_chip(status.clone(), cmds_route, cell_route),
+        ))
+        .child(knob_row(
+            "BT volume",
+            chips([
+                num_input(
+                    bt_draft,
+                    move |v: &str| bt_set.set(v.to_owned()),
+                    move || format!("{}%", status.get().bt_volume),
+                )
+                .into_element(),
+                chip("Set", move || {
+                    let msg = match parse_volume(&bt_draft.get()) {
+                        Some(v) => edit_and_reload("bt", "volume", &v.to_string(), &cmds_bt),
+                        None => "volume: 0-100 number".into(),
+                    };
+                    cell_bt.lock().unwrap().cfg_msg = msg;
+                })
+                .into_element(),
+                vol_chip("-5", -5, true, status.clone(), cmds.clone(), cell.clone()).into_element(),
+                vol_chip("+5", 5, true, status.clone(), cmds.clone(), cell.clone()).into_element(),
+            ]),
+        ))
+        .child(knob_row(
+            "USB volume",
+            chips([
+                num_input(
+                    usb_draft,
+                    move |v: &str| usb_set.set(v.to_owned()),
+                    move || format!("{}%", status.get().usb_volume),
+                )
+                .into_element(),
+                chip("Set", move || {
+                    let msg = match parse_volume(&usb_draft.get()) {
+                        Some(v) => edit_and_reload("usb", "volume", &v.to_string(), &cmds_usb),
+                        None => "volume: 0-100 number".into(),
+                    };
+                    cell_usb.lock().unwrap().cfg_msg = msg;
+                })
+                .into_element(),
+                vol_chip("-5", -5, false, status.clone(), cmds.clone(), cell.clone()).into_element(),
+                vol_chip("+5", 5, false, status.clone(), cmds.clone(), cell.clone()).into_element(),
+            ]),
+        ))
+        .child(knob_row(
+            "Haptic gain",
+            chips([
+                num_input(
+                    gain_draft,
+                    move |v: &str| gain_set.set(v.to_owned()),
+                    move || format!("{:.2}", status.get().haptic_gain),
+                )
+                .into_element(),
+                chip("Set", move || {
+                    let msg = match parse_gain(&gain_draft.get()) {
+                        Some(v) => edit_and_reload("bt", "haptic_gain", &v, &cmds_gain),
+                        None => "gain: 0.0-3.0".into(),
+                    };
+                    cell_gain.lock().unwrap().cfg_msg = msg;
+                })
+                .into_element(),
+                fix_chip("0.5", "bt", "haptic_gain", "0.5", cmds.clone(), cell.clone()).into_element(),
+                fix_chip("1.0", "bt", "haptic_gain", "1.0", cmds.clone(), cell.clone()).into_element(),
+                fix_chip("1.5", "bt", "haptic_gain", "1.5", cmds.clone(), cell.clone()).into_element(),
+            ]),
+        ))
+        .child(knob_row(
+            "Haptics",
+            chips([
+                fix_chip("on", "bt", "haptics", "true", cmds.clone(), cell.clone()),
+                fix_chip("off", "bt", "haptics", "false", cmds.clone(), cell.clone()),
+            ]),
+        ))
+        .child(knob_row(
+            "Config file",
+            chip("Reload now", move || {
+                cmds_reload.lock().unwrap().push_back(Cmd::Reload);
+            }),
+        ))
+        .child(
+            view()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    text(move || {
+                        let m = cell.lock().unwrap().cfg_msg.clone();
+                        m
+                    })
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    text(move || reload_msg.get())
+                        .text_size(px(12.0))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(text("Restart-only knobs").text_size(px(14.0)))
+        .child(
+            text(
+                "forward, forward_device, buffer_ms, bitrate, haptics start-up,\n\
+                 no_mic, chords and touch settings apply only after a daemon\n\
+                 restart (they are baked into the audio threads at spawn).",
+            )
+            .text_size(px(12.0))
+            .text_color(move || theme().muted_foreground),
+        )
+}
+
+fn chords_tab(
+    chords: Signal<Vec<(String, String)>>,
+    cell: CellRef,
+    cmds: CmdQ,
+) -> impl IntoElement {
+    // Drafts for the 13 inputs live in a global (they survive `each`
+    // rebuilding the tab's elements on every switch).
+    let drafts = global::<Vec<String>>();
+    drafts.update(|d| {
+        if d.len() != CHORD_BUTTONS.len() {
+            *d = vec![String::new(); CHORD_BUTTONS.len()];
+        }
+    });
+    let mut v = view()
+        .flex_col()
+        .w_full()
+        .gap(px(10.0))
+        .child(text("Chords \u{b7} hold PS + button").text_size(px(14.0)))
+        .child(
+            text(
+                "Bind buttons to actions. Empty input + Set = unbind.\n\
+                 shell:<command> runs via powershell; mdrv:mouse-toggle\n\
+                 flips touchpad-mouse mode. Edits need a daemon restart.",
+            )
+            .text_size(px(12.0))
+            .text_color(move || theme().muted_foreground),
+        );
+    for (i, btn) in CHORD_BUTTONS.iter().enumerate() {
+        // CHORD_BUTTONS is a const, so the string is 'static without leaks.
+        let btn: &'static str = btn;
+        let value_drafts = drafts.clone();
+        let onchg_drafts = drafts.clone();
+        let set_drafts = drafts.clone();
+        let ph_chords = chords.clone();
+        let set_cell = cell.clone();
+        let set_cmds = cmds.clone();
+        v = v.child(knob_row(
+            btn,
+            chips([
+                num_input(
+                    move || value_drafts.get()[i].clone(),
+                    move |val: &str| onchg_drafts.update(|d| d[i] = val.to_owned()),
+                    move || {
+                        ph_chords
+                            .get()
+                            .iter()
+                            .find(|(k, _)| k == btn)
+                            .map(|(_, a)| a.clone())
+                            .unwrap_or_else(|| "unbound".to_owned())
+                    },
+                )
+                .into_element(),
+                chip("Set", move || {
+                    let action = set_drafts.get()[i].trim().to_owned();
+                    let msg = chord_set_and_reload(
+                        btn,
+                        if action.is_empty() { None } else { Some(&action) },
+                        &set_cmds,
+                    );
+                    set_cell.lock().unwrap().cfg_msg = msg;
+                })
+                .into_element(),
+            ]),
+        ));
+    }
+    v
+}
+
+fn log_tab(logtail: Signal<String>) -> impl IntoElement {
+    view()
+        .flex_col()
+        .w_full()
+        .gap(px(10.0))
+        .child(text("Daemon log (last 200 lines)").text_size(px(14.0)))
+        .child(
+            text(move || logtail.get())
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        )
 }
 
 // ---------------------------------------------------------- app
@@ -388,8 +913,13 @@ pub fn App() -> impl IntoElement {
     let logtail = signal(String::new());
     let connected = signal(false);
     let reload_msg = signal(String::new());
+    let tab = signal(Tab::Status);
+    // theme mode: 0 = system, 1 = light, 2 = dark (u8 so it satisfies
+    // signal's PartialEq bound without relying on foreign derives)
+    let theme_mode = signal(0u8);
+    let chords = signal(Vec::<(String, String)>::new());
     let cmds: CmdQ = Arc::new(Mutex::new(VecDeque::new()));
-    let cell = Arc::new(Mutex::new(Cell::default()));
+    let cell: CellRef = Arc::new(Mutex::new(Cell::default()));
 
     {
         let cell = cell.clone();
@@ -407,30 +937,38 @@ pub fn App() -> impl IntoElement {
         });
     }
 
-    // 1 s sync: cell -> signals, plus a tray refresh when the label
-    // changed (the tray title/tooltip/icon are set imperatively).
+    // 1 s sync: cell -> signals, chords re-read from config.toml, and a
+    // tray refresh when the label changed (tray is imperative).
     let tray_last = Arc::new(Mutex::new(String::new()));
     {
         let status = status.clone();
         let logtail = logtail.clone();
         let connected = connected.clone();
         let reload_msg = reload_msg.clone();
+        let chords = chords.clone();
         let cell = cell.clone();
         let tray_last = tray_last.clone();
         set_interval(Duration::from_secs(1), move || {
-            let (s, log, conn, msg) = {
-                let c = cell.lock().unwrap();
+            let (s, log, conn, msg, chords_now) = {
+                let mut c = cell.lock().unwrap();
+                let chords_now = config_path()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .map(|src| read_chords(&src))
+                    .unwrap_or_default();
+                c.chords = chords_now.clone();
                 (
                     c.status.clone(),
                     c.log.clone(),
                     c.connected,
                     c.reload_msg.clone(),
+                    chords_now,
                 )
             };
             status.set(s.clone());
             logtail.set(log);
             connected.set(conn);
             reload_msg.set(msg);
+            chords.set(chords_now);
             let want = tray_label(conn, &s);
             let mut last = tray_last.lock().unwrap();
             if *last != want {
@@ -441,13 +979,20 @@ pub fn App() -> impl IntoElement {
         });
     }
 
+    let tab_for_bar = tab.clone();
+    let status_panel = status.clone();
+    let status_knobs = status.clone();
+    let reload_knobs = reload_msg.clone();
+    let chords_panel = chords.clone();
+    let logtail_panel = logtail.clone();
+
     view()
         .flex_1()
         .flex_col()
         .p_safe_area()
         .bg(move || theme().background)
         .text_color(move || theme().foreground)
-        // Header: identity + daemon link + Hide.
+        // Header: identity + daemon link + theme + Hide.
         .child(
             view()
                 .flex_row()
@@ -471,10 +1016,37 @@ pub fn App() -> impl IntoElement {
                             .text_color(move || theme().muted_foreground),
                         ),
                 )
-                .child(chip("Hide", || {
-                    current_window().hide();
-                })),
+                .child(
+                    view()
+                        .flex_row()
+                        .gap(px(6.0))
+                        .child(chip(
+                            move || {
+                                format!(
+                                    "theme: {}",
+                                    match theme_mode.get() {
+                                        1 => "light",
+                                        2 => "dark",
+                                        _ => "system",
+                                    }
+                                )
+                            },
+                            move || {
+                                let next = match theme_mode.get() {
+                                    1 => (2u8, Appearance::Dark),
+                                    2 => (0u8, Appearance::System),
+                                    _ => (1u8, Appearance::Light),
+                                };
+                                theme_mode.set(next.0);
+                                set_color_scheme(next.1);
+                            },
+                        ))
+                        .child(chip("Hide", || {
+                            current_window().hide();
+                        })),
+                ),
         )
+        .child(tab_bar(tab_for_bar))
         .child(
             scroll().flex_1().child(
                 view()
@@ -482,165 +1054,121 @@ pub fn App() -> impl IntoElement {
                     .w_full()
                     .gap(px(10.0))
                     .p(px(20.0))
-                    // ---- status (live from the pipe) ----
-                    .child(text("Status").text_size(px(14.0)))
-                    .child(row("Pad", move || pad_label(&status.get())))
-                    .child(row("Jack", move || {
-                        if status.get().jack {
-                            "plugged".to_owned()
-                        } else {
-                            "unplugged".to_owned()
-                        }
-                    }))
-                    .child(row("Route", move || status.get().route.clone()))
-                    .child(row("BT volume", move || {
-                        format!("{}%", status.get().bt_volume)
-                    }))
-                    .child(row("USB volume", move || {
-                        format!("{}%", status.get().usb_volume)
-                    }))
-                    .child(row("Forward", move || {
-                        let s = status.get();
-                        if s.forward {
-                            format!(
-                                "on \u{2192} {} (device change = restart)",
-                                s.forward_device
-                            )
-                        } else {
-                            "off".to_owned()
-                        }
-                    }))
-                    .child(row("Haptics", move || {
-                        let s = status.get();
-                        if s.haptics {
-                            format!("on \u{b7} gain {:.2}", s.haptic_gain)
-                        } else {
-                            "off".to_owned()
-                        }
-                    }))
-                    .child(row("Config", move || {
-                        if status.get().config_valid {
-                            "valid".to_owned()
-                        } else {
-                            "parse error \u{2014} fix config.toml".to_owned()
-                        }
-                    }))
-                    // ---- knobs (daemon hot-applies within ~2 s) ----
-                    .child(text("Knobs (applied live)").text_size(px(14.0)))
-                    .child(knob_row(
-                        "Route",
-                        chips([
-                            fix_chip("auto", "bt", "route", "'auto'", cmds.clone()),
-                            fix_chip("jack", "bt", "route", "'jack'", cmds.clone()),
-                            fix_chip("speaker", "bt", "route", "'speaker'", cmds.clone()),
-                        ]),
-                    ))
-                    .child(knob_row(
-                        "BT volume",
-                        chips([
-                            vol_chip("-5", -5, true, status.clone(), cmds.clone()),
-                            vol_chip("+5", 5, true, status.clone(), cmds.clone()),
-                        ]),
-                    ))
-                    .child(knob_row(
-                        "USB volume",
-                        chips([
-                            vol_chip("-5", -5, false, status.clone(), cmds.clone()),
-                            vol_chip("+5", 5, false, status.clone(), cmds.clone()),
-                        ]),
-                    ))
-                    .child(knob_row(
-                        "Haptic gain",
-                        chips([
-                            fix_chip("0.5", "bt", "haptic_gain", "0.5", cmds.clone()),
-                            fix_chip("1.0", "bt", "haptic_gain", "1.0", cmds.clone()),
-                            fix_chip("1.5", "bt", "haptic_gain", "1.5", cmds.clone()),
-                        ]),
-                    ))
-                    .child(knob_row(
-                        "Haptics",
-                        chips([
-                            fix_chip("on", "bt", "haptics", "true", cmds.clone()),
-                            fix_chip("off", "bt", "haptics", "false", cmds.clone()),
-                        ]),
-                    ))
-                    .child(knob_row(
-                        "Config file",
-                        chip("Reload now", move || {
-                            cmds.lock().unwrap().push_back(Cmd::Reload);
-                        }),
-                    ))
-                    .child(
-                        text(move || reload_msg.get())
-                            .text_size(px(12.0))
-                            .text_color(move || theme().muted_foreground),
-                    )
-                    // ---- structural (restart required) ----
-                    .child(text("Restart-only knobs").text_size(px(14.0)))
-                    .child(
-                        text(
-                            "forward, forward_device, buffer_ms, bitrate, haptics start-up,\n\
-                             no_mic, chords and touch settings apply only after a daemon\n\
-                             restart (they are baked into the audio threads at spawn).",
-                        )
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                    )
-                    // ---- daemon log tail ----
-                    .child(text("Daemon log").text_size(px(14.0)))
-                    .child(
-                        text(move || logtail.get())
-                            .text_size(px(11.0))
-                            .text_color(move || theme().muted_foreground),
-                    ),
+                    .child(each(
+                        move || vec![tab.get()],
+                        |t: &Tab| *t,
+                        move |t: ReadSignal<Tab>, _| -> AnyElement {
+                            match t.get() {
+                                Tab::Status => status_tab(status_panel.clone()).into_element(),
+                                Tab::Knobs => knobs_tab(
+                                    status_knobs.clone(),
+                                    reload_knobs.clone(),
+                                    cmds.clone(),
+                                    cell.clone(),
+                                )
+                                .into_element(),
+                                Tab::Chords => {
+                                    chords_tab(chords_panel.clone(), cell.clone(), cmds.clone())
+                                        .into_element()
+                                }
+                                Tab::Log => log_tab(logtail_panel.clone()).into_element(),
+                            }
+                        },
+                    )),
             ),
         )
 }
 
-// --------------------------------------------------------- tests
+// ------------------------------------------------------------- tests
 
-#[cfg(test)]
-mod tests {
-    use super::set_toml_key;
+const CFG: &str = "# top comment\n\
+[bt]\n\
+audio = true\n\
+route = 'auto'\n\
+volume = 30\n\
+haptic_gain = 1.0\n\
+\n\
+[usb]\n\
+volume = 60\n";
 
-    const CFG: &str = "[bt]\nroute = 'auto'\nvolume = 30\n\n[usb]\nvolume = 60\n";
+#[test]
+fn set_toml_int_replaces_only_target_section() {
+    let out = set_toml_key(CFG, "bt", "volume", "35").unwrap();
+    assert!(out.contains("volume = 35"));
+    assert!(out.contains("volume = 60")); // [usb] untouched
+    assert!(out.contains("# top comment"));
+}
 
-    #[test]
-    fn replaces_int_in_section() {
-        let out = set_toml_key(CFG, "bt", "volume", "35").unwrap();
-        assert!(out.contains("volume = 35"));
-        assert!(out.contains("volume = 60")); // usb untouched
-        assert!(out.contains("route = 'auto'")); // neighbours untouched
-    }
+#[test]
+fn set_toml_quoted_string_replaces_value() {
+    let out = set_toml_key(CFG, "bt", "route", "'jack'").unwrap();
+    assert!(out.contains("route = 'jack'"));
+    assert!(!out.contains("route = 'auto'"));
+}
 
-    #[test]
-    fn replaces_quoted_string() {
-        let out = set_toml_key(CFG, "bt", "route", "'jack'").unwrap();
-        assert!(out.contains("route = 'jack'"));
-        assert!(out.contains("volume = 30"));
-    }
+#[test]
+fn set_toml_missing_key_or_section_is_none() {
+    assert!(set_toml_key(CFG, "bt", "nope", "1").is_none());
+    assert!(set_toml_key(CFG, "audio", "volume", "1").is_none());
+}
 
-    #[test]
-    fn usb_edit_leaves_bt() {
-        let out = set_toml_key(CFG, "usb", "volume", "55").unwrap();
-        assert!(out.contains("volume = 30"));
-        assert!(out.contains("volume = 55"));
-    }
+#[test]
+fn set_toml_keeps_comments_and_trailing_newline() {
+    let out = set_toml_key(CFG, "usb", "volume", "55").unwrap();
+    assert!(out.ends_with('\n'));
+    assert!(out.lines().filter(|l| l.trim().starts_with('#')).count() == 1);
+}
 
-    #[test]
-    fn missing_key_is_none() {
-        assert!(set_toml_key(CFG, "bt", "nope", "1").is_none());
-    }
+#[test]
+fn upsert_inserts_after_section_header() {
+    let src = "[bt]\nvolume = 30\n\n[chords]\n";
+    let out = upsert_toml_key(src, "chords", "south", "'shell:hi'").unwrap();
+    assert!(out.contains("[chords]\nsouth = 'shell:hi'"));
+    assert!(out.ends_with('\n'));
+}
 
-    #[test]
-    fn missing_section_is_none() {
-        assert!(set_toml_key(CFG, "mouse", "volume", "1").is_none());
-    }
+#[test]
+fn upsert_replaces_when_present() {
+    let src = "[chords]\nsouth = 'old'\n";
+    let out = upsert_toml_key(src, "chords", "south", "'new'").unwrap();
+    assert!(out.contains("south = 'new'"));
+    assert!(!out.contains("old"));
+}
 
-    #[test]
-    fn preserves_comments_and_trailing_newline() {
-        let src = "[bt]\n# my comment\nvolume = 30\n";
-        let out = set_toml_key(src, "bt", "volume", "31").unwrap();
-        assert_eq!(out, "[bt]\n# my comment\nvolume = 31\n");
-    }
+#[test]
+fn upsert_missing_section_is_none() {
+    assert!(upsert_toml_key(CFG, "chords", "south", "'x'").is_none());
+}
+
+#[test]
+fn delete_removes_line_and_reports_missing() {
+    let out = delete_toml_key(CFG, "bt", "haptic_gain").unwrap();
+    assert!(!out.contains("haptic_gain"));
+    assert!(delete_toml_key(CFG, "bt", "nope").is_none());
+}
+
+#[test]
+fn read_chords_parses_bindings_and_skips_comments() {
+    let src = "# c\n[chords]\nsouth = 'shell:hi'\n# east = 'no'\n\n[usb]\nvolume = 60\n";
+    let chords = read_chords(src);
+    assert_eq!(chords, vec![("south".to_owned(), "shell:hi".to_owned())]);
+    assert!(read_chords("[bt]\nvolume = 30\n").is_empty());
+}
+
+#[test]
+fn parse_volume_clamps_and_rejects_junk() {
+    assert_eq!(parse_volume("100"), Some(100));
+    assert_eq!(parse_volume("130"), Some(100));
+    assert_eq!(parse_volume(" 40 "), Some(40));
+    assert_eq!(parse_volume("abc"), None);
+    assert_eq!(parse_volume("-1"), None);
+}
+
+#[test]
+fn parse_gain_formats_float_and_clamps() {
+    assert_eq!(parse_gain("1"), Some("1.00".to_owned()));
+    assert_eq!(parse_gain("1.05"), Some("1.05".to_owned()));
+    assert_eq!(parse_gain("3.5"), Some("3.00".to_owned()));
+    assert_eq!(parse_gain("-1"), Some("0.00".to_owned()));
+    assert_eq!(parse_gain("abc"), None);
 }

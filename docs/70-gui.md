@@ -82,6 +82,30 @@ preserving splice (`set_toml_key`, unit-tested), then queues `reload`.
 TOML literal forms: route = `'auto'` (quoted lowercase), `haptic_gain`
 needs a decimal point (`1.0`), bools `true`/`false`.
 
+## Icon pipeline
+
+- `gui/icon.svg` — source of truth (user artwork: pink→purple gradient,
+  white "DS"). Hardened for font-less machines: font-family fallback
+  chain `Sofia Sans Extra Condensed → Bahnschrift → Arial Narrow →
+  Arial`, plus `textLength="118" lengthAdjust="spacingAndGlyphs"` so
+  the text fits the frame under any fallback.
+- `gui/src/bin/icongen.rs` — resvg rasterizer:
+  `cargo run --manifest-path gui/Cargo.toml --bin icongen --
+  gui/icon.svg gui/icon.png 256`. resvg 0.46 API notes:
+  `Tree::from_data(data, &opt)` (2 args), `Options::fontdb` is
+  `Arc<fontdb::Database>` — load fonts via `opt.fontdb_mut()`.
+- `gui/icon.ico` — PNG-compressed ICO container (ICONDIR + 1
+  ICONDIRENTRY + raw PNG bytes, offset 22) wrapped by a PowerShell
+  one-liner from `icon.png`. Vista+ shells accept PNG inside ICO.
+- Runtime: `main.rs` resolves `icon.ico` next to the exe, falling back
+  to the crate dir for dev runs; `AppOptions.icon` feeds the nsh
+  window/taskbar icon (`LoadImageW`, skipped when the exe carries its
+  own icon). The tray glyph is independent: `icon_svg()` in lib.rs
+  embeds the same artwork as a percent-encoded SVG data URI; tray
+  state lives in the tooltip text, not the glyph.
+- Regeneration after editing the SVG: icongen → PNG, rewrap ICO,
+  rebuild GUI (tray glyph is compiled in), redeploy exe + icon.ico.
+
 ## Verification trail
 
 - Rust probe client (`examples/pipe_probe.exe`): hello, get-status,

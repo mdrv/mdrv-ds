@@ -43,6 +43,9 @@ pub struct Status {
     pub haptic_gain: f32,
     /// true when config.toml parsed cleanly at the last poll
     pub config_valid: bool,
+    /// Parse error text when `config_valid` is false, else empty.
+    #[serde(default)]
+    pub config_error: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -75,6 +78,7 @@ impl Default for Shared {
                 haptics: false,
                 haptic_gain: 1.0,
                 config_valid: true,
+                config_error: String::new(),
             }),
             version: AtomicU64::new(0),
         }
@@ -117,9 +121,15 @@ fn log_snapshot() -> Vec<String> {
 /// Collects a fresh [`Status`] from live daemon state + a fresh config
 /// read. Called every 2 s by the daemon's poller thread.
 pub fn collect_status(cfg_path: &std::path::Path) -> Status {
-    let (config_valid, s) = match crate::config::Settings::load(cfg_path) {
-        Ok(s) => (true, s),
-        Err(_) => (false, crate::config::Settings::load_or_default(cfg_path)),
+    let (config_valid, config_error, s) = match crate::config::Settings::load(cfg_path) {
+        Ok(s) => (true, String::new(), s),
+        Err(e) => {
+            let mut msg = e.to_string();
+            if msg.len() > 160 {
+                msg.truncate(160);
+            }
+            (false, msg, crate::config::Settings::load_or_default(cfg_path))
+        }
     };
     let pad = crate::pad::find_pads().into_iter().next();
     let transport = pad
@@ -148,6 +158,7 @@ pub fn collect_status(cfg_path: &std::path::Path) -> Status {
         haptics: s.bt.haptics,
         haptic_gain: s.bt.haptic_gain,
         config_valid,
+        config_error,
     }
 }
 
@@ -480,6 +491,7 @@ mod tests {
             haptics: true,
             haptic_gain: 1.0,
             config_valid: true,
+            config_error: String::new(),
         };
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v["transport"], "bt");

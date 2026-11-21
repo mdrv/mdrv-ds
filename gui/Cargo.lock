@@ -1605,8 +1605,10 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-platform-windows",
+ "resvg",
  "serde",
  "serde_json",
+ "tiny-skia",
 ]
 
 [[package]]
