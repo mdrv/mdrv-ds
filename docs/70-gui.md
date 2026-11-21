@@ -77,8 +77,12 @@ it never pretends they applied.
 
 ## Config editing
 
-GUI writes `%APPDATA%\mdrv-ds\config.toml` via a comment/format
-preserving splice (`set_toml_key`, unit-tested), then queues `reload`.
+GUI writes `%APPDATA%\mdrv-ds\config.toml` with `toml_edit`
+(format-preserving full-document model: `set_toml_key` /
+`upsert_toml_key` / `delete_toml_key`, unit-tested — keeps comments,
+inline trailing comments, multi-line arrays and key order), then
+queues `reload`. The document must parse before any write: a broken
+file is refused, not mangled.
 TOML literal forms: route = `'auto'` (quoted lowercase), `haptic_gain`
 needs a decimal point (`1.0`), bools `true`/`false`.
 

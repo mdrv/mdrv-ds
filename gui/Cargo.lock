@@ -1609,6 +1609,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tiny-skia",
+ "toml_edit",
 ]
 
 [[package]]

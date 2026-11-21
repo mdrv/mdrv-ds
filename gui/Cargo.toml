@@ -16,6 +16,10 @@ nsh-base = "0.6.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 env_logger = "0.11"
+# Format-preserving TOML editing for the config knob writes (keeps
+# comments, inline decor and key order that the old line-splicer could
+# eat: trailing comments, multi-line arrays, dotted keys).
+toml_edit = "0.22"
 # For the icongen helper bin (rasterizes icon.svg -> icon.png/icon.ico
 # sources). Same versions nsh's svg feature already compiles.
 resvg = "0.46"

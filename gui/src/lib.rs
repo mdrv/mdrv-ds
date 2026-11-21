@@ -26,6 +26,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use toml_edit::DocumentMut;
 
 pub const PIPE_NAME: &str = "\\\\.\\pipe\\mdrv-ds";
 pub const PROTO: u32 = 1;
@@ -106,99 +107,71 @@ fn native(registry: &mut Registry) {
 
 // ------------------------------------------------- config editing
 
-/// Replaces `key = ...` with `key = value` inside `[section]`,
-/// preserving every other line, all comments and formatting. `None` if
-/// the section or the key is missing. `value` is the raw TOML literal
-/// (`35`, `'auto'`, `true`, `1.0`).
+/// Parses `src` as a full TOML document. `None` if the document itself
+/// does not parse (the GUI then refuses to write rather than mangling
+/// a broken file).
+fn toml_doc(src: &str) -> Option<DocumentMut> {
+    src.parse::<DocumentMut>().ok()
+}
+
+/// Parses `value` (a raw TOML literal: `35`, `'auto'`, `true`, `1.0`,
+/// `[1, 2]`) into a `toml_edit` item. `None` on anything that is not a
+/// single well-formed TOML value (junk or newlines included).
+fn toml_value(value: &str) -> Option<toml_edit::Item> {
+    let frag = format!("__v = {value}").parse::<DocumentMut>().ok()?;
+    Some(frag["__v"].clone())
+}
+
+fn decor_text(r: Option<&toml_edit::RawString>) -> String {
+    r.and_then(|s| s.as_str()).unwrap_or("").to_owned()
+}
+
+/// Replaces `key` inside `[section]`, keeping every other key, all
+/// comments and formatting (toml_edit is format-preserving). The old
+/// value's inline decor is carried onto the new value, so a trailing
+/// comment like `volume = 30 # mixer note` survives the edit. `None`
+/// if the section or the key is missing.
 fn set_toml_key(src: &str, section: &str, key: &str, value: &str) -> Option<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut in_section = false;
-    let mut replaced = false;
-    for line in src.lines() {
-        let t = line.trim();
-        if t.starts_with('[') && t.ends_with(']') {
-            if in_section && !replaced {
-                return None; // section ended without the key
-            }
-            in_section = t[1..t.len() - 1].trim() == section;
-            out.push(line.to_owned());
-            continue;
-        }
-        if in_section && !replaced {
-            if let Some(eq) = t.find('=') {
-                if t[..eq].trim() == key {
-                    let indent_len = line.len() - line.trim_start().len();
-                    out.push(format!("{}{} = {}", &line[..indent_len], key, value));
-                    replaced = true;
-                    continue;
-                }
-            }
-        }
-        out.push(line.to_owned());
+    let mut doc = toml_doc(src)?;
+    let mut fresh = toml_value(value)?;
+    let tbl = doc.get_mut(section)?.as_table_mut()?;
+    let slot = tbl.get_mut(key)?;
+    let (prefix, suffix) = match slot.as_value() {
+        Some(v) => (decor_text(v.decor().prefix()), decor_text(v.decor().suffix())),
+        None => (String::new(), String::new()),
+    };
+    if let toml_edit::Item::Value(v) = &mut fresh {
+        v.decor_mut()
+            .set_prefix(if prefix.is_empty() { " " } else { prefix.as_str() });
+        v.decor_mut().set_suffix(suffix.as_str());
     }
-    if !replaced {
-        return None;
-    }
-    let trailing = if src.ends_with('\n') { "\n" } else { "" };
-    Some(out.join("\n") + trailing)
+    *slot = fresh;
+    Some(doc.to_string())
 }
 
-/// Like `set_toml_key`, but inserts the key right after the section
-/// header when it is missing (chord bindings may be absent entirely).
-/// `None` if the section itself is missing.
+/// Like `set_toml_key`, but appends the key at the end of `[section]`
+/// when it is missing (chord bindings may be absent entirely). `None`
+/// if the section itself is missing.
 fn upsert_toml_key(src: &str, section: &str, key: &str, value: &str) -> Option<String> {
-    if set_toml_key(src, section, key, value).is_some() {
-        return set_toml_key(src, section, key, value);
+    if let Some(out) = set_toml_key(src, section, key, value) {
+        return Some(out);
     }
-    let mut out: Vec<String> = Vec::new();
-    let mut inserted = false;
-    for line in src.lines() {
-        let t = line.trim();
-        out.push(line.to_owned());
-        if !inserted
-            && t.starts_with('[')
-            && t.ends_with(']')
-            && t[1..t.len() - 1].trim() == section
-        {
-            out.push(format!("{key} = {value}"));
-            inserted = true;
-        }
-    }
-    if !inserted {
-        return None;
-    }
-    let trailing = if src.ends_with('\n') { "\n" } else { "" };
-    Some(out.join("\n") + trailing)
+    let mut doc = toml_doc(src)?;
+    let fresh = toml_value(value)?;
+    let tbl = doc.get_mut(section)?.as_table_mut()?;
+    tbl.insert(key, fresh);
+    Some(doc.to_string())
 }
 
-/// Removes `key = ...` from `[section]`. `None` if the key was not
-/// there (idempotent for the caller: Either-Ok-or-leave-it).
+/// Removes `key` from `[section]`. `None` if the key was not there
+/// (idempotent for the caller: Either-Ok-or-leave-it).
 fn delete_toml_key(src: &str, section: &str, key: &str) -> Option<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut in_section = false;
-    let mut removed = false;
-    for line in src.lines() {
-        let t = line.trim();
-        if t.starts_with('[') && t.ends_with(']') {
-            in_section = t[1..t.len() - 1].trim() == section;
-            out.push(line.to_owned());
-            continue;
-        }
-        if in_section && !removed {
-            if let Some(eq) = t.find('=') {
-                if t[..eq].trim() == key {
-                    removed = true;
-                    continue; // drop the line
-                }
-            }
-        }
-        out.push(line.to_owned());
-    }
-    if !removed {
+    let mut doc = toml_doc(src)?;
+    let tbl = doc.get_mut(section)?.as_table_mut()?;
+    if tbl.remove(key).is_none() {
         return None;
     }
-    let trailing = if src.ends_with('\n') { "\n" } else { "" };
-    Some(out.join("\n") + trailing)
+    Some(doc.to_string())
 }
 
 /// Parses the `[chords]` section: every `key = 'value'` string binding.
@@ -1203,6 +1176,35 @@ fn delete_removes_line_and_reports_missing() {
     let out = delete_toml_key(CFG, "bt", "haptic_gain").unwrap();
     assert!(!out.contains("haptic_gain"));
     assert!(delete_toml_key(CFG, "bt", "nope").is_none());
+}
+
+#[test]
+fn set_toml_preserves_trailing_comment_on_line() {
+    let src = "[bt]\nvolume = 30 # mixer note\n";
+    let out = set_toml_key(src, "bt", "volume", "45").unwrap();
+    assert!(out.contains("volume = 45 # mixer note"));
+}
+
+#[test]
+fn set_toml_handles_multiline_array_value() {
+    let src = "[calibration]\nblock = [1, 2]\n";
+    let out = set_toml_key(src, "calibration", "block", "[3, 4]").unwrap();
+    assert!(out.contains("block = [3, 4]"));
+}
+
+#[test]
+fn set_toml_rejects_junk_value() {
+    assert!(set_toml_key(CFG, "bt", "volume", "bogus!!").is_none());
+    assert!(set_toml_key(CFG, "bt", "volume", "1\n2").is_none());
+}
+
+#[test]
+fn upsert_appends_at_section_end_when_other_keys_exist() {
+    let src = "[chords]\nr3 = 'x'\n";
+    let out = upsert_toml_key(src, "chords", "south", "'y'").unwrap();
+    let r3 = out.find("r3").unwrap();
+    let south = out.find("south").unwrap();
+    assert!(r3 < south); // appended after the existing binding
 }
 
 #[test]
