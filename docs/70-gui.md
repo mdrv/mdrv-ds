@@ -106,6 +106,35 @@ needs a decimal point (`1.0`), bools `true`/`false`.
 - Regeneration after editing the SVG: icongen → PNG, rewrap ICO,
   rebuild GUI (tray glyph is compiled in), redeploy exe + icon.ico.
 
+## Design pass (mdrv-oq kinship, 2026-11)
+
+After the first shipped look, the dashboard was reworked to the
+sibling project's design language (and the nsh design guides):
+
+- **Titled cards** instead of bare rows: `card(title, rows)` =
+  `flex_col().gap(10).p(12).rounded(theme radius).bg(theme().card)`
+  with a muted 13pt title. The Status tab holds two cards ("Live",
+  "Knobs"); Chords and Log are single cards.
+- **Status and Knobs merged** — one tab: live state answers "what is
+  it doing now", the knob rows below edit it; separate tabs split one
+  feature across two screens for no reason.
+- **setting_row knobs**: name (muted 13pt) with the live value stacked
+  under it (gap 2), controls right-aligned — same shape as mdrv-oq.
+- **Quiet tabs** (`tab_chip`): inactive = transparent + muted text,
+  active = `secondary` + normal text. A fully inverted active tab read
+  heavy.
+- **Token-only colors**: hover is derived, not a hex pair —
+  `hover_bg() = AdaptiveColor::new(secondary.light.darken(0.08),
+  secondary.dark.lighten(0.08))` (~8% lightness step; the first ~25%
+  cut read as a color flip). Rationale: the default theme's `accent`
+  equals `secondary` exactly (shadcn neutral), so the token is useless
+  as a hover. Radii come from `theme().radius`.
+- States stay: hover wash + `theme().ring` focus border (Tab cycling),
+  `AdaptiveColor::TRANSPARENT` until focused.
+
+KB write-up: `C:\x\m\v270\nsh\20-hover-focus-tabs.md` (hover/focus/Tab
+patterns, the accent==secondary trap, tested step sizes).
+
 ## Verification trail
 
 - Rust probe client (`examples/pipe_probe.exe`): hello, get-status,
