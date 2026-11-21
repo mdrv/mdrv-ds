@@ -470,8 +470,14 @@ fn chip(
         .px(px(10.0))
         .py(px(4.0))
         .rounded(px(6.0))
+        // Always-on 1px border so the focus ring from keyboard Tab
+        // cycling has width to color; invisible until focused.
+        .border_1()
+        .border_color(AdaptiveColor::TRANSPARENT)
         .bg(move || theme().secondary)
         .text_color(move || theme().secondary_foreground)
+        .hover(|s| s.bg(move || theme().accent))
+        .focus(|s| s.border_color(move || theme().ring))
         .on_press(on_press)
         .child(text(label).text_size(px(13.0)))
 }
@@ -488,6 +494,8 @@ fn active_chip(
         .px(px(10.0))
         .py(px(4.0))
         .rounded(px(6.0))
+        .border_1()
+        .border_color(AdaptiveColor::TRANSPARENT)
         .bg(move || {
             if active() {
                 theme().foreground
@@ -502,6 +510,8 @@ fn active_chip(
                 theme().secondary_foreground
             }
         })
+        .hover(|s| s.bg(move || theme().accent))
+        .focus(|s| s.border_color(move || theme().ring))
         .on_press(on_press)
         .child(text(label).text_size(px(13.0)))
 }
