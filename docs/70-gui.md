@@ -135,6 +135,15 @@ sibling project's design language (and the nsh design guides):
 KB write-up: `C:\x\m\v270\nsh\20-hover-focus-tabs.md` (hover/focus/Tab
 patterns, the accent==secondary trap, tested step sizes).
 
+## Protocol notes
+
+- The daemon sends `hello` **followed immediately by the current
+  status** on every client connect (push-on-connect). Pushes on change
+  alone would leave a late joiner on default-zero status — which
+  rendered as "Config invalid" with 0% volumes in the GUI. Belt and
+  braces: the GUI also sends a `get-status` request right after
+  connecting. Any new client should do one of the two.
+
 ## Verification trail
 
 - Rust probe client (`examples/pipe_probe.exe`): hello, get-status,

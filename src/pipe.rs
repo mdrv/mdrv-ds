@@ -337,6 +337,14 @@ fn accept_loop(srv: Arc<Srv>) -> impl FnOnce() {
 fn session_loop(srv: Arc<Srv>, c: Arc<Client>) -> impl FnOnce() {
     move || {
         c.write(&out_hello());
+        // Late joiners need the current status immediately: pushes only
+        // flow on version bumps, so a fresh client would otherwise sit
+        // on defaults (config_valid=false -> "Config invalid") until
+        // the next state change.
+        {
+            let st = srv.shared.status.lock().unwrap();
+            c.write(&out_status(&st));
+        }
         let mut buf = [0u8; 4096];
         let mut acc: Vec<u8> = Vec::new();
         loop {

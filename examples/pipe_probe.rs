@@ -11,16 +11,17 @@ fn main() {
         .open("\\\\.\\pipe\\mdrv-ds")
         .expect("pipe open");
     let mut w = f.try_clone().unwrap();
-    writeln!(w, r#"{{"v":1,"cmd":"get-status"}}"#).unwrap();
+    // Optional arg: a control command to send after "hello" (default get-status).
+    let cmd = std::env::args().nth(1).unwrap_or_else(|| r#"get-status"#.to_owned());
+    writeln!(w, r#"{{"v":1,"cmd":"{}"}}"#, cmd).unwrap();
     let reader = std::thread::spawn(move || {
         let r = BufReader::new(f);
         for line in r.lines() {
             let l = line.expect("read");
-            let head: String = l.chars().take(96).collect();
-            println!("RECV {} {}", l.len(), head);
+            println!("RECV {} {}", l.len(), l);
         }
         println!("READER-EOF");
     });
-    std::thread::sleep(Duration::from_secs(10));
+    std::thread::sleep(Duration::from_secs(4));
     println!("probe done");
 }

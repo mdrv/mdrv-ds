@@ -314,6 +314,13 @@ fn pipe_loop(cell: CellRef, cmds: CmdQ) {
             continue;
         };
         cell.lock().unwrap().connected = true;
+        // Ask for the current status right away: the daemon pushes only
+        // on change, so without this a late joiner shows defaults
+        // ("Config invalid", 0% volumes) until something changes.
+        if let Ok(mut w0) = file.try_clone() {
+            let line = format!("{{\"v\":{PROTO},\"cmd\":\"get-status\"}}");
+            let _ = writeln!(w0, "{line}").and_then(|_| w0.flush());
+        }
         // Command pump: dies silently when the pipe breaks; a fresh one
         // is spawned on the next connect. 200 ms drain cadence is fine
         // for human-triggered reloads.
