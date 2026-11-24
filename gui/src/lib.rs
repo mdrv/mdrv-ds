@@ -617,6 +617,7 @@ fn chip(
         .hover(|s| s.bg(hover_bg()))
         .active(|s| s.bg(press_bg()))
         .focus(|s| s.border_color(move || theme().ring))
+        .cursor_pointer()
         .on_press(on_press)
         .child(text(label).text_size(px(13.0)))
 }
@@ -666,6 +667,7 @@ fn tab_chip(
             }
         })
         .focus(|s| s.border_color(move || theme().ring))
+        .cursor_pointer()
         .on_press(on_press)
         .child(text(label).text_size(px(13.0)))
 }
@@ -760,6 +762,7 @@ fn num_input(
         .hover(|s| s.bg(hover_bg()))
         .active(|s| s.bg(press_bg()))
         .focus(|s| s.border_color(move || theme().ring))
+        .cursor(nsh_core::element::Cursor::Text)
         .child(
             input()
                 .flex_1()
@@ -852,7 +855,7 @@ impl Tab {
 }
 
 fn tab_bar(tab: Signal<Tab>) -> impl IntoElement {
-    let mut v = view().flex_row().gap(px(4.0)).w_full().px(px(20.0));
+    let mut v = view().flex_row().flex_wrap().gap(px(4.0)).w_full().px(px(20.0));
     for t in Tab::ALL {
         let tab2 = tab.clone();
         let tab3 = tab.clone();
@@ -1286,19 +1289,23 @@ pub fn App() -> impl IntoElement {
         .flex_col()
         .bg(move || theme().background)
         .text_color(move || theme().foreground)
-        // Header: identity + daemon link + theme + Hide.
+        // Header: identity + daemon link + theme + Hide. Wraps so the
+        // chips are never clipped by the title on a narrow window.
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .w_full()
                 .items_center()
-                .justify_between()
+                .gap(px(8.0))
                 .px(px(20.0))
                 .pt(px(10.0))
                 .pb(px(8.0))
                 .child(
                     view()
                         .flex_col()
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
                         .gap(px(2.0))
                         .child(text("mdrv-ds \u{b7} DualSense audio").text_size(px(15.0)))
                         .child(
@@ -1316,6 +1323,10 @@ pub fn App() -> impl IntoElement {
                 .child(
                     view()
                         .flex_row()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_wrap()
+                        .justify_end()
                         .gap(px(6.0))
                         .child(chip(
                             move || {

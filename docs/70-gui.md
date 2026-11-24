@@ -217,6 +217,14 @@ sibling project's design language (and the nsh design guides):
   narrow window the controls wrap to their own lines and stay inside the
   card (verified at 260px: no pixel past the card border). The row itself
   also wraps, so a very tight window stacks the label above the controls.
+  The header wraps the same way: the title block shrinks, the chip group
+  is `flex_1` + `justify_end`, and the `theme:`/`Hide` chips drop to a
+  second right-aligned line instead of being clipped (verified at 260px).
+  The tab bar wraps too.
+- **Cursor**: every pressable is `.cursor_pointer()` and the number
+  fields `.cursor(Cursor::Text)`; the platform maps them to `IDC_HAND`/
+  `IDC_IBEAM` (verified through `GetCursorInfo`). Plain surfaces stay
+  arrows.
 
 KB write-up: `C:\x\m\v270\nsh\20-hover-focus-tabs.md` (hover/focus/Tab
 patterns, the accent==secondary trap, tested step sizes).
