@@ -205,12 +205,32 @@ sibling project's design language (and the nsh design guides):
   horizontal padding (the header/tab bar used to hug the frame while the
   cards sat 19px in). A 12px spacer child after the tab body keeps the
   last card clear of the frame at end-of-scroll.
-- **Root sizing**: the app root is `.flex_1().w_full().h_full()` with
-  plain `.p(0)`. `.p_safe_area()` shrinks the Windows layout (root painted
-  276 of 420 client px, header chips clipped); the scroll needs
-  `.w_full().min_h(px(0.0))` or it collapses to a narrow column. With the
-  root filling the window, end-of-scroll shows the last card's bottom
-  border and a ~134px gap before the frame instead of clipping flush.
+- **Root sizing**: a root without an explicit size lays out at its
+  *content's* width — the app painted 295-355 px inside a 420 px client
+  and the rest was bare window backdrop. `.p_safe_area()` also shrinks the
+  Windows layout, and `w_full`/`h_full` on the root do not fix it. The fix
+  is a `window.defaultSize` (420x640, `minSize` 300x400, `restoreBounds`)
+  in `gui/nsh.json`; the root is then plain
+  `.flex_1().flex_col().bg(theme().background)`. The scroll still needs
+  `.w_full().min_h(px(0.0))` or it collapses to a narrow column.
+- **Scrollbar** (it was wheel/keyboard only): the app registers a theme
+  through `nsh_base::set_scrollbar_theme` in `prepare_window()` and the
+  scroll keeps `.scrollbar(true)` — that is the core's built-in bar
+  (`crates/nsh-core/src/core/scrollbars.rs` inserts it as a pinned
+  decoration over the viewport), not a hand-mounted `Scrollbar`: a manual
+  one lands in *content* coordinates, so the thumb slid away while
+  dragging and its strip swallowed the wheel. The look is a 12 px strip
+  (`absolute inset-y-0 right-0 w-3 p-1`) with a 4 px full-radius thumb,
+  invisible until the pointer is over the strip, `ScrollbarMode::Hover`,
+  fade in 120ms / out 200ms, idle 1200ms, `min_thumb_length` 40px, and
+  `bg-foreground/20` → `/35` hover → `/50` active (measured light
+  `#CECECE`/`#848484` on `#FFFFFF`, dark `#3C3C3C`/`#828282`). Because
+  `scrollbar(true)` reserves a column, the **scroll paints
+  `theme().background`** — without it a bare backdrop band appears down
+  the right edge. Verified: hover reveals and hides again after idle, the
+  thumb drags and keeps position, track presses page, the wheel still
+  scrolls over the strip, and at a 260 px window the bar stays inside the
+  client (content stops 14 px short).
 - **Narrow windows**: the controls group (`chips`) is `.flex_1().min_w(0)`
   with `.flex_wrap().justify_end()`, chips are `flex_shrink(0)` with a
   40px floor and the fields a 52px floor under their 96px default, so on a
@@ -228,8 +248,9 @@ sibling project's design language (and the nsh design guides):
 
 KB write-up: `C:\x\m\v270\nsh\20-hover-focus-tabs.md` — the shared
 best-practices guide (Tab cycling is engine-side, hover/pressed/focus
-token steps, pointer and text cursors, wrapping instead of clipping,
-contrast traps, and a ship checklist for each screen).
+token steps, pointer and text cursors, wrapping instead of clipping, the
+built-in scrollbar, the content-sized-root trap, contrast traps, and a
+ship checklist for each screen).
 
 ## Protocol notes
 

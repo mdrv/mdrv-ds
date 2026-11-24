@@ -5,5 +5,10 @@
   "build": 0,
   "rust": ".",
   "root": "App",
-  "icon": "icon.png"
+  "icon": "icon.png",
+  "window": {
+    "defaultSize": { "width": 420, "height": 640 },
+    "minSize": { "width": 300, "height": 400 },
+    "restoreBounds": true
+  }
 }
