@@ -181,6 +181,12 @@ sibling project's design language (and the nsh design guides):
 - States stay: hover wash + `theme().ring` focus border (Tab cycling),
   `AdaptiveColor::TRANSPARENT` until focused. The active tab keeps its
   `secondary` fill without a hover wash — it is already the destination.
+- **Pressed** (finishing checklist): every pressable deepens its wash one
+  more step on hold — `press_bg() = secondary.light.darken(0.20) /
+  secondary.dark.lighten(0.30)`. Measured in the app: light `#F5F5F5` →
+  `#A1A1A1` pressed vs `#E1E1E1` hovered, dark `#262626` → `#313131` vs
+  `#292929`. Same token, so pressed can never fall behind hover. The
+  active tab stays `secondary` on both.
 - **Card separation** (found by the pixel audit): the shadcn light theme
   has `card == background`, so white-on-white cards dissolved. Cards now
   take `card_bg() = card.light.darken(0.055)` (≈`#F1F1F1`, 1.13:1) plus a

@@ -560,6 +560,15 @@ fn hover_bg() -> AdaptiveColor {
     AdaptiveColor::new(s.light.darken(0.08), s.dark.lighten(0.08))
 }
 
+/// Pressed wash: the hover step pushed further, so a held control reads as
+/// held. Same token, so the two states never drift apart. Calibrated in the
+/// running app: light `#F5F5F5` → `#A1A1A1`, dark `#262626` → `#313131`
+/// against a `#E1E1E1` / `#292929` hover.
+fn press_bg() -> AdaptiveColor {
+    let s = theme().secondary;
+    AdaptiveColor::new(s.light.darken(0.20), s.dark.lighten(0.30))
+}
+
 /// Placeholder text: a step more contrast than `muted_foreground` so it
 /// clears 4.5:1 on the `secondary` field background in both themes.
 /// Resolved through `element::color` (one appearance), so it must be passed
@@ -598,6 +607,7 @@ fn chip(
         .bg(move || theme().secondary)
         .text_color(move || theme().secondary_foreground)
         .hover(|s| s.bg(hover_bg()))
+        .active(|s| s.bg(press_bg()))
         .focus(|s| s.border_color(move || theme().ring))
         .on_press(on_press)
         .child(text(label).text_size(px(13.0)))
@@ -611,6 +621,7 @@ fn tab_chip(
 ) -> impl IntoElement {
     let active_fg = active.clone();
     let active_hover = active.clone();
+    let active_press = active.clone();
     view()
         .px(px(10.0))
         .py(px(4.0))
@@ -629,6 +640,13 @@ fn tab_chip(
                 s
             } else {
                 s.bg(hover_bg())
+            }
+        })
+        .active(move |s| {
+            if active_press() {
+                s
+            } else {
+                s.bg(press_bg())
             }
         })
         .text_color(move || {
@@ -715,8 +733,12 @@ fn num_input(
         .px(px(8.0))
         .py(px(3.0))
         .rounded(move || theme().radius)
+        .border_1()
+        .border_color(AdaptiveColor::TRANSPARENT)
         .bg(move || theme().secondary)
         .hover(|s| s.bg(hover_bg()))
+        .active(|s| s.bg(press_bg()))
+        .focus(|s| s.border_color(move || theme().ring))
         .child(
             input()
                 .flex_1()
