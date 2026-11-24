@@ -562,16 +562,25 @@ fn hover_bg() -> AdaptiveColor {
 
 /// Placeholder text: a step more contrast than `muted_foreground` so it
 /// clears 4.5:1 on the `secondary` field background in both themes.
+/// Resolved through `element::color` (one appearance), so it must be passed
+/// as a closure — a resolved value would freeze at the build appearance.
 fn placeholder_color() -> Hsla {
     let m = theme().muted_foreground;
     nsh_core::element::color(AdaptiveColor::new(m.light.darken(0.05), m.dark.lighten(0.04)))
 }
 
-/// Card fill: one step off the page in light (white-on-white cards have no
-/// edge), exactly `card` in dark where the page is already dark.
+/// Card fill: a clear step off the page in light (white-on-white cards have
+/// no edge), exactly `card` in dark where the page is already dark.
 fn card_bg() -> AdaptiveColor {
     let c = theme().card;
-    AdaptiveColor::new(c.light.darken(0.02), c.dark)
+    AdaptiveColor::new(c.light.darken(0.055), c.dark)
+}
+
+/// Card hairline: one step darker than the page border in light so the
+/// card reads as a surface even before its fill is noticed.
+fn card_border() -> AdaptiveColor {
+    let b = theme().border;
+    AdaptiveColor::new(b.light.darken(0.05), b.dark)
 }
 
 fn chip(
@@ -680,7 +689,7 @@ fn card(
         .p(px(12.0))
         .rounded(move || theme().radius)
         .border_1()
-        .border_color(move || theme().border)
+        .border_color(move || card_border())
         .bg(move || card_bg())
         .child(
             text(title)
@@ -716,7 +725,7 @@ fn num_input(
                 // Placeholder is the only reading of an empty field, so it
                 // gets a step more contrast than `muted_foreground` (which
                 // sits at 3.7:1 on `secondary` in light).
-                .placeholder_color(placeholder_color())
+                .placeholder_color(move || placeholder_color())
                 .on_change(on_change),
         )
 }
@@ -838,10 +847,7 @@ fn status_tab(
     let cell_bt = cell.clone();
     let cell_usb = cell.clone();
     let cell_gain = cell.clone();
-    view()
-        .flex_col()
-        .w_full()
-        .gap(px(12.0))
+    view().flex_col().w_full().gap(px(12.0))
         .child(card("Live", [
             row("Pad", move || pad_label(&status.get())).into_element(),
             row("Battery", move || battery_label(&status.get())).into_element(),
@@ -1231,8 +1237,9 @@ pub fn App() -> impl IntoElement {
 
     view()
         .flex_1()
+        .w_full()
+        .h_full()
         .flex_col()
-        .p_safe_area()
         .bg(move || theme().background)
         .text_color(move || theme().foreground)
         // Header: identity + daemon link + theme + Hide.
@@ -1294,15 +1301,12 @@ pub fn App() -> impl IntoElement {
         )
         .child(tab_bar(tab_for_bar))
         .child(
-            scroll().flex_1().child(
-                view()
-                    .flex_col()
-                    .w_full()
-                    .gap(px(12.0))
+            // `min_h(0)` + `w_full()` make the scroll size itself instead of
+            // growing past the window: without them the box collapsed in
+            // width or the card was cut with no scrollbar and no wheel.
+            scroll().flex_1().w_full().min_h(px(0.0)).scrollbar(false).child(
+                view().flex_col().w_full().gap(px(12.0))
                     .p(px(20.0))
-                    // Clear the frame even when the card is taller than the
-                    // viewport; the top gap alone made the card look clipped.
-                    .pb(px(24.0))
                     .child(each(
                         move || vec![tab.get()],
                         |t: &Tab| *t,
@@ -1322,7 +1326,11 @@ pub fn App() -> impl IntoElement {
                                 Tab::Log => log_tab(logtail_panel.clone()).into_element(),
                             }
                         },
-                    )),
+                    ))
+                    // A spacer child, not content padding: padding on the
+                    // scrolled view is dropped when the content is taller than
+                    // the viewport, so the card still ended flush on the frame.
+                    .child(view().w_full().h(px(12.0))),
             ),
         )
 }

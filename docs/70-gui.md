@@ -183,19 +183,27 @@ sibling project's design language (and the nsh design guides):
   `secondary` fill without a hover wash — it is already the destination.
 - **Card separation** (found by the pixel audit): the shadcn light theme
   has `card == background`, so white-on-white cards dissolved. Cards now
-  take `card_bg() = card.light.darken(0.02)` (≈`#FAFAFA`) plus a 1px
-  `theme().border` line; dark stays `card`. Never rely on `card` alone
-  for elevation in this theme family.
+  take `card_bg() = card.light.darken(0.055)` (≈`#F1F1F1`, 1.13:1) plus a
+  1px `card_border() = border.light.darken(0.05)` line; dark stays `card`.
+  Never rely on `card` alone for elevation in this theme family.
 - **Placeholder contrast**: the input placeholder is the only reading of
   an empty field, so it takes
   `color(muted_foreground.light.darken(0.05), muted_foreground.dark.lighten(0.04))`
-  (~5.3:1 light, ~8:1 dark) through `nsh_core::element::color`, which
+  (~4.8:1 light, ~6.3:1 dark) through `nsh_core::element::color`, which
   resolves the active appearance — `placeholder_color` wants one `Hsla`,
-  not an adaptive pair. Inputs hover like chips.
+  not an adaptive pair, and it must be passed as a **closure** or the
+  colour freezes at build time in whatever appearance was active. Inputs
+  hover like chips.
 - **Gutter**: header, tab bar and scroll content share the same 20px
   horizontal padding (the header/tab bar used to hug the frame while the
-  cards sat 19px in). Content carries 24px bottom padding so a long card
-  clears the frame instead of clipping flush against it.
+  cards sat 19px in). A 12px spacer child after the tab body keeps the
+  last card clear of the frame at end-of-scroll.
+- **Root sizing**: the app root is `.flex_1().w_full().h_full()` with
+  plain `.p(0)`. `.p_safe_area()` shrinks the Windows layout (root painted
+  276 of 420 client px, header chips clipped); the scroll needs
+  `.w_full().min_h(px(0.0))` or it collapses to a narrow column. With the
+  root filling the window, end-of-scroll shows the last card's bottom
+  border and a ~134px gap before the frame instead of clipping flush.
 
 KB write-up: `C:\x\m\v270\nsh\20-hover-focus-tabs.md` (hover/focus/Tab
 patterns, the accent==secondary trap, tested step sizes).
