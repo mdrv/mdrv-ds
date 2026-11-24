@@ -210,6 +210,12 @@ sibling project's design language (and the nsh design guides):
   `.w_full().min_h(px(0.0))` or it collapses to a narrow column. With the
   root filling the window, end-of-scroll shows the last card's bottom
   border and a ~134px gap before the frame instead of clipping flush.
+- **Narrow windows**: the controls group (`chips`) is `.flex_1().min_w(0)`
+  with `.flex_wrap().justify_end()`, chips are `flex_shrink(0)` with a
+  40px floor and the fields a 52px floor under their 96px default, so on a
+  narrow window the controls wrap to their own lines and stay inside the
+  card (verified at 260px: no pixel past the card border). The row itself
+  also wraps, so a very tight window stacks the label above the controls.
 
 KB write-up: `C:\x\m\v270\nsh\20-hover-focus-tabs.md` (hover/focus/Tab
 patterns, the accent==secondary trap, tested step sizes).

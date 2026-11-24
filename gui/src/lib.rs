@@ -394,7 +394,7 @@ fn pipe_loop(cell: CellRef, cmds: CmdQ) {
 // -------------------------------------------------- window + tray
 
 /// Close must hide (the tray keeps running); the title bar never quits.
-/// The window is shown on launch — the app is only started by hand (or the
+/// The window is shown on launch â€” the app is only started by hand (or the
 /// Start Menu shortcut), and closing it is how you get back to the tray.
 fn prepare_window() {
     let w = current_window();
@@ -562,7 +562,7 @@ fn hover_bg() -> AdaptiveColor {
 
 /// Pressed wash: the hover step pushed further, so a held control reads as
 /// held. Same token, so the two states never drift apart. Calibrated in the
-/// running app: light `#F5F5F5` → `#A1A1A1`, dark `#262626` → `#313131`
+/// running app: light `#F5F5F5` â†’ `#A1A1A1`, dark `#262626` â†’ `#313131`
 /// against a `#E1E1E1` / `#292929` hover.
 fn press_bg() -> AdaptiveColor {
     let s = theme().secondary;
@@ -572,7 +572,7 @@ fn press_bg() -> AdaptiveColor {
 /// Placeholder text: a step more contrast than `muted_foreground` so it
 /// clears 4.5:1 on the `secondary` field background in both themes.
 /// Resolved through `element::color` (one appearance), so it must be passed
-/// as a closure — a resolved value would freeze at the build appearance.
+/// as a closure â€” a resolved value would freeze at the build appearance.
 fn placeholder_color() -> Hsla {
     let m = theme().muted_foreground;
     nsh_core::element::color(AdaptiveColor::new(m.light.darken(0.05), m.dark.lighten(0.04)))
@@ -597,6 +597,8 @@ fn chip(
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     view()
+        .flex_shrink(0.0)
+        .min_w(px(40.0))
         .px(px(10.0))
         .py(px(4.0))
         .rounded(move || theme().radius)
@@ -623,6 +625,7 @@ fn tab_chip(
     let active_hover = active.clone();
     let active_press = active.clone();
     view()
+        .flex_shrink(0.0)
         .px(px(10.0))
         .py(px(4.0))
         .rounded(move || theme().radius)
@@ -670,11 +673,15 @@ fn knob_row(
 ) -> impl IntoElement {
     view()
         .flex_row()
+        .flex_wrap()
         .w_full()
+        .gap(px(8.0))
         .items_center()
         .justify_between()
         .child(
             view()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .flex_col()
                 .gap(px(2.0))
                 .child(
@@ -688,7 +695,13 @@ fn knob_row(
 }
 
 fn chips(only: impl IntoIterator<Item = impl IntoElement>) -> impl IntoElement {
-    let mut v = view().flex_row().gap(px(6.0));
+    let mut v = view()
+        .flex_row()
+        .flex_wrap()
+        .flex_1()
+        .min_w(px(0.0))
+        .justify_end()
+        .gap(px(6.0));
     for c in only {
         v = v.child(c);
     }
@@ -729,7 +742,9 @@ fn num_input(
     placeholder: impl IntoReactive<String> + 'static,
 ) -> impl IntoElement {
     view()
+        .flex_shrink(0.0)
         .w(px(96.0))
+        .min_w(px(52.0))
         .px(px(8.0))
         .py(px(3.0))
         .rounded(move || theme().radius)
