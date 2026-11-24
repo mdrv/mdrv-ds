@@ -560,6 +560,20 @@ fn hover_bg() -> AdaptiveColor {
     AdaptiveColor::new(s.light.darken(0.08), s.dark.lighten(0.08))
 }
 
+/// Placeholder text: a step more contrast than `muted_foreground` so it
+/// clears 4.5:1 on the `secondary` field background in both themes.
+fn placeholder_color() -> Hsla {
+    let m = theme().muted_foreground;
+    nsh_core::element::color(AdaptiveColor::new(m.light.darken(0.05), m.dark.lighten(0.04)))
+}
+
+/// Card fill: one step off the page in light (white-on-white cards have no
+/// edge), exactly `card` in dark where the page is already dark.
+fn card_bg() -> AdaptiveColor {
+    let c = theme().card;
+    AdaptiveColor::new(c.light.darken(0.02), c.dark)
+}
+
 fn chip(
     label: impl IntoReactive<nsh_core::element::SharedString>,
     on_press: impl Fn() + 'static,
@@ -615,7 +629,6 @@ fn tab_chip(
                 theme().muted_foreground
             }
         })
-        .hover(|s| s.bg(hover_bg()))
         .focus(|s| s.border_color(move || theme().ring))
         .on_press(on_press)
         .child(text(label).text_size(px(13.0)))
@@ -666,7 +679,9 @@ fn card(
         .gap(px(10.0))
         .p(px(12.0))
         .rounded(move || theme().radius)
-        .bg(move || theme().card)
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || card_bg())
         .child(
             text(title)
                 .text_size(px(13.0))
@@ -692,7 +707,18 @@ fn num_input(
         .py(px(3.0))
         .rounded(move || theme().radius)
         .bg(move || theme().secondary)
-        .child(input().flex_1().value(value).placeholder(placeholder).on_change(on_change))
+        .hover(|s| s.bg(hover_bg()))
+        .child(
+            input()
+                .flex_1()
+                .value(value)
+                .placeholder(placeholder)
+                // Placeholder is the only reading of an empty field, so it
+                // gets a step more contrast than `muted_foreground` (which
+                // sits at 3.7:1 on `secondary` in light).
+                .placeholder_color(placeholder_color())
+                .on_change(on_change),
+        )
 }
 
 /// -5 / +5 volume chip; clamps 0-100 and reads the current value from
@@ -774,7 +800,7 @@ impl Tab {
 }
 
 fn tab_bar(tab: Signal<Tab>) -> impl IntoElement {
-    let mut v = view().flex_row().gap(px(4.0)).w_full();
+    let mut v = view().flex_row().gap(px(4.0)).w_full().px(px(20.0));
     for t in Tab::ALL {
         let tab2 = tab.clone();
         let tab3 = tab.clone();
@@ -1216,6 +1242,9 @@ pub fn App() -> impl IntoElement {
                 .w_full()
                 .items_center()
                 .justify_between()
+                .px(px(20.0))
+                .pt(px(10.0))
+                .pb(px(8.0))
                 .child(
                     view()
                         .flex_col()
@@ -1271,6 +1300,9 @@ pub fn App() -> impl IntoElement {
                     .w_full()
                     .gap(px(12.0))
                     .p(px(20.0))
+                    // Clear the frame even when the card is taller than the
+                    // viewport; the top gap alone made the card look clipped.
+                    .pb(px(24.0))
                     .child(each(
                         move || vec![tab.get()],
                         |t: &Tab| *t,

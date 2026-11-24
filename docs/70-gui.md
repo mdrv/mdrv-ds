@@ -179,7 +179,23 @@ sibling project's design language (and the nsh design guides):
   equals `secondary` exactly (shadcn neutral), so the token is useless
   as a hover. Radii come from `theme().radius`.
 - States stay: hover wash + `theme().ring` focus border (Tab cycling),
-  `AdaptiveColor::TRANSPARENT` until focused.
+  `AdaptiveColor::TRANSPARENT` until focused. The active tab keeps its
+  `secondary` fill without a hover wash — it is already the destination.
+- **Card separation** (found by the pixel audit): the shadcn light theme
+  has `card == background`, so white-on-white cards dissolved. Cards now
+  take `card_bg() = card.light.darken(0.02)` (≈`#FAFAFA`) plus a 1px
+  `theme().border` line; dark stays `card`. Never rely on `card` alone
+  for elevation in this theme family.
+- **Placeholder contrast**: the input placeholder is the only reading of
+  an empty field, so it takes
+  `color(muted_foreground.light.darken(0.05), muted_foreground.dark.lighten(0.04))`
+  (~5.3:1 light, ~8:1 dark) through `nsh_core::element::color`, which
+  resolves the active appearance — `placeholder_color` wants one `Hsla`,
+  not an adaptive pair. Inputs hover like chips.
+- **Gutter**: header, tab bar and scroll content share the same 20px
+  horizontal padding (the header/tab bar used to hug the frame while the
+  cards sat 19px in). Content carries 24px bottom padding so a long card
+  clears the frame instead of clipping flush against it.
 
 KB write-up: `C:\x\m\v270\nsh\20-hover-focus-tabs.md` (hover/focus/Tab
 patterns, the accent==secondary trap, tested step sizes).
