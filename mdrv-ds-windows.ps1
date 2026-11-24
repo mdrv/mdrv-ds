@@ -51,6 +51,62 @@ if ($Action -eq 'daemon-stop') {
     exit 0
 }
 
+if ($Action -eq 'open') {
+    # One-click launcher for the Start Menu shortcut: bring the daemon up
+    # if it is down, then the tray GUI. Safe to run repeatedly.
+    try { & $PSCommandPath daemon-start } catch { "daemon: $($_.Exception.Message)" }
+    $Action = 'gui-start'
+}
+
+if ($Action -eq 'shortcut') {
+    # Start Menu entry that runs this script's `open` verb, so the repo
+    # stays the single source of truth (no installer, no copied launch
+    # logic). -File needs an absolute path and quoting.
+    $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'mdrv-ds-windows.lnk'
+    $shell = New-Object -ComObject WScript.Shell
+    $s = $shell.CreateShortcut($lnk)
+    $s.TargetPath = (Get-Command powershell.exe).Source
+    $s.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" open"
+    $s.WorkingDirectory = $repo
+    $ico = "$env:LOCALAPPDATA\mdrv-ds-windows\icon.ico"
+    if (-not (Test-Path $ico)) { $ico = Join-Path $repo 'gui\icon.ico' }
+    if (Test-Path $ico) { $s.IconLocation = $ico }
+    $s.Description = 'mdrv-ds-windows - DualSense audio, haptics and input'
+    $s.Save()
+    "shortcut written: $lnk"
+    exit 0
+}
+
+if ($Action -eq 'shortcut-remove') {
+    $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'mdrv-ds-windows.lnk'
+    if (Test-Path $lnk) { Remove-Item $lnk -Force; "shortcut removed: $lnk" } else { "no shortcut at $lnk" }
+    exit 0
+}
+
+if ($Action -eq 'gui-autostart') {
+    # GUI at logon (separate from the daemon task). `on` uses the same
+    # `open` verb as the Start Menu shortcut; the daemon task may already
+    # run, `open` no-ops then.
+    $mode = if ($Rest) { $Rest[0] } else { 'status' }
+    $task = 'mdrv-ds-windows gui'
+    if ($mode -eq 'status') {
+        # schtasks writes its "not found" to stderr, which Stop turns into
+        # a terminating error here — so treat any throw as "off".
+        $out = ''
+        $ok = $true
+        try { $out = schtasks /query /tn $task 2>&1 | Out-String } catch { $ok = $false }
+        if ($ok) { 'gui autostart: on'; $out.Trim() } else { 'gui autostart: off' }
+        exit 0
+    }
+    if ($mode -eq 'off') {
+        try { schtasks /delete /tn $task /f | Out-Null } catch { 'gui autostart: already off' }
+        exit 0
+    }
+    $tr = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" open"
+    schtasks /create /tn $task /tr $tr /sc onlogon /rl limited /f
+    exit $LASTEXITCODE
+}
+
 if ($Action -eq 'gui-start') {
     # GUI is its own cargo workspace (gui/) - see docs/70-gui.md.
     $guiSrc = Join-Path $PSScriptRoot 'gui\target\release\mdrv-ds-gui.exe'

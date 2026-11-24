@@ -1,6 +1,6 @@
 # mdrv-ds-windows — DualSense toolkit for FF16
 
-Windows sibling of [mdrv-ds](E:\@\x\g\mdrv-ds) (Linux). FF16 is the only
+Windows sibling of `mdrv-ds` (Linux, `E:\@\x\g\mdrv-ds`). FF16 is the only
 Windows title: the pad must present as a **real DualSense** so its
 **audio-haptics** and **adaptive triggers** keep working. Everything here
 is identity-preserving by construction — no virtual pads, no HidHide, no
@@ -299,6 +299,25 @@ inert for movement (chords own the pad; no cursor wiggling mid-chord).
 .\mdrv-ds-windows.ps1 status
 .\mdrv-ds-windows.ps1 autostart on    # daemon at logon (hidden task, no time cap)
 .\mdrv-ds-windows.ps1 restore    # remove shim (config kept)
+```
+
+### Start Menu shortcut
+
+```powershell
+.\mdrv-ds-windows.ps1 shortcut         # Start Menu entry "mdrv-ds-windows"
+.\mdrv-ds-windows.ps1 shortcut-remove  # delete it
+```
+
+The entry runs this script's `open` verb (daemon up if down, then the tray
+GUI), so the repo stays the single source of truth — no installer and no
+second copy of the launch logic. It lives in the user's Start Menu
+(`%APPDATA%\Microsoft\Windows\Start Menu\Programs`), needs no admin, and
+breaks only if the repo moves (re-run `shortcut` after moving it).
+
+Optional GUI at logon (off by default — the daemon task is independent):
+
+```powershell
+.\mdrv-ds-windows.ps1 gui-autostart on|off|status
 ```
 
 `autostart on` self-deploys the daemon to

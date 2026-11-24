@@ -10,10 +10,11 @@
 //!
 //! Knobs marked LIVE are applied by the daemon within ~2 s of the
 //! reload command (the routing loop / BT sink re-read config.toml per
-//! cycle). Structural knobs (forward_device, buffer_ms, bitrate,
-//! chords, touch) need a daemon restart - this UI never pretends
-//! otherwise: chord edits say "restart required" right in the feedback
-//! line.
+//! cycle, and a chord edit rebuilds the chord engine in place).
+//! Structural knobs (forward_device, buffer_ms, bitrate, touch) need a
+//! daemon restart - this UI never pretends otherwise: the daemon's
+//! reload reply lists them under `pending`, and the feedback line says
+//! "restart the daemon for: ...".
 
 use nsh_base::theme;
 use nsh_core::desktop::{TrayTitleRun, WindowAttributes};
@@ -58,6 +59,15 @@ pub struct Status {
     pub config_valid: bool,
     #[serde(default)]
     pub config_error: String,
+    /// Battery percent as last reported by the pad (None = unknown).
+    #[serde(default)]
+    pub battery: Option<u8>,
+    /// "charging" | "discharging" | "full" | "not-charging" | "unknown".
+    #[serde(default)]
+    pub charging: Option<String>,
+    /// "relative" | "absolute" touchpad-as-mouse style (restart-only).
+    #[serde(default)]
+    pub touch_mode: String,
 }
 
 #[derive(Deserialize)]
@@ -71,6 +81,8 @@ struct Pushed {
     ok: Option<bool>,
     #[serde(default)]
     applied: Option<Vec<String>>,
+    #[serde(default)]
+    pending: Option<Vec<String>>,
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
@@ -206,6 +218,33 @@ fn config_path() -> Option<PathBuf> {
         .map(|a| PathBuf::from(a).join("mdrv-ds").join("config.toml"))
 }
 
+/// Path of the daily backup `edit_and_reload` keeps before overwriting.
+fn config_backup_path() -> Option<PathBuf> {
+    config_path().map(|p| p.with_extension("toml.bak"))
+}
+
+/// Writes `next` without ever exposing a half-written file (the daemon
+/// polls config.toml every 2 s): temp file, fsync-less rename over the
+/// target, plus one dated backup (`config.toml.bak`) of the last good
+/// file, refreshed at most once a day.
+fn write_config_atomic(p: &std::path::Path, next: &str) -> std::io::Result<()> {
+    let bak = config_backup_path().unwrap_or_else(|| p.with_extension("toml.bak"));
+    let stale = match std::fs::metadata(&bak) {
+        Ok(m) => m
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_none_or(|d| d.as_secs() >= 24 * 3600),
+        Err(_) => true,
+    };
+    if stale {
+        let _ = std::fs::copy(p, &bak);
+    }
+    let tmp = p.with_extension("toml.tmp~");
+    std::fs::write(&tmp, next)?;
+    std::fs::rename(&tmp, p)
+}
+
 /// Writes the edit, then queues a `reload` so the daemon applies the
 /// live subset within ~2 s. Returns an error string for the feedback
 /// line ("" on success).
@@ -219,7 +258,7 @@ fn edit_and_reload(section: &str, key: &str, value: &str, cmds: &CmdQ) -> String
     let Some(next) = set_toml_key(&src, section, key, value) else {
         return "config: no [section] key (file format changed?)".into();
     };
-    if std::fs::write(&p, next).is_err() {
+    if write_config_atomic(&p, &next).is_err() {
         return "config: cannot write".into();
     }
     cmds.lock().unwrap().push_back(Cmd::Reload);
@@ -227,8 +266,8 @@ fn edit_and_reload(section: &str, key: &str, value: &str, cmds: &CmdQ) -> String
 }
 
 /// Sets (`Some`) or removes (`None`) a chord binding, then queues
-/// reload. The chord engine is built once at daemon start, so the
-/// message says restart.
+/// reload. The daemon reloads chords live; older builds only pick them
+/// up on restart, hence the hint in the message.
 fn chord_set_and_reload(button: &str, action: Option<&str>, cmds: &CmdQ) -> String {
     let Some(p) = config_path() else {
         return "config: APPDATA unknown".into();
@@ -248,12 +287,12 @@ fn chord_set_and_reload(button: &str, action: Option<&str>, cmds: &CmdQ) -> Stri
     let Some(next) = next else {
         return "config: no [chords] section".into();
     };
-    if std::fs::write(&p, next).is_err() {
+    if write_config_atomic(&p, &next).is_err() {
         return "config: cannot write".into();
     }
     cmds.lock().unwrap().push_back(Cmd::Reload);
     let what = action.map(|a| a.to_owned()).unwrap_or_else(|| "(unbound)".into());
-    format!("chord {button} = {what} (restart daemon to apply)")
+    format!("chord {button} = {what} (live)")
 }
 
 /// "100" -> Some(100); "130" -> Some(100) (clamped); "abc" -> None.
@@ -327,10 +366,18 @@ fn pipe_loop(cell: CellRef, cmds: CmdQ) {
                     }
                 }
                 "reload" => {
+                    let applied = p.applied.unwrap_or_default();
+                    let pending = p.pending.unwrap_or_default();
                     c.reload_msg = if p.ok == Some(false) {
                         format!("reload failed: {}", p.error.unwrap_or_default())
+                    } else if applied.is_empty() && pending.is_empty() {
+                        "reloaded: nothing changed".to_owned()
+                    } else if pending.is_empty() {
+                        format!("applied: {}", applied.join(", "))
+                    } else if applied.is_empty() {
+                        format!("restart the daemon for: {}", pending.join(", "))
                     } else {
-                        format!("reloaded: {}", p.applied.unwrap_or_default().join(", "))
+                        format!("applied: {}; restart the daemon for: {}", applied.join(", "), pending.join(", "))
                     };
                 }
                 "error" => {
@@ -347,13 +394,15 @@ fn pipe_loop(cell: CellRef, cmds: CmdQ) {
 // -------------------------------------------------- window + tray
 
 /// Close must hide (the tray keeps running); the title bar never quits.
+/// The window is shown on launch — the app is only started by hand (or the
+/// Start Menu shortcut), and closing it is how you get back to the tray.
 fn prepare_window() {
     let w = current_window();
     let mut attrs = WindowAttributes::default();
     attrs.close_on_press = Some(false);
     attrs.closable = Some(false);
     w.set(attrs);
-    w.hide();
+    w.show();
 }
 
 /// The DS artwork (gui/icon.svg): pink-to-purple gradient square with
@@ -387,6 +436,21 @@ fn pad_label(s: &Status) -> String {
     }
 }
 
+/// Battery line: always names the charge state, and says "unknown" rather
+/// than inventing a level when the pad does not report one.
+fn battery_label(s: &Status) -> String {
+    let Some(pct) = s.battery else {
+        return "unknown".into();
+    };
+    match s.charging.as_deref() {
+        Some("full") => "full".into(),
+        Some("charging") => format!("{pct}% (charging)"),
+        Some("not-charging") => format!("{pct}% (not charging)"),
+        Some("unknown") => format!("{pct}% (state unknown)"),
+        _ => format!("{pct}%"),
+    }
+}
+
 fn tray_label(connected: bool, s: &Status) -> String {
     if !connected {
         "daemon off".into()
@@ -397,23 +461,68 @@ fn tray_label(connected: bool, s: &Status) -> String {
     }
 }
 
-fn apply_tray(status: &Signal<Status>, connected: &Signal<bool>) {
+/// Tray tooltip: status line, plus battery when a pad is attached.
+fn tray_tooltip(label: &str, s: &Status) -> String {
+    if s.pad && s.battery.is_some() {
+        format!("mdrv-ds \u{b7} {label} \u{b7} {}", battery_label(s))
+    } else {
+        format!("mdrv-ds \u{b7} {label}")
+    }
+}
+
+fn apply_tray(status: &Signal<Status>, connected: &Signal<bool>, cmds: &CmdQ) {
     let s = status.get();
     let conn = connected.get();
     let label = tray_label(conn, &s);
     let run = TrayTitleRun::new(label.clone());
+    // Quick actions write the same config keys the window edits and queue
+    // a reload; both knobs are restart-only, hence the hint.
+    let hapt_status = status.clone();
+    let hapt_cmds = cmds.clone();
+    let mode_status = status.clone();
+    let mode_cmds = cmds.clone();
+    let restore_cmds = cmds.clone();
     let menu: Vec<MenuItem> = vec![
         MenuItem::new("Open").on_select(|| {
             let w = current_window();
             w.show();
             w.focus();
         }),
+        MenuItem::separator(),
+        MenuItem::new("Haptics")
+            .checked(s.haptics)
+            .on_select(move || {
+                let now = hapt_status.get().haptics;
+                edit_and_reload("bt", "haptics", if now { "false" } else { "true" }, &hapt_cmds);
+            }),
+        MenuItem::new(format!("Mouse mode: {}", s.touch_mode))
+            .on_select(move || {
+                let next = if mode_status.get().touch_mode == "relative" {
+                    "absolute"
+                } else {
+                    "relative"
+                };
+                edit_and_reload("daemon", "touch_mode", next, &mode_cmds);
+            }),
+        MenuItem::new("Open config").on_select(|| {
+            if let Some(p) = config_path() {
+                let _ = nsh_core::element::open_path(p);
+            }
+        }),
+        MenuItem::new("Restore config backup").on_select(move || {
+            let Some(p) = config_path() else { return };
+            let bak = p.with_extension("toml.bak");
+            if std::fs::copy(&bak, &p).is_ok() {
+                restore_cmds.lock().unwrap().push_back(Cmd::Reload);
+            }
+        }),
+        MenuItem::separator(),
         MenuItem::new("Quit").on_select(quit),
     ];
     set_tray(
         tray()
             .icon(ImageSrc::from(svg_data_uri(&icon_svg())))
-            .tooltip(format!("mdrv-ds \u{b7} {label}"))
+            .tooltip(tray_tooltip(&label, &s))
             .title([run])
             .menu(menu)
             .on_click(|_| {
@@ -478,6 +587,7 @@ fn tab_chip(
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     let active_fg = active.clone();
+    let active_hover = active.clone();
     view()
         .px(px(10.0))
         .py(px(4.0))
@@ -489,6 +599,13 @@ fn tab_chip(
                 theme().secondary
             } else {
                 AdaptiveColor::TRANSPARENT
+            }
+        })
+        .hover(move |s| {
+            if active_hover() {
+                s
+            } else {
+                s.bg(hover_bg())
             }
         })
         .text_color(move || {
@@ -701,6 +818,9 @@ fn status_tab(
         .gap(px(12.0))
         .child(card("Live", [
             row("Pad", move || pad_label(&status.get())).into_element(),
+            row("Battery", move || battery_label(&status.get())).into_element(),
+            row("Touch mode", move || format!("{} (restart)", status.get().touch_mode))
+                .into_element(),
             row("Jack", move || {
                 if status.get().jack {
                     "plugged".to_owned()
@@ -852,7 +972,7 @@ fn status_tab(
                 .child(
                     text(
                         "Restart-only: forward, forward_device, buffer_ms, bitrate,\n\
-                         haptics start-up, no_mic, chords, touch settings.",
+                         haptics start-up, no_mic, touch settings. Chords are live.",
                     )
                     .text_size(px(12.0))
                     .text_color(move || theme().muted_foreground),
@@ -930,12 +1050,71 @@ fn chords_tab(
 }
 
 fn log_tab(logtail: Signal<String>) -> impl IntoElement {
+    // Pause freezes the view (the capture ring keeps filling); Copy and
+    // Save always use the live buffer. All three work without the daemon.
+    let paused = signal(false);
+    let frozen = signal(String::new());
+    let saved = signal(String::new());
+    let label_pause = paused.clone();
+    let toggle = paused.clone();
+    let freeze = frozen.clone();
+    let snap = logtail.clone();
+    let copy = logtail.clone();
+    let save = logtail.clone();
+    let shown = logtail.clone();
+    let shown_frozen = frozen.clone();
+    let paused_view = paused.clone();
     card(
         "Daemon log (last 200 lines)",
-        [text(move || logtail.get())
+        [
+            chips([
+                chip(
+                    move || if label_pause.get() { "Resume" } else { "Pause" },
+                    move || {
+                        let next = !toggle.get();
+                        if next {
+                            freeze.set(snap.get());
+                        }
+                        toggle.set(next);
+                    },
+                )
+                .into_element(),
+                chip("Copy", move || nsh_core::element::set_clipboard(copy.get())).into_element(),
+                chip("Save", move || {
+                    saved.set(match log_dump_path() {
+                        Some(p) => match std::fs::write(&p, save.get()) {
+                            Ok(()) => format!("saved {}", p.display()),
+                            Err(e) => format!("save failed: {e}"),
+                        },
+                        None => "save: LOCALAPPDATA unknown".to_owned(),
+                    });
+                })
+                .into_element(),
+                text(move || saved.get())
+                    .text_size(px(11.0))
+                    .text_color(move || theme().muted_foreground)
+                    .into_element(),
+            ])
+            .into_element(),
+            text(move || {
+                if paused_view.get() {
+                    shown_frozen.get()
+                } else {
+                    shown.get()
+                }
+            })
             .text_size(px(11.0))
-            .text_color(move || theme().muted_foreground)],
+            .text_color(move || theme().muted_foreground)
+            .into_element(),
+        ],
     )
+}
+
+/// Where the log tab's Save chip writes.
+fn log_dump_path() -> Option<PathBuf> {
+    std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(|d| PathBuf::from(d).join("mdrv-ds-windows").join("gui-log.txt"))
 }
 
 // ---------------------------------------------------------- app
@@ -964,15 +1143,17 @@ pub fn App() -> impl IntoElement {
     {
         let status = status.clone();
         let connected = connected.clone();
+        let cmds = cmds.clone();
         spawn(async move {
             prepare_window();
-            apply_tray(&status, &connected);
+            apply_tray(&status, &connected, &cmds);
         });
     }
 
     // 1 s sync: cell -> signals, chords re-read from config.toml, and a
-    // tray refresh when the label changed (tray is imperative).
+    // tray refresh when the tray-facing state changed (tray is imperative).
     let tray_last = Arc::new(Mutex::new(String::new()));
+    let cmds_tray = cmds.clone();
     {
         let status = status.clone();
         let logtail = logtail.clone();
@@ -1003,11 +1184,15 @@ pub fn App() -> impl IntoElement {
             reload_msg.set(msg);
             chords.set(chords_now);
             let want = tray_label(conn, &s);
+            let sig = format!(
+                "{want}|{:?}|{}|{}",
+                s.battery, s.haptics, s.touch_mode
+            );
             let mut last = tray_last.lock().unwrap();
-            if *last != want {
-                *last = want.clone();
+            if *last != sig {
+                *last = sig;
                 drop(last);
-                apply_tray(&status, &connected);
+                apply_tray(&status, &connected, &cmds_tray);
             }
         });
     }
@@ -1112,6 +1297,7 @@ pub fn App() -> impl IntoElement {
 
 // ------------------------------------------------------------- tests
 
+#[cfg(test)]
 const CFG: &str = "# top comment\n\
 [bt]\n\
 audio = true\n\
@@ -1231,4 +1417,43 @@ fn parse_gain_formats_float_and_clamps() {
     assert_eq!(parse_gain("3.5"), Some("3.00".to_owned()));
     assert_eq!(parse_gain("-1"), Some("0.00".to_owned()));
     assert_eq!(parse_gain("abc"), None);
+}
+
+#[test]
+fn log_dump_path_is_named_gui_log() {
+    if std::env::var("LOCALAPPDATA").is_ok() {
+        let p = log_dump_path().expect("path");
+        assert!(p.ends_with("gui-log.txt"));
+    }
+}
+
+#[test]
+fn battery_label_names_the_charge_state() {
+    let mut s = Status {
+        pad: true,
+        battery: Some(75),
+        charging: Some("charging".into()),
+        ..Default::default()
+    };
+    assert_eq!(battery_label(&s), "75% (charging)");
+    s.charging = Some("full".into());
+    assert_eq!(battery_label(&s), "full");
+    s.charging = Some("not-charging".into());
+    assert_eq!(battery_label(&s), "75% (not charging)");
+    s.charging = None;
+    assert_eq!(battery_label(&s), "75%");
+    // No reading at all must not look like 0 %.
+    assert_eq!(battery_label(&Status::default()), "unknown");
+}
+
+#[test]
+fn tray_tooltip_only_shows_battery_with_a_pad() {
+    let s = Status {
+        pad: true,
+        battery: Some(40),
+        charging: Some("discharging".into()),
+        ..Default::default()
+    };
+    assert_eq!(tray_tooltip("pad bt", &s), "mdrv-ds \u{b7} pad bt \u{b7} 40%");
+    assert_eq!(tray_tooltip("waiting", &Status::default()), "mdrv-ds \u{b7} waiting");
 }

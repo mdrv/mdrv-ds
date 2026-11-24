@@ -1,13 +1,14 @@
 # mdrv-ds-windows — overview
 
 Companion doc set for the README (quick start lives there). Style follows
-the Linux mdrv-ds docs at `E:\@\x\m\v270\mdrv-ds\`. Date: 2026-09-05.
+the Linux mdrv-ds docs at `E:\@\x\m\v270\mdrv-ds\`. Date: 2026-11-24.
 
 | File                                             | Topic                                                           |
 | ------------------------------------------------ | --------------------------------------------------------------- |
 | [10-bt-audio-bthenum.md](10-bt-audio-bthenum.md) | Native-Bluetooth audio: protocol, rate model, the 0xFE fix      |
 | [15-usb-jack-routing.md](15-usb-jack-routing.md) | USB 3.5 mm jack routing: detect, engage/re-assert, sticky path  |
 | [20-dead-ends.md](20-dead-ends.md)               | Everything tried that failed, and why (do not re-try blind)     |
+| [70-gui.md](70-gui.md)                           | Tray GUI: pipe protocol, live vs restart-only knobs, icon build |
 | [30-shim-and-input.md](30-shim-and-input.md)     | FF16 in-process shim: IAT hooking, report layouts, selftest     |
 | [40-calibration.md](40-calibration.md)           | Firmware stick calibration: NVS block, recipes, hardware record |
 | [60-gaming-tune.md](60-gaming-tune.md)           | Host-side background-process tune (update/search/VBS off) - DO NOT revert "helpfully" |

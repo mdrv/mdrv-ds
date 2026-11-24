@@ -945,12 +945,12 @@ fn daemon() -> i32 {
     };
     std::mem::forget(lock); // hold for the process lifetime
     let (cfg_path, cfg) = load_settings();
-    let engine = chords::Engine::new(&cfg.chords);
+    let engine = std::sync::Arc::new(std::sync::Mutex::new(chords::Engine::new(&cfg.chords)));
     let margin = cfg.daemon.margin;
     println!("mdrv-ds-windows daemon");
     println!("  config: {}", cfg_path.display());
-    println!("  chords: {}", engine.chords().len());
-    for c in engine.chords() {
+    println!("  chords: {}", engine.lock().unwrap().chords().len());
+    for c in engine.lock().unwrap().chords() {
         let a = match &c.action {
             chords::Action::MouseToggle => String::from("mdrv:mouse-toggle"),
             chords::Action::Shell(s) => format!("shell:{s}"),
@@ -977,7 +977,12 @@ fn daemon() -> i32 {
     {
         let shared = shared.clone();
         let reload_path = cfg_path.clone();
-        mdrv_ds::pipe::spawn(shared, Box::new(move || mdrv_ds::pipe::do_reload(&reload_path)));
+        let reload_engine = engine.clone();
+        mdrv_ds::pipe::seed_baseline(&cfg);
+        mdrv_ds::pipe::spawn(
+            shared.clone(),
+            Box::new(move || mdrv_ds::pipe::do_reload(&shared, &reload_path, &reload_engine)),
+        );
     }
     if cfg.bt.audio {
         println!(
@@ -1056,7 +1061,6 @@ fn daemon() -> i32 {
         std::thread::spawn(move || usb_forward_loop(cfg_bt, usb_buf, cfg_path_fwd));
     }
     println!("Ctrl+C stops.");
-    let mut engine = engine;
     let mut buf = [0u8; 128];
     let mut mode_check = Instant::now() - Duration::from_secs(1);
     loop {
@@ -1105,6 +1109,9 @@ fn daemon() -> i32 {
                     if !buttons::is_input_frame(&buf[..n], shape) {
                         continue;
                     }
+                    if let Some(b) = buttons::battery(&buf[..n], shape) {
+                        mdrv_ds::pipe::set_battery(b);
+                    }
                     if let Some(j) = mdrv_ds::jack::feed_report(&mut latch, &buf[..n], shape, now) {
                         mdrv_ds::logln(&format!("[daemon] jack: latch -> {j}"));
                         mdrv_ds::jack::JACK_STATE.store(j, std::sync::atomic::Ordering::Relaxed);
@@ -1115,7 +1122,8 @@ fn daemon() -> i32 {
                     if mode_check.elapsed() > Duration::from_millis(500) {
                         mode_check = Instant::now();
                     }
-                    for (btn, action) in engine.step(&buf[..n], shape) {
+                    let fired = engine.lock().unwrap().step(&buf[..n], shape);
+                    for (btn, action) in fired {
                         println!("[daemon] chord PS+{} fired", btn.name());
                         run_action(&action);
                     }

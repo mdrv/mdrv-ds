@@ -5,17 +5,17 @@
 //! - Blocking pipe instances (thread per client session); no tokio.
 //! - The daemon pushes a status snapshot on change (version counter);
 //!   clients can also ask (`get-status`).
-//! - `reload` re-reads config.toml and reports which knobs applied live.
-//!   Knobs re-read per cycle by the routing loop / BT sink apply within
-//!   ~2 s; structural knobs (devices, buffers, bitrate, chords, touch)
-//!   need a daemon restart - the GUI knows that list statically and
-//!   marks those fields "restart required".
+//! - `reload` re-reads config.toml, diffs it against the running config
+//!   and reports honest `applied` / `pending` key lists: knobs re-read
+//!   per cycle by the routing loop / BT sink land within ~2 s; changed
+//!   structural knobs (devices, buffers, bitrate, chords, touch) come
+//!   back in `pending` and only take effect on a daemon restart.
 //! - Log lines land in a global ring (cap 200) via `logln`, so the GUI
 //!   shows the same lines daemon.log gets.
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const PIPE_NAME: &str = "\\\\.\\pipe\\mdrv-ds";
@@ -46,13 +46,25 @@ pub struct Status {
     /// Parse error text when `config_valid` is false, else empty.
     #[serde(default)]
     pub config_error: String,
+    /// Battery level 0-100 as last reported by the pad, if any.
+    #[serde(default)]
+    pub battery: Option<u8>,
+    /// Charge state string when `battery` is set ("charging", ...).
+    #[serde(default)]
+    pub charging: Option<String>,
+    /// Touchpad-as-mouse style: "relative" | "absolute" (restart-only).
+    #[serde(default)]
+    pub touch_mode: String,
 }
 
 #[derive(Serialize, Clone)]
 pub struct ReloadReport {
     pub ok: bool,
-    /// knobs that apply live within ~2 s of the reload
+    /// knobs that changed and apply live within ~2 s of the reload
     pub applied: Vec<&'static str>,
+    /// knobs that changed but only take effect on a daemon restart
+    #[serde(default)]
+    pub pending: Vec<&'static str>,
     /// parse error text when ok == false
     pub error: String,
 }
@@ -79,6 +91,9 @@ impl Default for Shared {
                 haptic_gain: 1.0,
                 config_valid: true,
                 config_error: String::new(),
+                battery: None,
+                charging: None,
+                touch_mode: String::new(),
             }),
             version: AtomicU64::new(0),
         }
@@ -93,6 +108,10 @@ impl Shared {
             self.version.fetch_add(1, Ordering::Relaxed);
         }
     }
+    /// Clone of the last snapshot.
+    pub fn status(&self) -> Status {
+        self.status.lock().unwrap().clone()
+    }
     fn snapshot(&self) -> (Status, u64) {
         (self.status.lock().unwrap().clone(), self.version.load(Ordering::Relaxed))
     }
@@ -101,6 +120,11 @@ impl Shared {
 // ------------------------------------------------------------- log ring
 
 static LOG_RING: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+/// Sample counter for the pad enumeration (every third status tick).
+static PAD_TICKS: AtomicUsize = AtomicUsize::new(0);
+/// Last pad sample `(present, transport)`.
+static PAD_CACHE: Mutex<Option<(bool, String)>> = Mutex::new(None);
 
 /// Appends one fully-formatted line (called from `logln`); keeps the
 /// newest [`LOG_CAP`] lines.
@@ -116,41 +140,70 @@ fn log_snapshot() -> Vec<String> {
     LOG_RING.lock().unwrap().iter().cloned().collect()
 }
 
+/// Last battery sample from the input loop.
+static BATTERY: Mutex<Option<(u8, crate::buttons::Charge)>> = Mutex::new(None);
+
+/// Records the newest battery reading (called from the daemon's read
+/// loop, i.e. many times per second — cheap mutex on purpose).
+pub fn set_battery(b: crate::buttons::Battery) {
+    *BATTERY.lock().unwrap() = Some((b.percent, b.charge));
+}
+
+/// Clone of the newest [`LOG_CAP`] captured lines (oldest first), for
+/// the GUI's log export.
+pub fn log_ring() -> Vec<String> {
+    log_snapshot()
+}
+
 // ------------------------------------------------------ status + reload
 
 /// Collects a fresh [`Status`] from live daemon state + a fresh config
-/// read. Called every 2 s by the daemon's poller thread.
+/// read. Called every 2 s by the daemon's poller thread; the heavy
+/// device enumeration runs only every third tick (the pad presence /
+/// transport barely moves at that timescale).
 pub fn collect_status(cfg_path: &std::path::Path) -> Status {
     let (config_valid, config_error, s) = match crate::config::Settings::load(cfg_path) {
         Ok(s) => (true, String::new(), s),
-        Err(e) => {
-            let mut msg = e.to_string();
-            if msg.len() > 160 {
-                msg.truncate(160);
-            }
-            (false, msg, crate::config::Settings::load_or_default(cfg_path))
+        Err(e) => (
+            false,
+            e.to_string(),
+            crate::config::Settings::load_or_default(cfg_path),
+        ),
+    };
+    let (pad, transport) = if PAD_TICKS.fetch_add(1, Ordering::Relaxed) % 3 == 0 {
+        let found = crate::pad::find_pads().into_iter().next();
+        let t = found
+            .as_ref()
+            .map(|p| crate::bt::Transport::from_path(&p.path))
+            .map(|t| match t {
+                crate::bt::Transport::Usb => "usb",
+                crate::bt::Transport::Bt => "bt",
+            })
+            .unwrap_or("")
+            .to_owned();
+        let v = (found.is_some(), t);
+        *PAD_CACHE.lock().unwrap() = Some(v.clone());
+        v
+    } else {
+        PAD_CACHE
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or((false, String::new()))
+    };
+    let (battery, charging) = if !pad {
+        (None, None)
+    } else {
+        match *BATTERY.lock().unwrap() {
+            Some((p, c)) => (Some(p), Some(c.as_str().to_owned())),
+            None => (None, None),
         }
     };
-    let pad = crate::pad::find_pads().into_iter().next();
-    let transport = pad
-        .as_ref()
-        .map(|p| crate::bt::Transport::from_path(&p.path))
-        .map(|t| match t {
-            crate::bt::Transport::Usb => "usb",
-            crate::bt::Transport::Bt => "bt",
-        })
-        .unwrap_or("")
-        .to_owned();
     Status {
-        pad: pad.is_some(),
+        pad,
         transport,
         jack: crate::jack::jack_plugged(),
-        route: match s.bt.route {
-            crate::config::Route::Auto => "auto",
-            crate::config::Route::Jack => "jack",
-            crate::config::Route::Speaker => "speaker",
-        }
-        .to_owned(),
+        route: route_name(s.bt.route).to_owned(),
         bt_volume: s.bt.volume,
         usb_volume: s.usb.volume,
         forward: s.bt.forward,
@@ -159,31 +212,136 @@ pub fn collect_status(cfg_path: &std::path::Path) -> Status {
         haptic_gain: s.bt.haptic_gain,
         config_valid,
         config_error,
+        battery,
+        charging,
+        touch_mode: match s.daemon.touch_mode {
+            crate::config::TouchMode::Relative => "relative",
+            crate::config::TouchMode::Absolute => "absolute",
+        }
+        .to_owned(),
     }
 }
 
-/// Re-reads config.toml and reports which knobs applied live. Live =
-/// knobs the routing loop / BT sink re-read per cycle (route, volumes +
-/// curve, haptic gain, forward-mute); everything structural is the
-/// GUI's static "restart required" list, not ours to repeat here.
-pub fn do_reload(cfg_path: &std::path::Path) -> ReloadReport {
-    match crate::config::Settings::load(cfg_path) {
-        Ok(_) => ReloadReport {
-            ok: true,
-            applied: vec![
-                "bt.route",
-                "bt.volume",
-                "usb.route",
-                "usb.volume",
-                "bt.haptic_gain",
-            ],
-            error: String::new(),
-        },
-        Err(e) => ReloadReport {
-            ok: false,
-            applied: Vec::new(),
-            error: e.to_string(),
-        },
+fn route_name(r: crate::config::Route) -> &'static str {
+    match r {
+        crate::config::Route::Auto => "auto",
+        crate::config::Route::Jack => "jack",
+        crate::config::Route::Speaker => "speaker",
+    }
+}
+
+/// The config the daemon is running with: the reload baseline. Seeded at
+/// daemon start, replaced after each successful reload.
+static RUNNING_CFG: Mutex<Option<crate::config::Settings>> = Mutex::new(None);
+
+/// Records the config the daemon started with (reload baseline).
+pub fn seed_baseline(s: &crate::config::Settings) {
+    *RUNNING_CFG.lock().unwrap() = Some(s.clone());
+}
+
+/// Re-reads config.toml, diffs it against the config the daemon is
+/// running with and reports honestly.
+///
+/// `applied` = keys the BT sink / USB routing loop re-read on their own
+/// within ~2 s, plus chords (rebuilt right here). `pending` = keys that
+/// changed in the file but are read once at start and need a daemon
+/// restart. Every report entry comes from a real comparison, never a
+/// fixed list.
+pub fn do_reload(
+    shared: &Shared,
+    cfg_path: &std::path::Path,
+    chords: &Arc<Mutex<crate::chords::Engine>>,
+) -> ReloadReport {
+    let fresh = match crate::config::Settings::load(cfg_path) {
+        Ok(s) => s,
+        Err(e) => {
+            return ReloadReport {
+                ok: false,
+                applied: Vec::new(),
+                pending: Vec::new(),
+                error: e.to_string(),
+            };
+        }
+    };
+    let base = RUNNING_CFG
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(|| crate::config::Settings::load_or_default(cfg_path));
+    let mut applied = Vec::new();
+    let mut pending = Vec::new();
+    if fresh.bt.volume != base.bt.volume {
+        applied.push("bt.volume");
+    }
+    if fresh.usb.volume != base.usb.volume {
+        applied.push("usb.volume");
+    }
+    if fresh.bt.haptic_gain != base.bt.haptic_gain {
+        applied.push("bt.haptic_gain");
+    }
+    if fresh.usb.route != base.usb.route {
+        applied.push("usb.route");
+    }
+    // Structural values: read once at start, restart required.
+    if fresh.bt.route != base.bt.route {
+        pending.push("bt.route");
+    }
+    if fresh.bt.haptics != base.bt.haptics {
+        pending.push("bt.haptics");
+    }
+    if fresh.bt.forward != base.bt.forward {
+        pending.push("bt.forward");
+    }
+    if fresh.bt.forward_device != base.bt.forward_device {
+        pending.push("bt.forward_device");
+    }
+    if fresh.bt.bitrate != base.bt.bitrate {
+        pending.push("bt.bitrate");
+    }
+    if fresh.bt.no_mic != base.bt.no_mic {
+        pending.push("bt.no_mic");
+    }
+    if fresh.bt.forward_buffer_ms != base.bt.forward_buffer_ms {
+        pending.push("bt.forward_buffer_ms");
+    }
+    if fresh.usb.curve != base.usb.curve {
+        pending.push("usb.curve");
+    }
+    if fresh.usb.forward_buffer_ms != base.usb.forward_buffer_ms {
+        pending.push("usb.forward_buffer_ms");
+    }
+    if fresh.daemon.margin != base.daemon.margin {
+        pending.push("daemon.margin");
+    }
+    if fresh.daemon.touch_mode != base.daemon.touch_mode
+        || fresh.daemon.touch_sens != base.daemon.touch_sens
+        || fresh.daemon.tap_ms != base.daemon.tap_ms
+        || fresh.daemon.long_ms != base.daemon.long_ms
+    {
+        pending.push("daemon.touch");
+    }
+    if fresh.ps.mode != base.ps.mode {
+        pending.push("ps.mode");
+    }
+    if fresh.input.enabled != base.input.enabled
+        || fresh.input.inner_dz != base.input.inner_dz
+        || fresh.input.outer_dz != base.input.outer_dz
+        || fresh.input.curve != base.input.curve
+    {
+        pending.push("input");
+    }
+    if fresh.chords.map != base.chords.map {
+        *chords.lock().unwrap() = crate::chords::Engine::new(&fresh.chords);
+        applied.push("chords");
+    }
+    *RUNNING_CFG.lock().unwrap() = Some(fresh);
+    // Refresh the dashboard right away so the GUI sees the same file.
+    shared.set_status(collect_status(cfg_path));
+    ReloadReport {
+        ok: true,
+        applied,
+        pending,
+        error: String::new(),
     }
 }
 
@@ -202,7 +360,13 @@ fn out_status(s: &Status) -> serde_json::Value {
     serde_json::json!({ "event": "status", "status": s, "log": log_snapshot() })
 }
 fn out_reload(r: &ReloadReport) -> serde_json::Value {
-    serde_json::json!({ "event": "reload", "ok": r.ok, "applied": r.applied, "error": r.error })
+    serde_json::json!({
+        "event": "reload",
+        "ok": r.ok,
+        "applied": r.applied,
+        "pending": r.pending,
+        "error": r.error
+    })
 }
 fn out_error(msg: &str) -> serde_json::Value {
     serde_json::json!({ "event": "error", "msg": msg })
@@ -500,11 +664,21 @@ mod tests {
             haptic_gain: 1.0,
             config_valid: true,
             config_error: String::new(),
+            battery: Some(75),
+            charging: Some("charging".into()),
+            touch_mode: "relative".into(),
         };
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v["transport"], "bt");
         assert_eq!(v["forward_device"], "Q15");
         assert_eq!(v["config_valid"], true);
+        assert_eq!(v["battery"], 75);
+        assert_eq!(v["charging"], "charging");
+        assert_eq!(v["touch_mode"], "relative");
+        // Battery is absent (null) until the pad reports one.
+        let empty = Status { battery: None, charging: None, ..s };
+        let e = serde_json::to_value(&empty).unwrap();
+        assert!(e["battery"].is_null() && e["charging"].is_null());
     }
 
     #[test]
@@ -522,10 +696,61 @@ mod tests {
         let r = ReloadReport {
             ok: true,
             applied: vec!["bt.volume"],
+            pending: vec!["bt.bitrate"],
             error: String::new(),
         };
-        let v = serde_json::to_value(&r).unwrap();
+        let v = out_reload(&r);
         assert_eq!(v["ok"], true);
         assert_eq!(v["applied"][0], "bt.volume");
+        assert_eq!(v["pending"][0], "bt.bitrate");
+    }
+
+    /// Reload must report only keys that actually changed, split into
+    /// live vs restart-only, and must not mutate the file.
+    #[test]
+    fn do_reload_diffs_against_running_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "mdrv-ds-reload-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[bt]\nvolume = 50\nbitrate = 160000\n").unwrap();
+        seed_baseline(&crate::config::Settings::load(&path).unwrap());
+        let shared = Shared::default();
+        let engine = Arc::new(Mutex::new(crate::chords::Engine::new(&Default::default())));
+
+        // Unchanged file -> nothing to report either way.
+        let r = do_reload(&shared, &path, &engine);
+        assert!(r.ok);
+        assert!(r.applied.is_empty(), "applied: {:?}", r.applied);
+        assert!(r.pending.is_empty(), "pending: {:?}", r.pending);
+
+        // A live knob and a structural knob change.
+        std::fs::write(&path, "[bt]\nvolume = 70\nbitrate = 192000\n").unwrap();
+        let r = do_reload(&shared, &path, &engine);
+        assert!(r.ok);
+        assert_eq!(r.applied, vec!["bt.volume"]);
+        assert_eq!(r.pending, vec!["bt.bitrate"]);
+        // The dashboard was refreshed from the same file.
+        assert_eq!(shared.status().bt_volume, 70);
+
+        // Chords are rebuilt in place instead of needing a restart.
+        assert!(engine.lock().unwrap().is_empty());
+        std::fs::write(
+            &path,
+            "[bt]\nvolume = 70\nbitrate = 192000\n\n[chords]\nps = \"mouse:toggle\"\n",
+        )
+        .unwrap();
+        let r = do_reload(&shared, &path, &engine);
+        assert!(r.ok);
+        assert!(r.applied.contains(&"chords"), "applied: {:?}", r.applied);
+        assert!(!engine.lock().unwrap().is_empty());
+
+        // The new values are the baseline now: nothing changed since.
+        let r = do_reload(&shared, &path, &engine);
+        assert!(r.applied.is_empty() && r.pending.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

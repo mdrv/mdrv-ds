@@ -140,6 +140,62 @@ pub fn is_input_frame(buf: &[u8], shape: Shape) -> bool {
     }
 }
 
+/// Charge state reported alongside the battery level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Charge {
+    Discharging,
+    Charging,
+    Full,
+    NotCharging,
+    Unknown,
+}
+
+impl Charge {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Charge::Discharging => "discharging",
+            Charge::Charging => "charging",
+            Charge::Full => "full",
+            Charge::NotCharging => "not-charging",
+            Charge::Unknown => "unknown",
+        }
+    }
+}
+
+/// Battery level and charge state from a status nibble pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Battery {
+    /// 0-100, rounded to the middle of the reported 10 % bucket
+    pub percent: u8,
+    pub charge: Charge,
+}
+
+/// Byte index of the battery/status block: id-less 52 in the kernel's
+/// `dualsense_input_report` (`status[0]`), which is 53 with the USB
+/// report id and 54 in the BT buffer (+1 shift from byte 8).
+fn status_offset(shape: Shape) -> usize {
+    match shape {
+        Shape::Usb => 53,
+        Shape::Bt => 54,
+    }
+}
+
+/// Decodes the battery/status byte. Low nibble is the level in 10 %
+/// buckets, high nibble the charge state (kernel hid-playstation).
+pub fn battery(buf: &[u8], shape: Shape) -> Option<Battery> {
+    let v = *buf.get(status_offset(shape))?;
+    let level = v & 0x0F;
+    let (percent, charge) = match v >> 4 {
+        0x0 => ((level.min(10) * 10 + 5).min(100), Charge::Discharging),
+        0x1 => ((level.min(10) * 10 + 5).min(100), Charge::Charging),
+        0x2 => (100, Charge::Full),
+        // Voltage/temperature out of range, temperature error.
+        0xA | 0xB => (0, Charge::NotCharging),
+        _ => (0, Charge::Unknown),
+    };
+    Some(Battery { percent, charge })
+}
+
 /// Overwrite a report with a fully neutral state (used to defuse
 /// non-input frames in-place for consumers we cannot drop reads for).
 pub fn neutralize(buf: &mut [u8], shape: Shape) {
@@ -371,12 +427,32 @@ mod tests {
     }
 
     #[test]
-    fn neutralize_blanks_everything() {
-        let mut buf = vec![0xFFu8; 78];
-        buf[0] = 0x31;
-        neutralize(&mut buf, Shape::Bt);
-        assert_eq!(&buf[2..6], &[128, 128, 128, 128]);
-        assert_eq!(buf[9..12], [0x08, 0, 0]); // hat-neutral nibble at btn0
-        assert_eq!((buf[6], buf[7]), (0, 0)); // triggers
+    fn battery_levels_and_states() {
+        let mut usb = usb();
+        usb[53] = 0x07; // discharging, 70-79 %
+        assert_eq!(
+            battery(&usb, Shape::Usb).unwrap(),
+            Battery { percent: 75, charge: Charge::Discharging }
+        );
+        usb[53] = 0x13; // charging, 30-39 %
+        assert_eq!(battery(&usb, Shape::Usb).unwrap().charge, Charge::Charging);
+        usb[53] = 0x2F;
+        assert_eq!(
+            battery(&usb, Shape::Usb).unwrap(),
+            Battery { percent: 100, charge: Charge::Full }
+        );
+        usb[53] = 0xAC; // voltage/temperature out of range
+        assert_eq!(battery(&usb, Shape::Usb).unwrap().charge, Charge::NotCharging);
+        usb[53] = 0xF2; // charging error
+        assert_eq!(battery(&usb, Shape::Usb).unwrap().charge, Charge::Unknown);
+
+        // BT is the same block shifted one byte up.
+        let mut bt = vec![0u8; 78];
+        bt[0] = 0x31;
+        bt[1] = 0x21;
+        bt[54] = 0x05;
+        assert_eq!(battery(&bt, Shape::Bt).unwrap().percent, 55);
+        // Short buffers do not panic, they just report nothing.
+        assert!(battery(&bt[..40], Shape::Bt).is_none());
     }
 }

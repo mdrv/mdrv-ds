@@ -11,8 +11,12 @@ per the mdrv-oq precedent.
   wizard → deferred: calibration wizard, live forward tuning.
 - GUI = separate process; daemon stays headless and owns all audio/COM
   authority. All existing CLI verbs unchanged.
-- Lifecycle: tray icon + hidden window; close = hide, quit via tray;
-  **no GUI autostart** (daemon autostart stays the scheduled task's job).
+- Lifecycle: tray icon + window; **shown on launch**, close = hide, quit
+  via tray; **no GUI autostart by default** (daemon autostart stays the
+  scheduled task's job) — `mdrv-ds-windows.ps1 gui-autostart on|off|status`
+  registers a second logon task running `open` when wanted. The Start
+  Menu shortcut (`mdrv-ds-windows.ps1 shortcut`) runs `open` too: daemon
+  up if down, then the GUI.
 - Deploys next to the daemon; `.ps1 gui-start` builds nothing, copies
   `gui\target\release\mdrv-ds-gui.exe` → `%LOCALAPPDATA%\mdrv-ds-windows\`
   and starts it (no-op when already running).
@@ -42,8 +46,16 @@ Daemon → client: `{"event":"hello","proto":1}`, `{"event":"status",
 
 `Status` schema: `pad, transport ("bt"|"usb"|""), jack, route,
 bt_volume, usb_volume, forward, forward_device, haptics, haptic_gain,
-config_valid` + `log` = last 200 `daemon.log` lines (ring in
-`mdrv_ds::pipe`, fed from `logln`).
+config_valid, config_error, battery, charging, touch_mode` + `log` =
+last 200 `daemon.log` lines (ring in `mdrv_ds::pipe`, fed from `logln`).
+`battery`/`charging` come from the input loop's status byte (kernel
+mapping: 10 % buckets, `charging`/`full`/`not-charging`/`unknown`); both
+are null until the pad reports, and cleared when no pad is present.
+`touch_mode` is the configured pad-as-mouse style, restart-only.
+
+`reload` answers honestly: `applied` lists the knobs that really took
+effect (live knobs, including a rebuilt chord map), `pending` lists what
+still needs a daemon restart. Both empty = nothing changed.
 
 Implementation notes (dead-end-informed):
 
@@ -67,13 +79,16 @@ Implementation notes (dead-end-informed):
 Live (daemon re-reads `config.toml` per cycle — usb routing loop, BT
 sink reload closure): `bt.route`, `bt.volume`+curve, `bt.haptic_gain`,
 `usb.route`, `usb.volume`, forward-mute. `reload` (or any edit + ~2 s)
-applies these without a restart.
+applies these without a restart. `chords.*` is live too: the reload
+rebuilds the chord engine in place, so GUI chord edits fire immediately.
 
 Structural (baked into audio threads at spawn → daemon restart):
 `bt.forward`, `bt.forward_device`, `bt/usb.forward_buffer_ms`,
-`bt.bitrate`, `bt.audio`, `bt.haptics`, `bt.no_mic`, `chords.*`,
+`bt.bitrate`, `bt.audio`, `bt.haptics`, `bt.no_mic`,
 `daemon.touch_*`/`margin`. The GUI lists them as "restart-only" text —
-it never pretends they applied.
+it never pretends they applied (the `pending` list in the reload reply is
+produced by diffing against the daemon's running config, not by a static
+table).
 
 ## Config editing
 
@@ -83,8 +98,38 @@ GUI writes `%APPDATA%\mdrv-ds\config.toml` with `toml_edit`
 inline trailing comments, multi-line arrays and key order), then
 queues `reload`. The document must parse before any write: a broken
 file is refused, not mangled.
+Writes are atomic for the daemon's 2 s poller: temp file
+(`config.toml.tmp~`) + rename over the target, preceded by at most one
+daily copy to `config.toml.bak` (the poller could otherwise read a
+truncated file mid-write).
 TOML literal forms: route = `'auto'` (quoted lowercase), `haptic_gain`
 needs a decimal point (`1.0`), bools `true`/`false`.
+
+## Log tab
+
+The log is a ring of the last 200 daemon lines. `Pause` freezes the view
+captured at the press (the ring keeps filling, `Resume` returns to
+live), `Copy` puts the buffer on the clipboard, `Save` writes it to
+`%LOCALAPPDATA%\mdrv-ds-windows\gui-log.txt` and reports the path.
+Filtering by substring is deliberately not there yet: 200 lines are
+scannable as-is.
+
+## Tray menu
+
+Right-click: `Open`, a separator, `Haptics` (checkable, writes
+`bt.haptics`), `Mouse mode: relative|absolute` (writes
+`daemon.touch_mode`), `Open config` (`explorer`-opens config.toml), `Restore config backup`
+(copies the daily `config.toml.bak` back and reloads), a separator,
+`Quit`. Quick actions go through the same
+`edit_and_reload` path as the window and queue a reload; both knobs are
+restart-only, so the reload reply reports them under `pending`. The menu
+is rebuilt only when tray-facing state changed (label, battery,
+haptics, touch mode) — not every tick — because rebuilding a Windows
+tray menu is a shell round-trip.
+
+Tooltip: `mdrv-ds · <state>` plus `· <battery>` when a pad is attached.
+The battery label always names the charge state (`75% (charging)`,
+`full`, `unknown`), never a bare number.
 
 ## Icon pipeline
 
