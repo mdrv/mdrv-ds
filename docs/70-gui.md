@@ -98,10 +98,11 @@ GUI writes `%APPDATA%\mdrv-ds\config.toml` with `toml_edit`
 inline trailing comments, multi-line arrays and key order), then
 queues `reload`. The document must parse before any write: a broken
 file is refused, not mangled.
-Writes are atomic for the daemon's 2 s poller: temp file
-(`config.toml.tmp~`) + rename over the target, preceded by at most one
-daily copy to `config.toml.bak` (the poller could otherwise read a
-truncated file mid-write).
+Writes are atomic for the daemon's 2 s poller: the previous file is
+copied to `config.toml.bak`, then a temp file (`config.toml.tmp~`) is
+renamed over the target (the poller could otherwise read a truncated
+file mid-write). The backup is seeded at launch, so `Restore config
+backup` always has the immediately-previous version to go back to.
 TOML literal forms: route = `'auto'` (quoted lowercase), `haptic_gain`
 needs a decimal point (`1.0`), bools `true`/`false`.
 
@@ -119,8 +120,8 @@ scannable as-is.
 Right-click: `Open`, a separator, `Haptics` (checkable, writes
 `bt.haptics`), `Mouse mode: relative|absolute` (writes
 `daemon.touch_mode`), `Open config` (`explorer`-opens config.toml), `Restore config backup`
-(copies the daily `config.toml.bak` back and reloads), a separator,
-`Quit`. Quick actions go through the same
+(copies the previous `config.toml.bak` back, reloads and reports in the
+Status card), a separator, `Quit`. Quick actions go through the same
 `edit_and_reload` path as the window and queue a reload; both knobs are
 restart-only, so the reload reply reports them under `pending`. The menu
 is rebuilt only when tray-facing state changed (label, battery,

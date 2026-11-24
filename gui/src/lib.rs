@@ -224,22 +224,11 @@ fn config_backup_path() -> Option<PathBuf> {
 }
 
 /// Writes `next` without ever exposing a half-written file (the daemon
-/// polls config.toml every 2 s): temp file, fsync-less rename over the
-/// target, plus one dated backup (`config.toml.bak`) of the last good
-/// file, refreshed at most once a day.
+/// polls config.toml every 2 s): copy the last good file to
+/// `config.toml.bak`, then temp file + rename over the target.
 fn write_config_atomic(p: &std::path::Path, next: &str) -> std::io::Result<()> {
     let bak = config_backup_path().unwrap_or_else(|| p.with_extension("toml.bak"));
-    let stale = match std::fs::metadata(&bak) {
-        Ok(m) => m
-            .modified()
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_none_or(|d| d.as_secs() >= 24 * 3600),
-        Err(_) => true,
-    };
-    if stale {
-        let _ = std::fs::copy(p, &bak);
-    }
+    let _ = std::fs::copy(p, &bak);
     let tmp = p.with_extension("toml.tmp~");
     std::fs::write(&tmp, next)?;
     std::fs::rename(&tmp, p)
@@ -402,6 +391,14 @@ fn prepare_window() {
     attrs.close_on_press = Some(false);
     attrs.closable = Some(false);
     w.set(attrs);
+    // Seed config.toml.bak so "Restore config backup" has something to
+    // restore before the first edit of this run.
+    if let Some(p) = config_path() {
+        let bak = p.with_extension("toml.bak");
+        if !bak.exists() {
+            let _ = std::fs::copy(&p, &bak);
+        }
+    }
     w.show();
 }
 
@@ -470,7 +467,7 @@ fn tray_tooltip(label: &str, s: &Status) -> String {
     }
 }
 
-fn apply_tray(status: &Signal<Status>, connected: &Signal<bool>, cmds: &CmdQ) {
+fn apply_tray(status: &Signal<Status>, connected: &Signal<bool>, cmds: &CmdQ, cell: &CellRef) {
     let s = status.get();
     let conn = connected.get();
     let label = tray_label(conn, &s);
@@ -482,6 +479,7 @@ fn apply_tray(status: &Signal<Status>, connected: &Signal<bool>, cmds: &CmdQ) {
     let mode_status = status.clone();
     let mode_cmds = cmds.clone();
     let restore_cmds = cmds.clone();
+    let restore_cell = cell.clone();
     let menu: Vec<MenuItem> = vec![
         MenuItem::new("Open").on_select(|| {
             let w = current_window();
@@ -512,9 +510,17 @@ fn apply_tray(status: &Signal<Status>, connected: &Signal<bool>, cmds: &CmdQ) {
         MenuItem::new("Restore config backup").on_select(move || {
             let Some(p) = config_path() else { return };
             let bak = p.with_extension("toml.bak");
-            if std::fs::copy(&bak, &p).is_ok() {
-                restore_cmds.lock().unwrap().push_back(Cmd::Reload);
-            }
+            let msg = match std::fs::read_to_string(&bak) {
+                Ok(prev) => match write_config_atomic(&p, &prev) {
+                    Ok(()) => {
+                        restore_cmds.lock().unwrap().push_back(Cmd::Reload);
+                        "restored config.toml.bak".to_owned()
+                    }
+                    Err(e) => format!("restore failed: {e}"),
+                },
+                Err(_) => "no config backup yet".to_owned(),
+            };
+            restore_cell.lock().unwrap().cfg_msg = msg;
         }),
         MenuItem::separator(),
         MenuItem::new("Quit").on_select(quit),
@@ -1213,9 +1219,10 @@ pub fn App() -> impl IntoElement {
         let status = status.clone();
         let connected = connected.clone();
         let cmds = cmds.clone();
+        let cell = cell.clone();
         spawn(async move {
             prepare_window();
-            apply_tray(&status, &connected, &cmds);
+            apply_tray(&status, &connected, &cmds, &cell);
         });
     }
 
@@ -1261,7 +1268,7 @@ pub fn App() -> impl IntoElement {
             if *last != sig {
                 *last = sig;
                 drop(last);
-                apply_tray(&status, &connected, &cmds_tray);
+                apply_tray(&status, &connected, &cmds_tray, &cell);
             }
         });
     }
