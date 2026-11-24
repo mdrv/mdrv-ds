@@ -226,8 +226,10 @@ sibling project's design language (and the nsh design guides):
   `IDC_IBEAM` (verified through `GetCursorInfo`). Plain surfaces stay
   arrows.
 
-KB write-up: `C:\x\m\v270\nsh\20-hover-focus-tabs.md` (hover/focus/Tab
-patterns, the accent==secondary trap, tested step sizes).
+KB write-up: `C:\x\m\v270\nsh\20-hover-focus-tabs.md` — the shared
+best-practices guide (Tab cycling is engine-side, hover/pressed/focus
+token steps, pointer and text cursors, wrapping instead of clipping,
+contrast traps, and a ship checklist for each screen).
 
 ## Protocol notes
 
