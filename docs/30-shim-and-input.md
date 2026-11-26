@@ -107,7 +107,8 @@ directory offset, the RVA math, and the NtReadFile bypass.
   past `[chords] trigger_threshold` (percent of full pull, default 25)
   with 0x30 release hysteresis.
 - Chord actions: `shell:<command>` spawns powershell;
-  `mdrv:mouse-toggle` flips touchpad-as-mouse; the `mdrv:*` combo names
+  `mdrv:mouse-toggle` flips touchpad-as-mouse; `mdrv:shot` = the
+  daemon's own capture; the `mdrv:*` combo names
   (snip, shot-full, clip-save, rec, gamebar, vol-up, vol-down, mute,
   play, next, prev, desktop, task-view, vd-left/right) and any
   `keys:<mods>+<key>` combo are sent as real keyboard input (user32
@@ -118,8 +119,13 @@ directory offset, the RVA math, and the NtReadFile bypass.
   ms, per binding via `@delay/repeat` (e.g. `mdrv:vol-down@300/120`).
   Every volume change is pushed to the GUI (pipe Status `volume_seq`/
   `volume`/`muted`) which shows a native Win32 volume card (CC0 System
-  UIcons SVG via resvg, positioned per `[capture] toast_pos`). Live
-  config edits apply via pipe reload - no daemon restart needed.
+  UIcons SVG via resvg, positioned per `[capture] toast_pos`).
+  `mdrv:dantetl-overlay` / `mdrv:dantetl-capture` send "overlay"/
+  "capture" over the local pipe `\\.\pipe\dantetl-commands`; the
+  patched DanteTL artifact (a `CommandServer` in `ui/commands_windows.py`
+  wired in `bootstrap.py` onto `MainWindow._hotkey_activated`) applies
+  them on its Qt thread - direct app control, no synthetic keys.
+  Live config edits apply via pipe reload - no daemon restart needed.
 - `mdrv:shot` is the daemon's own PS5-style capture instead of a key
   combo: BitBlt of the whole virtual desktop (top-down 32bpp
   CreateDIBSection, SRCCOPY|CAPTUREBLT), PNG encode via GDI+

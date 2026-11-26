@@ -1382,7 +1382,9 @@ fn chords_tab(
              captures the whole screen), mdrv:shot-full, mdrv:clip-save,\n\
              mdrv:rec, mdrv:mouse-toggle, mdrv:vol-up/down (hold to\n\
              repeat), mdrv:mute, mdrv:play, mdrv:next, mdrv:prev,\n\
-             mdrv:desktop, mdrv:task-view, mdrv:vd-left/right. Any combo:\n\
+             mdrv:desktop, mdrv:task-view, mdrv:vd-left/right,\n\
+             mdrv:dantetl-overlay/capture (drives the DanteTL app\n\
+             directly over its pipe). Any combo:\n\
              keys:win+alt+g. shell:<command> runs via powershell. Edits\n\
              apply live. The \u{2699} chip adds per-binding hold-repeat\n\
              (@delay/repeat, ms) for volume keys.",
@@ -1442,12 +1444,11 @@ fn chords_tab(
         let set_cell = cell.clone();
         let set_cmds = cmds.clone();
         let gear_adv = adv.clone();
-        let adv_adv = adv.clone();
+        let gear_chords = chords.clone();
         let adv_cell = cell.clone();
         let adv_cmds = cmds.clone();
         let adv_apply = adv.clone();
         let adv_chords = chords.clone();
-        let open = adv.get()[i].0;
         let mut cells = vec![
             knob_row(
                 btn,
@@ -1481,43 +1482,63 @@ fn chords_tab(
                     })
                     .into_element(),
                     chip("\u{2699}", move || {
-                        gear_adv.update(|a| a[i].0 = !a[i].0);
+                        // Seed the delay/repeat drafts from the current
+                        // binding's @suffix each time the panel opens.
+                        let opening = !gear_adv.get()[i].0;
+                        if opening {
+                            let cur = gear_chords
+                                .get()
+                                .iter()
+                                .find(|(k, _)| k == btn)
+                                .map(|(_, a)| a.clone())
+                                .unwrap_or_default();
+                            let (d0, r0) = match cur.rsplit_once('@') {
+                                Some((_, sfx)) => match sfx.split_once('/') {
+                                    Some((d, r)) => (d.to_owned(), r.to_owned()),
+                                    None => (String::new(), sfx.to_owned()),
+                                },
+                                None => (String::new(), String::new()),
+                            };
+                            gear_adv.update(|a| {
+                                a[i].0 = true;
+                                a[i].1 = d0;
+                                a[i].2 = r0;
+                            });
+                        } else {
+                            gear_adv.update(|a| a[i].0 = false);
+                        }
                     })
                     .into_element(),
                 ]),
             )
             .into_element(),
         ];
-        if open {
-            // Advanced row: hold-repeat @delay/repeat for the current
-            // binding (vol-up/down repeat on hold; defaults 400/140).
-            let (d0, r0) = {
-                let cur = adv_chords
-                    .get()
-                    .iter()
-                    .find(|(k, _)| k == btn)
-                    .map(|(_, a)| a.clone())
-                    .unwrap_or_default();
-                match cur.rsplit_once('@') {
-                    Some((_, sfx)) => match sfx.split_once('/') {
-                        Some((d, r)) => (d.to_owned(), r.to_owned()),
-                        None => (String::new(), sfx.to_owned()),
-                    },
-                    None => (String::new(), String::new()),
+        // Advanced panel, reactive: each() keyed on the open flag, so
+        // toggling the gear rebuilds it while draft edits keep the same
+        // key and the inputs keep focus while typing.
+        let ea_adv = adv.clone();
+        let cell_adv2 = adv_cell.clone();
+        let cmds_adv2 = adv_cmds.clone();
+        let adv2 = adv_apply.clone();
+        let adv3 = adv_apply.clone();
+        let adv4 = adv_apply.clone();
+        let adv5 = adv_apply.clone();
+        let adv6 = adv_apply.clone();
+        let chords_apply = adv_chords.clone();
+        cells.push(each(
+            {
+                let a = ea_adv.clone();
+                move || vec![a.get()[i].0]
+            },
+            |open: &bool| *open,
+            move |open: ReadSignal<bool>, _| -> AnyElement {
+                if !open.get() {
+                    return view().into_element();
                 }
-            };
-            adv.update(|a| {
-                if a[i].1.is_empty() {
-                    a[i].1 = d0;
-                }
-                if a[i].2.is_empty() {
-                    a[i].2 = r0;
-                }
-            });
-            let cell_adv2 = adv_cell.clone();
-            let cmds_adv2 = adv_cmds.clone();
-            let adv2 = adv_apply.clone();
-            cells.push(
+                // render_fn is Fn: re-clone the Arcs for each invocation
+                // so the inner move closures can own them.
+                let cell_adv2 = cell_adv2.clone();
+                let cmds_adv2 = cmds_adv2.clone();
                 view()
                     .flex_col()
                     .gap(px(6.0))
@@ -1535,7 +1556,7 @@ fn chords_tab(
                                     move || a.get()[i].1.clone()
                                 },
                                 {
-                                    let a = adv2.clone();
+                                    let a = adv3.clone();
                                     move |val: &str| a.update(|s| s[i].1 = val.to_owned())
                                 },
                                 "delay ms",
@@ -1543,11 +1564,11 @@ fn chords_tab(
                             .into_element(),
                             num_input(
                                 {
-                                    let a = adv2.clone();
+                                    let a = adv4.clone();
                                     move || a.get()[i].2.clone()
                                 },
                                 {
-                                    let a = adv2.clone();
+                                    let a = adv5.clone();
                                     move |val: &str| a.update(|s| s[i].2 = val.to_owned())
                                 },
                                 "repeat ms",
@@ -1555,7 +1576,7 @@ fn chords_tab(
                             .into_element(),
                             chip("Apply", move || {
                                 let (d, r) = {
-                                    let s = adv2.get();
+                                    let s = adv6.get();
                                     (s[i].1.trim().to_owned(), s[i].2.trim().to_owned())
                                 };
                                 let msg = if d.is_empty() && r.is_empty() {
@@ -1565,7 +1586,7 @@ fn chords_tab(
                                 {
                                     "repeat: need delay/repeat ms in 1-60000".to_owned()
                                 } else {
-                                    let cur = adv_chords
+                                    let cur = chords_apply
                                         .get()
                                         .iter()
                                         .find(|(k, _)| k == btn)
@@ -1590,9 +1611,9 @@ fn chords_tab(
                             .into_element(),
                         ]),
                     )
-                    .into_element(),
-            );
-        }
+                    .into_element()
+            },
+        ));
         rows.push(view().flex_col().gap(px(4.0)).children(cells).into_element());
     }
     card("Chords \u{b7} hold PS + button", rows)

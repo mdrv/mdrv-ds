@@ -797,6 +797,8 @@ fn run_action(action: &chords::Action, cfg_path: &std::path::Path) {
         }
         chords::Action::VolUp => volume_action(true),
         chords::Action::VolDown => volume_action(false),
+        chords::Action::DanteOverlay => dantetl_command("overlay"),
+        chords::Action::DanteCapture => dantetl_command("capture"),
         chords::Action::VolMute => {
             std::thread::spawn(|| {
                 if let Some(v) = mdrv_ds::volume::toggle_mute() {
@@ -825,6 +827,18 @@ fn run_action(action: &chords::Action, cfg_path: &std::path::Path) {
                 .spawn();
         }
     }
+}
+
+/// One-shot command to DanteTL's local pipe (the patched artifact maps
+/// "overlay"/"capture" onto its shortcut path). Side thread: a connect
+/// attempt can block briefly while DanteTL is starting.
+fn dantetl_command(command: &'static str) {
+    std::thread::spawn(move || match mdrv_ds::ipc::send_command("dantetl-commands", command) {
+        Ok(()) => mdrv_ds::logln(&format!("[daemon] dantetl: {command}")),
+        Err(code) => mdrv_ds::logln(&format!(
+            "[daemon] dantetl unreachable for '{command}' (win32 error {code})"
+        )),
+    });
 }
 
 /// Master-volume step on a side thread (WASAPI COM calls take a few ms

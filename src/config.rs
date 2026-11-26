@@ -368,6 +368,8 @@ mode = 'pass'
 #   'mdrv:gamebar', 'mdrv:vol-up'/'mdrv:vol-down'/'mdrv:mute',
 #   'mdrv:play', 'mdrv:next'/'mdrv:prev', 'mdrv:desktop',
 #   'mdrv:task-view', 'mdrv:vd-left'/'mdrv:vd-right' (virtual desktops).
+#   'mdrv:dantetl-overlay'/'mdrv:dantetl-capture' drive the DanteTL
+#   overlay app directly over its local pipe (no keyboard needed).
 #   Any other combo: 'keys:<mods>+<key>', e.g. 'keys:win+alt+g'. Key
 #   names: win ctrl shift alt tab enter esc space del ins home end pgup
 #   pgdn arrows prtsc volup voldown mute play next prev stop f1..f24,

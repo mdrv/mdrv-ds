@@ -89,8 +89,11 @@ mode = "pass" # 'swallow' strips the PS bit from the game's reports
 #   'mdrv:rec', 'mdrv:vol-up', 'mdrv:mute', 'mdrv:play', ...), any
 #   combo: 'keys:win+alt+g', or the daemon's own PS5-style capture:
 #   'mdrv:shot' = instant full-screen PNG (+ shutter click + GUI toast),
-#   folder/sound under [capture] below.
+#   folder/sound under [capture] below. 'mdrv:dantetl-overlay' and
+#   'mdrv:dantetl-capture' drive the DanteTL overlay app directly over
+#   its local pipe (show/hide overlay, start/stop capture).
 # share = 'mdrv:shot'
+# west = 'mdrv:dantetl-overlay'
 # touchpad = 'mdrv:mouse-toggle'
 
 [capture]

@@ -25,6 +25,10 @@ pub enum Action {
     VolUp,
     VolDown,
     VolMute,
+    /// DanteTL integration: toggle its translation overlay / start-stop
+    /// capture through the app's local command pipe, no keyboard input.
+    DanteOverlay,
+    DanteCapture,
 }
 
 /// Per-binding repeat, xset-style: `delay_ms` after the first fire
@@ -150,6 +154,9 @@ impl Action {
             "mdrv:task-view" => Some(Action::Combo(vec![VK_WIN], 0x09)),
             "mdrv:vd-left" => Some(Action::Combo(vec![VK_WIN, VK_CTRL], VK_LEFT)),
             "mdrv:vd-right" => Some(Action::Combo(vec![VK_WIN, VK_CTRL], VK_RIGHT)),
+            // DanteTL (translation overlay): direct pipe commands.
+            "mdrv:dantetl-overlay" | "mdrv:dtl-overlay" => Some(Action::DanteOverlay),
+            "mdrv:dantetl-capture" | "mdrv:dtl-capture" => Some(Action::DanteCapture),
             _ => None,
         }
     }
@@ -164,6 +171,8 @@ impl Action {
             Action::VolUp => String::from("mdrv:vol-up"),
             Action::VolDown => String::from("mdrv:vol-down"),
             Action::VolMute => String::from("mdrv:mute"),
+            Action::DanteOverlay => String::from("mdrv:dantetl-overlay"),
+            Action::DanteCapture => String::from("mdrv:dantetl-capture"),
             Action::Combo(mods, key) => {
                 for (m, k, name) in COMBO_NAMES {
                     if mods.as_slice() == *m && key == k {
@@ -292,7 +301,8 @@ pub struct Chord {
 
 pub struct Engine {
     chords: Vec<Chord>,
-    fired: Vec<bool>,
+    /// Button state from the previous report (edge detection).
+    held: Vec<bool>,
     /// Next repeat-fire deadline per chord (repeating chords only).
     next_fire: Vec<Option<Instant>>,
     /// Analog byte threshold for L2/R2 chord buttons (from
@@ -321,7 +331,7 @@ impl Engine {
         let pct = cfg.trigger_threshold.clamp(1, 100) as u16;
         Engine {
             chords,
-            fired: vec![false; n],
+            held: vec![false; n],
             next_fire: vec![None; n],
             trigger_at: ((pct * 255) / 100) as u8,
         }
@@ -337,45 +347,39 @@ impl Engine {
 
     /// Advance the state machine on one report; returns fired chord
     /// actions with a `repeat` flag (false on the initial fire, true on
-    /// hold-repeats). A chord fires once per PS press cycle; repeating
-    /// chords keep firing every `repeat_ms` while PS + button stay held
-    /// (after `delay_ms`); everything re-arms when PS is released.
+    /// hold-repeats). Chords fire on press edges while PS is held, so a
+    /// button can be tapped - or L2/R2 alternated - repeatedly without
+    /// releasing PS. Repeating chords keep firing every `repeat_ms`
+    /// while PS + button stay held (after `delay_ms`).
     pub fn step(&mut self, buf: &[u8], shape: Shape) -> Vec<(Btn, Action, bool)> {
         let ps_down = buttons::down(buf, shape, Btn::Ps);
         let now = Instant::now();
         let mut fired = Vec::new();
         for (i, c) in self.chords.iter().enumerate() {
             let down = self.chord_down(buf, shape, c.button);
-            if ps_down && down {
-                if !self.fired[i] {
-                    self.fired[i] = true;
-                    self.next_fire[i] = c
-                        .repeat
-                        .map(|r| now + Duration::from_millis(r.delay_ms as u64));
-                    fired.push((c.button, c.action.clone(), false));
-                } else if let Some(deadline) = self.next_fire[i] {
+            let was = self.held[i];
+            self.held[i] = down;
+            if !ps_down {
+                // PS released: stop repeats; edges re-arm naturally.
+                self.next_fire[i] = None;
+                continue;
+            }
+            if down && !was {
+                self.next_fire[i] = c
+                    .repeat
+                    .map(|r| now + Duration::from_millis(r.delay_ms as u64));
+                fired.push((c.button, c.action.clone(), false));
+            } else if down && was {
+                if let Some(deadline) = self.next_fire[i] {
                     if now >= deadline {
                         let ms = c.repeat.map(|r| r.repeat_ms).unwrap_or(140);
                         self.next_fire[i] = Some(now + Duration::from_millis(ms as u64));
                         fired.push((c.button, c.action.clone(), true));
                     }
                 }
-            } else if !ps_down {
-                // PS released: fully re-arm.
-                self.fired[i] = false;
-                self.next_fire[i] = None;
             } else {
-                // PS held but the button released: stop repeating. Face
-                // buttons stay engaged (masked) until PS release, but
-                // analog triggers re-arm as soon as the pull drops
-                // below the release hysteresis - so L2/R2 can be
-                // alternated (or re-pulled) without dropping PS.
+                // Button released (PS still held): stop repeating.
                 self.next_fire[i] = None;
-                if matches!(c.button, Btn::L2 | Btn::R2)
-                    && buttons::trigger(buf, shape, c.button) < 0x30
-                {
-                    self.fired[i] = false;
-                }
             }
         }
         fired
@@ -410,11 +414,11 @@ impl Engine {
     }
 
     fn engaged(&self, _buf: &[u8], _shape: Shape, button: Btn) -> bool {
-        // Chord fired during this PS press cycle (persists until PS release).
+        // Currently held (down in the latest report seen by step()).
         self.chords
             .iter()
             .enumerate()
-            .any(|(i, c)| c.button == button && self.fired[i])
+            .any(|(i, c)| c.button == button && self.held[i])
     }
 }
 
@@ -467,6 +471,7 @@ mod tests {
         let mut map = std::collections::BTreeMap::new();
         map.insert("l2".into(), "mdrv:vol-down".into());
         map.insert("r2".into(), "mdrv:vol-up".into());
+        map.insert("r3".into(), "mdrv:mouse-toggle".into());
         let mut e = Engine::new(&ChordsCfg::from_table(map));
         // PS held, L2 pulled: initial fire only.
         let mut l2 = usb_with(true, false);
@@ -488,12 +493,15 @@ mod tests {
         let fired = e.step(&l2, Shape::Usb);
         assert_eq!(fired.len(), 1);
         assert_eq!(fired[0].1, Action::VolDown);
-        // A released face button stays engaged: no re-fire either way.
+        // Face buttons re-fire on tap now too (edge semantics).
         let mut r3 = usb_with(true, true);
         r3[5] = 0xFF;
-        let _ = e.step(&r3, Shape::Usb); // pull L2 while pressing R3
-        let idle_r3 = usb_with(true, true);
-        assert!(e.step(&idle_r3, Shape::Usb).is_empty());
+        let _ = e.step(&r3, Shape::Usb); // L2 pull + R3 press both fire
+        let r3_up = usb_with(true, false);
+        assert!(e.step(&r3_up, Shape::Usb).is_empty());
+        // R3 re-tap fires again without dropping PS.
+        let again = usb_with(true, true);
+        assert_eq!(e.step(&again, Shape::Usb).len(), 1);
     }
 
     #[test]
@@ -622,13 +630,14 @@ mod tests {
     }
 
     #[test]
-    fn rearms_after_ps_release() {
+    fn refires_after_release_while_ps_held() {
         let mut e = Engine::new(&cfg());
         let down = usb_with(true, true);
         assert_eq!(e.step(&down, Shape::Usb).len(), 1);
         let r3_up = usb_with(true, false);
         assert!(e.step(&r3_up, Shape::Usb).is_empty());
-        assert_eq!(e.step(&down, Shape::Usb).len(), 0);
+        // Re-tap fires again, PS never released.
+        assert_eq!(e.step(&down, Shape::Usb).len(), 1);
         let ps_up = usb_with(false, false);
         let _ = e.step(&ps_up, Shape::Usb);
         assert_eq!(e.step(&down, Shape::Usb).len(), 1);
@@ -661,6 +670,14 @@ mod tests {
         assert_eq!(Action::parse("mdrv:vol-up"), Some(Action::VolUp));
         assert_eq!(Action::parse("mdrv:mute"), Some(Action::VolMute));
         assert_eq!(
+            Action::parse("mdrv:dantetl-overlay"),
+            Some(Action::DanteOverlay)
+        );
+        assert_eq!(
+            Action::parse("mdrv:dtl-capture"),
+            Some(Action::DanteCapture)
+        );
+        assert_eq!(
             Action::parse("mdrv:vd-right"),
             Some(Action::Combo(vec![VK_WIN, VK_CTRL], VK_RIGHT))
         );
@@ -687,6 +704,8 @@ mod tests {
             "mdrv:vd-left",
             "mdrv:vd-right",
             "mdrv:mouse-toggle",
+            "mdrv:dantetl-overlay",
+            "mdrv:dantetl-capture",
         ] {
             let a = Action::parse(name).unwrap();
             assert_eq!(a.spec(), name, "spec must round-trip {name}");
