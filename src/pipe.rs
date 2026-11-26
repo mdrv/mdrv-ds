@@ -16,7 +16,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 pub const PIPE_NAME: &str = "\\\\.\\pipe\\mdrv-ds";
 pub const PROTO: u32 = 1;
@@ -196,9 +197,32 @@ static SHOT_SEQ: AtomicU64 = AtomicU64::new(0);
 static VOLUME: Mutex<(u8, bool)> = Mutex::new((0, false));
 static VOLUME_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Wake-up signal for the daemon's status poller: shot/volume changes
+/// must reach the GUI in milliseconds, not on the next 500 ms tick.
+static STATUS_POKE: Mutex<bool> = Mutex::new(false);
+static STATUS_CV: Condvar = Condvar::new();
+
 pub fn set_volume(percent: u8, muted: bool) {
     VOLUME_SEQ.fetch_add(1, Ordering::Relaxed);
     *VOLUME.lock().unwrap() = (percent, muted);
+    poke_status();
+}
+
+/// Wakes the status poller so it collects + pushes immediately.
+pub fn poke_status() {
+    *STATUS_POKE.lock().unwrap() = true;
+    STATUS_CV.notify_all();
+}
+
+/// The status poller's wait: returns early when poked, otherwise after
+/// the regular tick.
+pub fn status_wait(dur: Duration) {
+    let mut flag = STATUS_POKE.lock().unwrap();
+    if !*flag {
+        let (g, _) = STATUS_CV.wait_timeout(flag, dur).unwrap();
+        flag = g;
+    }
+    *flag = false;
 }
 
 fn volume_state() -> (u64, u8, bool) {
@@ -210,6 +234,7 @@ fn volume_state() -> (u64, u8, bool) {
 pub fn set_last_shot(path: &str, err: &str) {
     let seq = SHOT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     *LAST_SHOT.lock().unwrap() = Some((seq, path.to_owned(), err.to_owned()));
+    poke_status();
 }
 
 fn last_shot() -> (u64, String, String) {
@@ -223,8 +248,9 @@ fn last_shot() -> (u64, String, String) {
 // ------------------------------------------------------ status + reload
 
 /// Collects a fresh [`Status`] from live daemon state + a fresh config
-/// read. Called every 2 s by the daemon's poller thread; the heavy
-/// device enumeration runs only every third tick (the pad presence /
+/// read. Called by the daemon's poller thread on its 500 ms tick and
+/// immediately after every poke (shot/volume change); the heavy device
+/// enumeration runs only every third tick (the pad presence /
 /// transport barely moves at that timescale).
 pub fn collect_status(cfg_path: &std::path::Path) -> Status {
     let (config_valid, config_error, s) = match crate::config::Settings::load(cfg_path) {

@@ -365,9 +365,17 @@ impl Engine {
                 self.fired[i] = false;
                 self.next_fire[i] = None;
             } else {
-                // PS held but the button released: stop repeating, keep
-                // the chord engaged (masked) until PS release.
+                // PS held but the button released: stop repeating. Face
+                // buttons stay engaged (masked) until PS release, but
+                // analog triggers re-arm as soon as the pull drops
+                // below the release hysteresis - so L2/R2 can be
+                // alternated (or re-pulled) without dropping PS.
                 self.next_fire[i] = None;
+                if matches!(c.button, Btn::L2 | Btn::R2)
+                    && buttons::trigger(buf, shape, c.button) < 0x30
+                {
+                    self.fired[i] = false;
+                }
             }
         }
         fired
@@ -452,6 +460,40 @@ mod tests {
         let ps_up = usb_with(false, false);
         let _ = e.step(&ps_up, Shape::Usb);
         assert_eq!(e.step(&half, Shape::Usb).len(), 1);
+    }
+
+    #[test]
+    fn triggers_rearm_so_alternating_fires_without_ps_release() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("l2".into(), "mdrv:vol-down".into());
+        map.insert("r2".into(), "mdrv:vol-up".into());
+        let mut e = Engine::new(&ChordsCfg::from_table(map));
+        // PS held, L2 pulled: initial fire only.
+        let mut l2 = usb_with(true, false);
+        l2[5] = 0xFF;
+        let fired = e.step(&l2, Shape::Usb);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].2, false, "initial fire");
+        // L2 released (below the 0x30 hysteresis), PS still down.
+        let idle = usb_with(true, false);
+        let _ = e.step(&idle, Shape::Usb);
+        // Alternate to R2: must fire without dropping PS.
+        let mut r2 = usb_with(true, false);
+        r2[6] = 0xFF;
+        let fired = e.step(&r2, Shape::Usb);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].1, Action::VolUp);
+        // And back to L2 again.
+        let _ = e.step(&idle, Shape::Usb);
+        let fired = e.step(&l2, Shape::Usb);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].1, Action::VolDown);
+        // A released face button stays engaged: no re-fire either way.
+        let mut r3 = usb_with(true, true);
+        r3[5] = 0xFF;
+        let _ = e.step(&r3, Shape::Usb); // pull L2 while pressing R3
+        let idle_r3 = usb_with(true, true);
+        assert!(e.step(&idle_r3, Shape::Usb).is_empty());
     }
 
     #[test]

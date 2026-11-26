@@ -1071,10 +1071,10 @@ fn daemon() -> i32 {
         let cfg_path = cfg_path.clone();
         std::thread::spawn(move || {
             loop {
-                // 500 ms so shot toasts reach the GUI quickly; a push only
-                // goes out when the collected Status actually changes.
+                // 500 ms regular tick; shot/volume changes poke the
+                // condvar so they collect + push within milliseconds.
                 shared.set_status(mdrv_ds::pipe::collect_status(&cfg_path));
-                std::thread::sleep(Duration::from_millis(500));
+                mdrv_ds::pipe::status_wait(Duration::from_millis(500));
             }
         });
     }
