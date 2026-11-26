@@ -65,6 +65,17 @@ pub struct Status {
     /// Error text on failure, empty on success.
     #[serde(default)]
     pub shot_err: String,
+    /// Sequence number of the last master-volume change (0 = none yet).
+    /// Bumped on every step, including no-op steps at the boundary, so
+    /// the GUI's volume card appears even when the percent does not move.
+    #[serde(default)]
+    pub volume_seq: u64,
+    /// Master speaker volume, percent 0-100.
+    #[serde(default)]
+    pub volume: u8,
+    /// Master mute state.
+    #[serde(default)]
+    pub muted: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -107,6 +118,9 @@ impl Default for Shared {
                 shot_seq: 0,
                 shot_path: String::new(),
                 shot_err: String::new(),
+                volume_seq: 0,
+                volume: 0,
+                muted: false,
             }),
             version: AtomicU64::new(0),
         }
@@ -126,7 +140,10 @@ impl Shared {
         self.status.lock().unwrap().clone()
     }
     fn snapshot(&self) -> (Status, u64) {
-        (self.status.lock().unwrap().clone(), self.version.load(Ordering::Relaxed))
+        (
+            self.status.lock().unwrap().clone(),
+            self.version.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -173,6 +190,21 @@ pub fn log_ring() -> Vec<String> {
 /// the GUI pops its corner card when `shot_seq` moves.
 static LAST_SHOT: Mutex<Option<(u64, String, String)>> = Mutex::new(None);
 static SHOT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Last master-volume state + sequence. Bumped on every chord step
+/// (even at the 0/100 boundary) so the GUI card can re-show.
+static VOLUME: Mutex<(u8, bool)> = Mutex::new((0, false));
+static VOLUME_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_volume(percent: u8, muted: bool) {
+    VOLUME_SEQ.fetch_add(1, Ordering::Relaxed);
+    *VOLUME.lock().unwrap() = (percent, muted);
+}
+
+fn volume_state() -> (u64, u8, bool) {
+    let v = *VOLUME.lock().unwrap();
+    (VOLUME_SEQ.load(Ordering::Relaxed), v.0, v.1)
+}
 
 /// Records a finished screenshot attempt (empty `err` = success).
 pub fn set_last_shot(path: &str, err: &str) {
@@ -233,6 +265,7 @@ pub fn collect_status(cfg_path: &std::path::Path) -> Status {
         }
     };
     let shot = last_shot();
+    let vol = volume_state();
     Status {
         pad,
         transport,
@@ -256,6 +289,9 @@ pub fn collect_status(cfg_path: &std::path::Path) -> Status {
         shot_seq: shot.0,
         shot_path: shot.1,
         shot_err: shot.2,
+        volume_seq: vol.0,
+        volume: vol.1,
+        muted: vol.2,
     }
 }
 
@@ -473,9 +509,8 @@ impl Client {
         line.push('\n');
         let b = line.as_bytes();
         let mut n = 0u32;
-        let ok = unsafe {
-            WriteFile(self.h, b.as_ptr(), b.len() as u32, &mut n, std::ptr::null()) == 1
-        };
+        let ok =
+            unsafe { WriteFile(self.h, b.as_ptr(), b.len() as u32, &mut n, std::ptr::null()) == 1 };
         ok && n as usize == b.len()
     }
 }
@@ -484,14 +519,20 @@ struct Srv {
     shared: Arc<Shared>,
     clients: Mutex<Vec<Arc<Client>>>,
     reload: Mutex<Box<dyn Fn() -> ReloadReport + Send>>,
+    shot: Mutex<Box<dyn Fn() + Send>>,
 }
 
 /// Spawns the accept loop + status pusher; returns immediately.
-pub fn spawn(shared: Arc<Shared>, reload: Box<dyn Fn() -> ReloadReport + Send>) {
+pub fn spawn(
+    shared: Arc<Shared>,
+    reload: Box<dyn Fn() -> ReloadReport + Send>,
+    shot: Box<dyn Fn() + Send>,
+) {
     let srv = Arc::new(Srv {
         shared,
         clients: Mutex::new(Vec::new()),
         reload: Mutex::new(reload),
+        shot: Mutex::new(shot),
     });
     std::thread::spawn(accept_loop(srv.clone()));
     std::thread::spawn(pusher_loop(srv));
@@ -517,9 +558,8 @@ fn accept_loop(srv: Arc<Srv>) -> impl FnOnce() {
             std::thread::sleep(std::time::Duration::from_secs(2));
             continue;
         }
-        let connected =
-            unsafe { ConnectNamedPipe(h, std::ptr::null()) } == 1
-                || unsafe { crate::ffi::GetLastError() } == ERROR_PIPE_CONNECTED;
+        let connected = unsafe { ConnectNamedPipe(h, std::ptr::null()) } == 1
+            || unsafe { crate::ffi::GetLastError() } == ERROR_PIPE_CONNECTED;
         if !connected {
             unsafe { crate::ffi::CloseHandle(h) };
             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -623,6 +663,12 @@ fn dispatch(srv: &Srv, cmd: &str) -> serde_json::Value {
     match cmd {
         "get-status" => out_status(&srv.shared.status.lock().unwrap()),
         "reload" => out_reload(&(srv.reload.lock().unwrap())()),
+        "shot" => {
+            // Same path the PS+Share chord takes (run_action's Capture
+            // arm): capture, save, shutter, set_last_shot -> status push.
+            (srv.shot.lock().unwrap())();
+            serde_json::json!({ "event": "shot" })
+        }
         "ping" => serde_json::json!({ "event": "pong" }),
         other => out_error(&format!("unknown cmd: {other}")),
     }
@@ -707,6 +753,9 @@ mod tests {
             shot_seq: 1,
             shot_path: "C:\\Users\\me\\Pictures\\Screenshots\\shot.png".into(),
             shot_err: String::new(),
+            volume_seq: 3,
+            volume: 64,
+            muted: false,
         };
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v["transport"], "bt");
@@ -715,9 +764,16 @@ mod tests {
         assert_eq!(v["battery"], 75);
         assert_eq!(v["charging"], "charging");
         assert_eq!(v["touch_mode"], "relative");
+        assert_eq!(v["volume_seq"], 3);
+        assert_eq!(v["volume"], 64);
+        assert_eq!(v["muted"], false);
         assert_eq!(v["shot_seq"], 1);
         // Battery is absent (null) until the pad reports one.
-        let empty = Status { battery: None, charging: None, ..s };
+        let empty = Status {
+            battery: None,
+            charging: None,
+            ..s
+        };
         let e = serde_json::to_value(&empty).unwrap();
         assert!(e["battery"].is_null() && e["charging"].is_null());
     }

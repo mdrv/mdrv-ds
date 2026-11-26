@@ -31,7 +31,12 @@ if ($Action -eq 'daemon-start') {
     Copy-Item $cli "$run\mdrv-ds-daemon.exe" -Force
     # --detach: the CLI closes its console, re-spawns itself windowless
     # with output on daemon.log (truncated per run, UTF-8), and exits.
-    & $cli daemon --detach
+    # Launch the INSTALLED copy (not $cli): the re-spawn keeps the
+    # parent's exe path, so launching from target\ would lock the build
+    # output. Start-Process returns at once (& would wait on the
+    # detached child's inherited stdout handles).
+    Start-Process -FilePath "$run\mdrv-ds-daemon.exe" -ArgumentList "daemon", "--detach" -WindowStyle Hidden
+    Start-Sleep -Milliseconds 800
     "daemon started (from $run - target\release stays unlocked for rebuilds; log: $run\daemon.log)"
     exit 0
 }

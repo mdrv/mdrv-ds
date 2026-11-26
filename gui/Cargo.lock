@@ -1745,7 +1745,7 @@ dependencies = [
 [[package]]
 name = "nsh-base"
 version = "0.6.0"
-source = "git+https://github.com/mdrv/nsh?branch=mdrv-oq%2Ftray-api#476ef8b96e08d9cc11dc170f83b0bf3985717794"
+source = "git+https://github.com/mdrv/nsh?branch=mdrv-oq%2Foverlay-standalone#9357bb7495bad4bd44aa791297cb2229b10ad81b"
 dependencies = [
  "chrono",
  "html5ever",
@@ -1775,7 +1775,7 @@ dependencies = [
 [[package]]
 name = "nsh-core"
 version = "0.6.0"
-source = "git+https://github.com/mdrv/nsh?branch=mdrv-oq%2Ftray-api#476ef8b96e08d9cc11dc170f83b0bf3985717794"
+source = "git+https://github.com/mdrv/nsh?branch=mdrv-oq%2Foverlay-standalone#9357bb7495bad4bd44aa791297cb2229b10ad81b"
 dependencies = [
  "cap-std",
  "chrono",
@@ -1811,7 +1811,7 @@ dependencies = [
 [[package]]
 name = "nsh-engine"
 version = "0.6.0"
-source = "git+https://github.com/mdrv/nsh?branch=mdrv-oq%2Ftray-api#476ef8b96e08d9cc11dc170f83b0bf3985717794"
+source = "git+https://github.com/mdrv/nsh?branch=mdrv-oq%2Foverlay-standalone#9357bb7495bad4bd44aa791297cb2229b10ad81b"
 dependencies = [
  "block2",
  "crossbeam-channel",
@@ -1837,7 +1837,7 @@ dependencies = [
 [[package]]
 name = "nsh-macros"
 version = "0.6.0"
-source = "git+https://github.com/mdrv/nsh?branch=mdrv-oq%2Ftray-api#476ef8b96e08d9cc11dc170f83b0bf3985717794"
+source = "git+https://github.com/mdrv/nsh?branch=mdrv-oq%2Foverlay-standalone#9357bb7495bad4bd44aa791297cb2229b10ad81b"
 dependencies = [
  "imagesize 0.15.0",
  "proc-macro2",
@@ -1850,7 +1850,7 @@ dependencies = [
 [[package]]
 name = "nsh-platform-windows"
 version = "0.6.0"
-source = "git+https://github.com/mdrv/nsh?branch=mdrv-oq%2Ftray-api#476ef8b96e08d9cc11dc170f83b0bf3985717794"
+source = "git+https://github.com/mdrv/nsh?branch=mdrv-oq%2Foverlay-standalone#9357bb7495bad4bd44aa791297cb2229b10ad81b"
 dependencies = [
  "crossbeam-channel",
  "image",
@@ -1870,7 +1870,7 @@ dependencies = [
 [[package]]
 name = "nsh-updater"
 version = "0.6.0"
-source = "git+https://github.com/mdrv/nsh?branch=mdrv-oq%2Ftray-api#476ef8b96e08d9cc11dc170f83b0bf3985717794"
+source = "git+https://github.com/mdrv/nsh?branch=mdrv-oq%2Foverlay-standalone#9357bb7495bad4bd44aa791297cb2229b10ad81b"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -4294,4 +4294,4 @@ dependencies = [
 [[patch.unused]]
 name = "nsh-platform-linux"
 version = "0.6.0"
-source = "git+https://github.com/mdrv/nsh?branch=mdrv-oq%2Ftray-api#476ef8b96e08d9cc11dc170f83b0bf3985717794"
+source = "git+https://github.com/mdrv/nsh?branch=mdrv-oq%2Foverlay-standalone#9357bb7495bad4bd44aa791297cb2229b10ad81b"

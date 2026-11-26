@@ -421,9 +421,13 @@ fn loopback_probe(args: &[String]) -> i32 {
         }
     }
     if any_haptic {
-        println!("VERDICT: QUAD — haptic channels carry audio; process loopback is a viable BT haptics source");
+        println!(
+            "VERDICT: QUAD — haptic channels carry audio; process loopback is a viable BT haptics source"
+        );
     } else if any_audio {
-        println!("VERDICT: STEREO — music present, ch3/4 silent (game opened stereo, or loopback folded to the mix)");
+        println!(
+            "VERDICT: STEREO — music present, ch3/4 silent (game opened stereo, or loopback folded to the mix)"
+        );
     } else {
         println!("VERDICT: SILENT — no audio captured from this process");
     }
@@ -778,12 +782,32 @@ fn run_action(action: &chords::Action, cfg_path: &std::path::Path) {
                 } else {
                     Some(std::path::PathBuf::from(&cfg.capture.sound_file))
                 };
-                let (path, err) = mdrv_ds::capture::run_shot(dir.as_deref(), cfg.capture.sound, sound_file.as_deref());
+                let (path, err) = mdrv_ds::capture::run_shot(
+                    dir.as_deref(),
+                    cfg.capture.sound,
+                    sound_file.as_deref(),
+                );
                 mdrv_ds::pipe::set_last_shot(&path, &err);
                 if err.is_empty() {
                     mdrv_ds::logln(&format!("[daemon] shot saved: {path}"));
                 } else {
                     mdrv_ds::logln(&format!("[daemon] shot FAILED: {err}"));
+                }
+            });
+        }
+        chords::Action::VolUp => volume_action(true),
+        chords::Action::VolDown => volume_action(false),
+        chords::Action::VolMute => {
+            std::thread::spawn(|| {
+                if let Some(v) = mdrv_ds::volume::toggle_mute() {
+                    mdrv_ds::pipe::set_volume(v.percent, v.muted);
+                    mdrv_ds::logln(&format!(
+                        "[daemon] volume: {}% {}",
+                        v.percent,
+                        if v.muted { "muted" } else { "unmuted" }
+                    ));
+                } else {
+                    mdrv_ds::logln("[daemon] volume: endpoint volume unavailable");
                 }
             });
         }
@@ -801,6 +825,24 @@ fn run_action(action: &chords::Action, cfg_path: &std::path::Path) {
                 .spawn();
         }
     }
+}
+
+/// Master-volume step on a side thread (WASAPI COM calls take a few ms
+/// and the HID read loop must never stall). Pushes the new state for
+/// the GUI's volume card; hold-repeats simply call this again.
+fn volume_action(up: bool) {
+    std::thread::spawn(move || {
+        if let Some(v) = mdrv_ds::volume::step(up) {
+            mdrv_ds::pipe::set_volume(v.percent, v.muted);
+            mdrv_ds::logln(&format!(
+                "[daemon] volume: {}%{}",
+                v.percent,
+                if v.muted { " (muted)" } else { "" }
+            ));
+        } else {
+            mdrv_ds::logln("[daemon] volume: endpoint volume unavailable");
+        }
+    });
 }
 
 /// Current USB amp byte from the (hot-reloaded) config, curve-mapped.
@@ -1009,7 +1051,11 @@ fn daemon() -> i32 {
     println!("  config: {}", cfg_path.display());
     println!("  chords: {}", engine.lock().unwrap().chords().len());
     for c in engine.lock().unwrap().chords() {
-        println!("    PS+{} -> {}", c.button.name(), c.action.spec());
+        println!(
+            "    PS+{} -> {}",
+            c.button.name(),
+            chords::binding_spec(&c.action, c.repeat)
+        );
     }
     println!(
         "  touchpad-as-mouse: {} (toggle via chord or `mouse` verb)",
@@ -1023,19 +1069,25 @@ fn daemon() -> i32 {
     {
         let shared = shared.clone();
         let cfg_path = cfg_path.clone();
-        std::thread::spawn(move || loop {
-            shared.set_status(mdrv_ds::pipe::collect_status(&cfg_path));
-            std::thread::sleep(Duration::from_secs(2));
+        std::thread::spawn(move || {
+            loop {
+                // 500 ms so shot toasts reach the GUI quickly; a push only
+                // goes out when the collected Status actually changes.
+                shared.set_status(mdrv_ds::pipe::collect_status(&cfg_path));
+                std::thread::sleep(Duration::from_millis(500));
+            }
         });
     }
     {
         let shared = shared.clone();
         let reload_path = cfg_path.clone();
         let reload_engine = engine.clone();
+        let shot_path = cfg_path.clone();
         mdrv_ds::pipe::seed_baseline(&cfg);
         mdrv_ds::pipe::spawn(
             shared.clone(),
             Box::new(move || mdrv_ds::pipe::do_reload(&shared, &reload_path, &reload_engine)),
+            Box::new(move || run_action(&mdrv_ds::chords::Action::Capture, &shot_path)),
         );
     }
     if cfg.bt.audio {
@@ -1054,52 +1106,54 @@ fn daemon() -> i32 {
         // Retry loop re-checks the transport every cycle so the sink
         // starts/stops as the pad moves between USB and Bluetooth — the
         // spawn decision must not be fixed at daemon start.
-        std::thread::spawn(move || loop {
-            let Some((info, transport)) = mdrv_ds::bt::find_output_pad() else {
-                std::thread::sleep(std::time::Duration::from_secs(5));
-                continue;
-            };
-            if transport != mdrv_ds::bt::Transport::Bt {
-                std::thread::sleep(std::time::Duration::from_secs(5));
-                continue;
-            }
-            let mut sc = mdrv_ds::sink::SinkConfig {
-                route: mdrv_ds::config::Route::Auto,
-                hp_volume: 100,
-                bitrate: 160_000,
-                seconds: 3600,
-                no_mic: cfg_bt.no_mic,
-                haptics: cfg_bt.haptics,
-                haptic_gain: cfg_bt.haptic_gain,
-                forward: cfg_bt.forward,
-                forward_device: cfg_bt.forward_device.clone(),
-                forward_buffer_ms: cfg_bt.forward_buffer_ms,
-                cfg_path: Some(cfg_path_bt.clone()),
-            };
-            sc.route = cfg_bt.route;
-            sc.hp_volume = mdrv_ds::config::vol_byte(cfg_bt.volume, cfg_bt.curve);
-            sc.bitrate = cfg_bt.bitrate;
-            // With haptics on, wait for the game before streaming: the
-            // quad source only exists while ffxvi.exe runs (RE Engine
-            // opens its AudioClient once per run).
-            let pid = if cfg_bt.haptics {
-                loop {
-                    if let Some(pid) = mdrv_ds::wasapi::find_process_pid("ffxvi.exe") {
-                        break Some(pid);
-                    }
-                    std::thread::sleep(std::time::Duration::from_secs(2));
+        std::thread::spawn(move || {
+            loop {
+                let Some((info, transport)) = mdrv_ds::bt::find_output_pad() else {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    continue;
+                };
+                if transport != mdrv_ds::bt::Transport::Bt {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    continue;
                 }
-            } else {
-                None
-            };
-            let Ok(mut w) =
-                mdrv_ds::bt::PadWriter::open(&info.path, info.output_report_len as usize)
-            else {
-                std::thread::sleep(std::time::Duration::from_secs(5));
-                continue;
-            };
-            let _ = mdrv_ds::sink::run(&mut w, &sc, pid);
-            std::thread::sleep(std::time::Duration::from_secs(2));
+                let mut sc = mdrv_ds::sink::SinkConfig {
+                    route: mdrv_ds::config::Route::Auto,
+                    hp_volume: 100,
+                    bitrate: 160_000,
+                    seconds: 3600,
+                    no_mic: cfg_bt.no_mic,
+                    haptics: cfg_bt.haptics,
+                    haptic_gain: cfg_bt.haptic_gain,
+                    forward: cfg_bt.forward,
+                    forward_device: cfg_bt.forward_device.clone(),
+                    forward_buffer_ms: cfg_bt.forward_buffer_ms,
+                    cfg_path: Some(cfg_path_bt.clone()),
+                };
+                sc.route = cfg_bt.route;
+                sc.hp_volume = mdrv_ds::config::vol_byte(cfg_bt.volume, cfg_bt.curve);
+                sc.bitrate = cfg_bt.bitrate;
+                // With haptics on, wait for the game before streaming: the
+                // quad source only exists while ffxvi.exe runs (RE Engine
+                // opens its AudioClient once per run).
+                let pid = if cfg_bt.haptics {
+                    loop {
+                        if let Some(pid) = mdrv_ds::wasapi::find_process_pid("ffxvi.exe") {
+                            break Some(pid);
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                    }
+                } else {
+                    None
+                };
+                let Ok(mut w) =
+                    mdrv_ds::bt::PadWriter::open(&info.path, info.output_report_len as usize)
+                else {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    continue;
+                };
+                let _ = mdrv_ds::sink::run(&mut w, &sc, pid);
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
         });
     }
     if cfg.bt.forward {
@@ -1177,8 +1231,10 @@ fn daemon() -> i32 {
                         mode_check = Instant::now();
                     }
                     let fired = engine.lock().unwrap().step(&buf[..n], shape);
-                    for (btn, action) in fired {
-                        println!("[daemon] chord PS+{} fired", btn.name());
+                    for (btn, action, is_repeat) in fired {
+                        if !is_repeat {
+                            println!("[daemon] chord PS+{} fired", btn.name());
+                        }
                         run_action(&action, &cfg_path);
                     }
                     if mouse_mode_on() {
@@ -1380,7 +1436,13 @@ fn bt_verb(args: &[String]) -> i32 {
                     Ok((rate, packets, samples, peak, mean)) => {
                         println!(
                             "probe: rate={rate} packets={packets} samples={samples} peak={peak:.4} mean={mean:.5} -> {}",
-                            if peak > 0.01 { "AUDIO PRESENT" } else if packets == 0 { "NO PACKETS (endpoint idle or no loopback)" } else { "SILENCE" }
+                            if peak > 0.01 {
+                                "AUDIO PRESENT"
+                            } else if packets == 0 {
+                                "NO PACKETS (endpoint idle or no loopback)"
+                            } else {
+                                "SILENCE"
+                            }
                         );
                         0
                     }
@@ -1440,14 +1502,24 @@ fn bt_verb(args: &[String]) -> i32 {
             }
             println!(
                 "streaming system audio -> pad {} for {}s (Ctrl+C skips the clean shutdown - let it finish)",
-                if matches!(cfg.route, mdrv_ds::config::Route::Jack) { "jack" } else if matches!(cfg.route, mdrv_ds::config::Route::Speaker) { "speaker" } else { "auto (follows the 3.5mm jack)" },
+                if matches!(cfg.route, mdrv_ds::config::Route::Jack) {
+                    "jack"
+                } else if matches!(cfg.route, mdrv_ds::config::Route::Speaker) {
+                    "speaker"
+                } else {
+                    "auto (follows the 3.5mm jack)"
+                },
                 cfg.seconds
             );
             match mdrv_ds::sink::run(&mut w, &cfg, game_pid) {
                 Ok(s) => {
                     println!(
                         "sink: frames={} silence-frames={} dropped-pairs={} haptic-frames={} forwarded={}",
-                        s.frames, s.silence_frames, s.dropped_pairs, s.haptic_frames, s.forwarded_frames
+                        s.frames,
+                        s.silence_frames,
+                        s.dropped_pairs,
+                        s.haptic_frames,
+                        s.forwarded_frames
                     );
                     0
                 }
@@ -1793,7 +1865,9 @@ fn selftest() -> i32 {
                 if Instant::now() > deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    println!("selftest: FAIL (child timed out — pad not streaming; wake it or start the daemon)");
+                    println!(
+                        "selftest: FAIL (child timed out — pad not streaming; wake it or start the daemon)"
+                    );
                     let _ = std::fs::remove_dir_all(&tmp);
                     return 1;
                 }

@@ -103,16 +103,23 @@ directory offset, the RVA math, and the NtReadFile bypass.
   override → `%APPDATA%\mdrv-ds\config.toml` → defaults.
 - Chord semantics are Linux-parity: fire once per PS press cycle; the
   combo button (and PS in swallow mode) is masked until PS release, so
-  releases never surface as fresh presses. Analog L2/R2 chords fire past
-  ~25% (0x40) with 0x30 release hysteresis.
+  releases never surface as fresh presses. Analog L2/R2 chords fire
+  past `[chords] trigger_threshold` (percent of full pull, default 25)
+  with 0x30 release hysteresis.
 - Chord actions: `shell:<command>` spawns powershell;
   `mdrv:mouse-toggle` flips touchpad-as-mouse; the `mdrv:*` combo names
-  (snip, shot-full, clip-save, rec, vol-up, mute, play, next, prev,
-  desktop, task-view, vd-left/right) and any `keys:<mods>+<key>` combo
-  are sent as real keyboard input (user32 `keybd_event`, mods held,
-  key tapped, mods released, ~30 ms gaps, on a side thread so the HID
-  read loop never stalls). Live config edits apply via pipe reload -
-  no daemon restart needed.
+  (snip, shot-full, clip-save, rec, gamebar, vol-up, vol-down, mute,
+  play, next, prev, desktop, task-view, vd-left/right) and any
+  `keys:<mods>+<key>` combo are sent as real keyboard input (user32
+  `keybd_event`, mods held, key tapped, mods released, ~30 ms gaps, on
+  a side thread so the HID read loop never stalls). Volume steps talk
+  straight to the default render endpoint's IAudioEndpointVolume (COM,
+  scalar ±1/28) and repeat while held - defaults 400 ms delay then 140
+  ms, per binding via `@delay/repeat` (e.g. `mdrv:vol-down@300/120`).
+  Every volume change is pushed to the GUI (pipe Status `volume_seq`/
+  `volume`/`muted`) which shows a native Win32 volume card (CC0 System
+  UIcons SVG via resvg, positioned per `[capture] toast_pos`). Live
+  config edits apply via pipe reload - no daemon restart needed.
 - `mdrv:shot` is the daemon's own PS5-style capture instead of a key
   combo: BitBlt of the whole virtual desktop (top-down 32bpp
   CreateDIBSection, SRCCOPY|CAPTUREBLT), PNG encode via GDI+

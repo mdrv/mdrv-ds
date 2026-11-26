@@ -18,8 +18,8 @@
 
 use nsh_base::theme;
 use nsh_base::{ScrollbarLook, ScrollbarMode, ScrollbarMotion, ScrollbarTheme};
-use nsh_core::desktop::{TrayTitleRun, WindowAttributes, WindowKind, WindowPosition};
-use nsh_core::element::desktop::{MenuItem, current_window, displays, open_window, quit, set_tray, tray, window};
+use nsh_core::desktop::{TrayTitleRun, WindowAttributes};
+use nsh_core::element::desktop::{MenuItem, current_window, quit, set_tray, tray};
 use nsh_core::element::{ImageSrc, input};
 use nsh_core::prelude::*;
 use serde::Deserialize;
@@ -27,8 +27,11 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use toml_edit::DocumentMut;
+
+pub mod toast;
+pub mod volume_card;
 
 pub const PIPE_NAME: &str = "\\\\.\\pipe\\mdrv-ds";
 pub const PROTO: u32 = 1;
@@ -78,6 +81,15 @@ pub struct Status {
     /// Why the last shot failed ("" = ok).
     #[serde(default)]
     pub shot_err: String,
+    /// Bumped by the daemon on every master-volume change (step, mute).
+    #[serde(default)]
+    pub volume_seq: u64,
+    /// Master volume, percent 0-100.
+    #[serde(default)]
+    pub volume: u8,
+    /// Master mute state.
+    #[serde(default)]
+    pub muted: bool,
 }
 
 #[derive(Deserialize)]
@@ -111,9 +123,6 @@ struct Cell {
     reload_msg: String,
     cfg_msg: String,
     chords: Vec<(String, String)>,
-    /// A finished Share-button shot the pipe thread saw: (ok, file name,
-    /// error detail). Taken by the toast tick on the runtime thread.
-    toast: Option<(bool, String, String)>,
 }
 
 /// UI -> pipe-thread command queue. Never fails and survives
@@ -276,6 +285,132 @@ fn edit_and_reload(section: &str, key: &str, value: &str, cmds: &CmdQ) -> String
 /// Sets (`Some`) or removes (`None`) a chord binding, then queues
 /// reload. The daemon reloads chords live; older builds only pick them
 /// up on restart, hence the hint in the message.
+/// Reads [capture].toast_opacity (percent). 50 when absent, out of
+/// range or the section itself is missing.
+fn read_capture_toast_opacity(src: &str) -> u8 {
+    let Some(doc) = toml_doc(src) else {
+        return 50;
+    };
+    doc.get("capture")
+        .and_then(|c| c.get("toast_opacity"))
+        .and_then(|v| v.as_integer())
+        .map(|v| v.clamp(0, 100) as u8)
+        .unwrap_or(50)
+}
+
+/// Reads [capture].toast_pos ("top|bottom" x "left|center|right").
+/// "top-left" when absent.
+fn read_capture_toast_pos(src: &str) -> String {
+    let Some(doc) = toml_doc(src) else {
+        return "top-left".into();
+    };
+    doc.get("capture")
+        .and_then(|c| c.get("toast_pos"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("top-left")
+        .to_owned()
+}
+
+/// Writes a [capture] toast key and asks the daemon to re-read the
+/// config. `None` value resets to the default. The [capture] section
+/// is created when the config does not have one yet. Returns a status
+/// line for the tab's message strip.
+fn toast_set_and_reload(key: &str, value: Option<&str>, cmds: &CmdQ) -> String {
+    let Some(p) = config_path() else {
+        return "config: APPDATA unknown".into();
+    };
+    let Ok(src) = std::fs::read_to_string(&p) else {
+        return "config: cannot read".into();
+    };
+    let (raw, echo) = match (key, value) {
+        (_, None) => (
+            match key {
+                "toast_pos" => "'top-left'".to_owned(),
+                _ => "50".to_owned(),
+            },
+            "default".to_owned(),
+        ),
+        ("toast_opacity", Some(v)) => match v.trim().parse::<u8>() {
+            Ok(n) => (format!("{}", n.min(100)), format!("{}%", n.min(100))),
+            Err(_) => return "opacity: use a percent, 0-100".into(),
+        },
+        ("toast_pos", Some(v)) => {
+            let t = v.trim().to_ascii_lowercase();
+            let t = t.replace(['_', ' '], "-");
+            let known = [
+                "top-left",
+                "top-center",
+                "top-right",
+                "bottom-left",
+                "bottom-center",
+                "bottom-right",
+            ];
+            if !known.contains(&t.as_str()) {
+                return "position: top|bottom + left|center|right".into();
+            }
+            (format!("'{t}'"), t)
+        }
+        _ => return format!("capture: unknown key {key}"),
+    };
+    // The live config may predate [capture]: append the section at the
+    // end (valid TOML only when nothing follows it - appending last is
+    // always safe) before upserting the key.
+    let mut src = src;
+    if !src.contains("[capture]") {
+        if !src.ends_with('\n') {
+            src.push('\n');
+        }
+        src.push_str("\n[capture]\n");
+    }
+    let Some(next) = upsert_toml_key(&src, "capture", key, &raw) else {
+        return "config: [capture] section failed".into();
+    };
+    if write_config_atomic(&p, &next).is_err() {
+        return "config: cannot write".into();
+    }
+    cmds.lock().unwrap().push_back(Cmd::Reload);
+    format!("{key} = {echo} (live)")
+}
+
+/// L2/R2 trigger threshold from [chords] (percent of full pull).
+fn read_chords_threshold(src: &str) -> String {
+    src.parse::<DocumentMut>()
+        .ok()
+        .and_then(|d| d.get("chords")?.get("trigger_threshold")?.as_str().map(String::from))
+        .unwrap_or_else(|| "25".into())
+}
+
+/// Writes [chords].trigger_threshold and reloads the daemon chords live.
+fn threshold_set_and_reload(val: &str, cmds: &CmdQ) -> String {
+    let Ok(pct) = val.parse::<u8>() else {
+        return "threshold: need a percent 1-100".into();
+    };
+    if !(1..=100).contains(&pct) {
+        return "threshold: need a percent 1-100".into();
+    }
+    let Some(p) = config_path() else {
+        return "config: APPDATA unknown".into();
+    };
+    let Ok(src) = std::fs::read_to_string(&p) else {
+        return "config: cannot read".into();
+    };
+    let mut src = src;
+    if !src.contains("[chords]") {
+        if !src.ends_with('\n') {
+            src.push('\n');
+        }
+        src.push_str("\n[chords]\n");
+    }
+    let Some(next) = upsert_toml_key(&src, "chords", "trigger_threshold", &pct.to_string()) else {
+        return "config: [chords] section failed".into();
+    };
+    if write_config_atomic(&p, &next).is_err() {
+        return "config: cannot write".into();
+    }
+    cmds.lock().unwrap().push_back(Cmd::Reload);
+    format!("chord trigger threshold = {pct}% (live)")
+}
+
 fn chord_set_and_reload(button: &str, action: Option<&str>, cmds: &CmdQ) -> String {
     let Some(p) = config_path() else {
         return "config: APPDATA unknown".into();
@@ -371,6 +506,7 @@ fn pipe_loop(cell: CellRef, cmds: CmdQ) {
         // "no shot yet", so a fresh daemon's first shot (seq 1) always
         // differs from the tracker no matter where it restarts from.
         let mut last_shot = 0u64;
+        let mut last_vol_seq = 0u64;
         for line in reader.lines() {
             let Ok(line) = line else { break };
             let Ok(p) = serde_json::from_str::<Pushed>(&line) else {
@@ -387,8 +523,41 @@ fn pipe_loop(cell: CellRef, cmds: CmdQ) {
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| s.shot_path.clone());
                             let ok = s.shot_err.is_empty();
-                            let detail = if ok { String::new() } else { s.shot_err.clone() };
-                            c.toast = Some((ok, name, detail));
+                            // Native overlay toast: its own thread, its
+                            // own window; the GUI keeps scrolling either
+                            // way. Opacity + position come from the
+                            // config's [capture] section, read per shot
+                            // so edits apply to the very next shot.
+                            let cfg_src = config_path()
+                                .and_then(|p| std::fs::read_to_string(p).ok());
+                            let pct = cfg_src
+                                .as_deref()
+                                .map(read_capture_toast_opacity)
+                                .unwrap_or(50);
+                            let pos = cfg_src
+                                .as_deref()
+                                .map(read_capture_toast_pos)
+                                .unwrap_or_else(|| "top-left".to_owned());
+                            let alpha0 = ((pct as u32) * 255 / 100) as u8;
+                            toast::show(
+                                ok,
+                                if ok { name } else { s.shot_err.clone() },
+                                alpha0,
+                                pos,
+                            );
+                        }
+                        // Master-volume card: the daemon bumps
+                        // volume_seq on every step (even no-op steps
+                        // at the 0/100 boundary), so the card re-shows
+                        // while a trigger is held.
+                        if s.volume_seq != 0 && s.volume_seq != last_vol_seq {
+                            last_vol_seq = s.volume_seq;
+                            let vpos = config_path()
+                                .and_then(|p| std::fs::read_to_string(p).ok())
+                                .as_deref()
+                                .map(read_capture_toast_pos)
+                                .unwrap_or_else(|| "top-left".to_owned());
+                            volume_card::show(s.volume, s.muted, vpos);
                         }
                         c.status = s;
                     }
@@ -924,6 +1093,7 @@ fn route_chip(status: Signal<Status>, cmds: CmdQ, cell: CellRef) -> impl IntoEle
 enum Tab {
     Status,
     Chords,
+    Appearance,
     Log,
 }
 
@@ -932,10 +1102,11 @@ impl Tab {
         match self {
             Tab::Status => "Status",
             Tab::Chords => "Chords",
+            Tab::Appearance => "Appearance",
             Tab::Log => "Log",
         }
     }
-    const ALL: [Tab; 3] = [Tab::Status, Tab::Chords, Tab::Log];
+    const ALL: [Tab; 4] = [Tab::Status, Tab::Chords, Tab::Appearance, Tab::Log];
 }
 
 fn tab_bar(tab: Signal<Tab>) -> impl IntoElement {
@@ -1207,16 +1378,60 @@ fn chords_tab(
     rows.push(
         text(
             "Bind buttons to actions. Empty input + Set = unbind.\n\
-             Built-ins: mdrv:snip (Win+Shift+S snip), mdrv:shot-full,\n\
-             mdrv:clip-save, mdrv:rec, mdrv:mouse-toggle, mdrv:vol-up,\n\
-             mdrv:vol-down, mdrv:mute, mdrv:play, mdrv:next, mdrv:prev,\n\
-             mdrv:desktop, mdrv:vd-left/right. Any combo: keys:win+alt+g.\n\
-             shell:<command> runs via powershell. Edits apply live.",
+             Built-ins: mdrv:snip (Win+Shift+S snip), mdrv:shot (daemon\n\
+             captures the whole screen), mdrv:shot-full, mdrv:clip-save,\n\
+             mdrv:rec, mdrv:mouse-toggle, mdrv:vol-up/down (hold to\n\
+             repeat), mdrv:mute, mdrv:play, mdrv:next, mdrv:prev,\n\
+             mdrv:desktop, mdrv:task-view, mdrv:vd-left/right. Any combo:\n\
+             keys:win+alt+g. shell:<command> runs via powershell. Edits\n\
+             apply live. The \u{2699} chip adds per-binding hold-repeat\n\
+             (@delay/repeat, ms) for volume keys.",
         )
         .text_size(px(12.0))
         .text_color(move || theme().muted_foreground)
         .into_element(),
     );
+    // L2/R2 analog-trigger fire threshold ([chords].trigger_threshold,
+    // percent of full pull; default 25).
+    {
+        let cell2 = cell.clone();
+        let cmds2 = cmds.clone();
+        let thr_draft = global::<String>();
+        rows.push(
+            knob_row(
+                "trigger %",
+                move || {
+                    config_path()
+                        .and_then(|p| std::fs::read_to_string(p).ok())
+                        .as_deref()
+                        .map(read_chords_threshold)
+                        .unwrap_or_else(|| "25".to_owned())
+                },
+                chips([
+                    num_input(
+                        move || thr_draft.get().clone(),
+                        move |val: &str| thr_draft.update(|d| *d = val.to_owned()),
+                        "percent (1-100)",
+                    )
+                    .into_element(),
+                    chip("Set", move || {
+                        let msg = threshold_set_and_reload(thr_draft.get().trim(), &cmds2);
+                        cell2.lock().unwrap().cfg_msg = msg;
+                    })
+                    .into_element(),
+                ]),
+            )
+            .into_element(),
+        );
+    }
+    // Per-binding hold-repeat drafts + expanded flag: (open, delay,
+    // repeat) for each of the 13 rows.
+    let adv = global::<Vec<(bool, String, String)>>();
+    adv.update(|a| {
+        if a.len() != CHORD_BUTTONS.len() {
+            *a = vec![(false, String::new(), String::new()); CHORD_BUTTONS.len()];
+        }
+    });
     for (i, btn) in CHORD_BUTTONS.iter().enumerate() {
         // CHORD_BUTTONS is a const, so the string is 'static without leaks.
         let btn: &'static str = btn;
@@ -1226,7 +1441,14 @@ fn chords_tab(
         let val_chords = chords.clone();
         let set_cell = cell.clone();
         let set_cmds = cmds.clone();
-        rows.push(
+        let gear_adv = adv.clone();
+        let adv_adv = adv.clone();
+        let adv_cell = cell.clone();
+        let adv_cmds = cmds.clone();
+        let adv_apply = adv.clone();
+        let adv_chords = chords.clone();
+        let open = adv.get()[i].0;
+        let mut cells = vec![
             knob_row(
                 btn,
                 move || {
@@ -1258,12 +1480,230 @@ fn chords_tab(
                         set_cell.lock().unwrap().cfg_msg = msg;
                     })
                     .into_element(),
+                    chip("\u{2699}", move || {
+                        gear_adv.update(|a| a[i].0 = !a[i].0);
+                    })
+                    .into_element(),
                 ]),
             )
             .into_element(),
-        );
+        ];
+        if open {
+            // Advanced row: hold-repeat @delay/repeat for the current
+            // binding (vol-up/down repeat on hold; defaults 400/140).
+            let (d0, r0) = {
+                let cur = adv_chords
+                    .get()
+                    .iter()
+                    .find(|(k, _)| k == btn)
+                    .map(|(_, a)| a.clone())
+                    .unwrap_or_default();
+                match cur.rsplit_once('@') {
+                    Some((_, sfx)) => match sfx.split_once('/') {
+                        Some((d, r)) => (d.to_owned(), r.to_owned()),
+                        None => (String::new(), sfx.to_owned()),
+                    },
+                    None => (String::new(), String::new()),
+                }
+            };
+            adv.update(|a| {
+                if a[i].1.is_empty() {
+                    a[i].1 = d0;
+                }
+                if a[i].2.is_empty() {
+                    a[i].2 = r0;
+                }
+            });
+            let cell_adv2 = adv_cell.clone();
+            let cmds_adv2 = adv_cmds.clone();
+            let adv2 = adv_apply.clone();
+            cells.push(
+                view()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .p(px(8.0))
+                    .rounded(move || theme().radius)
+                    .border_1()
+                    .border_color(move || card_border())
+                    .bg(move || card_bg())
+                    .child(text("hold-repeat: @delay/repeat (ms); empty = off").text_size(px(11.0)).text_color(move || theme().muted_foreground))
+                    .child(
+                        chips([
+                            num_input(
+                                {
+                                    let a = adv2.clone();
+                                    move || a.get()[i].1.clone()
+                                },
+                                {
+                                    let a = adv2.clone();
+                                    move |val: &str| a.update(|s| s[i].1 = val.to_owned())
+                                },
+                                "delay ms",
+                            )
+                            .into_element(),
+                            num_input(
+                                {
+                                    let a = adv2.clone();
+                                    move || a.get()[i].2.clone()
+                                },
+                                {
+                                    let a = adv2.clone();
+                                    move |val: &str| a.update(|s| s[i].2 = val.to_owned())
+                                },
+                                "repeat ms",
+                            )
+                            .into_element(),
+                            chip("Apply", move || {
+                                let (d, r) = {
+                                    let s = adv2.get();
+                                    (s[i].1.trim().to_owned(), s[i].2.trim().to_owned())
+                                };
+                                let msg = if d.is_empty() && r.is_empty() {
+                                    "repeat: cleared (re-Set the action to drop @)".to_owned()
+                                } else if d.parse::<u32>().map(|v| (1..=60000).contains(&v)) != Ok(true)
+                                    || r.parse::<u32>().map(|v| (1..=60000).contains(&v)) != Ok(true)
+                                {
+                                    "repeat: need delay/repeat ms in 1-60000".to_owned()
+                                } else {
+                                    let cur = adv_chords
+                                        .get()
+                                        .iter()
+                                        .find(|(k, _)| k == btn)
+                                        .map(|(_, a)| a.clone())
+                                        .unwrap_or_default();
+                                    let base = cur
+                                        .split_once('@')
+                                        .map(|(b, _)| b.to_owned())
+                                        .unwrap_or(cur);
+                                    if base.is_empty() || base == "unbound" {
+                                        "repeat: bind an action first".to_owned()
+                                    } else {
+                                        chord_set_and_reload(
+                                            btn,
+                                            Some(&format!("{base}@{d}/{r}")),
+                                            &cmds_adv2,
+                                        )
+                                    }
+                                };
+                                cell_adv2.lock().unwrap().cfg_msg = msg;
+                            })
+                            .into_element(),
+                        ]),
+                    )
+                    .into_element(),
+            );
+        }
+        rows.push(view().flex_col().gap(px(4.0)).children(cells).into_element());
     }
     card("Chords \u{b7} hold PS + button", rows)
+}
+
+/// Shot toast look & placement ([capture].toast_opacity / toast_pos in
+/// the config; the GUI reads both per shot, so Set applies from the
+/// very next PS+Share - no reload, no restart). The shown values are
+/// read once per tab mount.
+fn appearance_tab(cell: CellRef, cmds: CmdQ) -> impl IntoElement {
+    let drafts = global::<Vec<String>>();
+    drafts.update(|d| {
+        if d.len() != 2 {
+            *d = vec![String::new(), String::new()];
+        }
+    });
+    let cfg_now = config_path().and_then(|p| std::fs::read_to_string(p).ok());
+    let cur_opacity = cfg_now
+        .as_deref()
+        .map(read_capture_toast_opacity)
+        .unwrap_or(50);
+    let cur_pos = cfg_now
+        .as_deref()
+        .map(read_capture_toast_pos)
+        .unwrap_or_else(|| "top-left".to_owned());
+    let mut rows = Vec::new();
+    rows.push(
+        text(
+            "The card shown after PS+Share. Opacity 0-100 (the card \
+             holds there, then fades out). Position: top|bottom + \
+             left|center|right. Applies from the next shot.",
+        )
+        .text_size(px(12.0))
+        .text_color(move || theme().muted_foreground)
+        .into_element(),
+    );
+    let o_val = drafts.clone();
+    let o_onchg = drafts.clone();
+    let o_set = drafts.clone();
+    let o_cell = cell.clone();
+    let o_cmds = cmds.clone();
+    rows.push(
+        knob_row(
+            "shot toast opacity %",
+            move || {
+                let d = o_val.get()[0].clone();
+                if d.is_empty() {
+                    format!("{cur_opacity}%")
+                } else {
+                    d
+                }
+            },
+            chips([
+                num_input(
+                    move || o_val.get()[0].clone(),
+                    move |val: &str| o_onchg.update(|d| d[0] = val.to_owned()),
+                    "50",
+                )
+                .into_element(),
+                chip("Set", move || {
+                    let v = o_set.get()[0].trim().to_owned();
+                    let msg = toast_set_and_reload(
+                        "toast_opacity",
+                        if v.is_empty() { None } else { Some(&v) },
+                        &o_cmds,
+                    );
+                    o_cell.lock().unwrap().cfg_msg = msg;
+                })
+                .into_element(),
+            ]),
+        )
+        .into_element(),
+    );
+    let p_val = drafts.clone();
+    let p_onchg = drafts.clone();
+    let p_set = drafts.clone();
+    let p_cell = cell.clone();
+    let p_cmds = cmds.clone();
+    rows.push(
+        knob_row(
+            "shot toast position",
+            move || {
+                let d = p_val.get()[1].clone();
+                if d.is_empty() {
+                    cur_pos.clone()
+                } else {
+                    d
+                }
+            },
+            chips([
+                num_input(
+                    move || p_val.get()[1].clone(),
+                    move |val: &str| p_onchg.update(|d| d[1] = val.to_owned()),
+                    "top-left",
+                )
+                .into_element(),
+                chip("Set", move || {
+                    let v = p_set.get()[1].trim().to_owned();
+                    let msg = toast_set_and_reload(
+                        "toast_pos",
+                        if v.is_empty() { None } else { Some(&v) },
+                        &p_cmds,
+                    );
+                    p_cell.lock().unwrap().cfg_msg = msg;
+                })
+                .into_element(),
+            ]),
+        )
+        .into_element(),
+    );
+    card("Appearance \u{b7} shot toast", rows)
 }
 
 fn log_tab(logtail: Signal<String>) -> impl IntoElement {
@@ -1334,85 +1774,6 @@ fn log_dump_path() -> Option<PathBuf> {
         .map(|d| PathBuf::from(d).join("mdrv-ds-windows").join("gui-log.txt"))
 }
 
-// ------------------------------------------------------- shot toast
-
-/// A finished Share-button shot being toasted: ok or failed, what to
-/// show, and when it appeared (the fade is timed off it).
-#[derive(Clone, PartialEq)]
-struct ToastNow {
-    ok: bool,
-    name: String,
-    detail: String,
-    at: Instant,
-}
-
-/// Opens the shot toast window: a full-display `WindowKind::Overlay` HUD
-/// (transparent, pointer-through, never focused, above everything) whose
-/// card sits top-center like the PS5's notifications. The window lives
-/// as long as the app; its content is empty unless a shot is up. A host
-/// that refuses overlays just means no toast: shots still land in the
-/// daemon log and the status.
-fn open_shot_toast(toast: Signal<Option<ToastNow>>, opacity: Signal<u8>) {
-    let all = displays();
-    let Some(d) = all.iter().find(|d| d.primary).or_else(|| all.first()) else {
-        return;
-    };
-    let _ = open_window(
-        window()
-            .id("shot-toast")
-            .kind(WindowKind::Overlay)
-            .default_size(size(d.bounds.size.width, d.bounds.size.height))
-            .default_position(WindowPosition::At(point(
-                d.bounds.origin.x,
-                d.bounds.origin.y,
-            )))
-            .content(move || {
-                let t = toast.get()?;
-                Some(shot_toast_card(t, opacity.get()))
-            }),
-    );
-}
-
-/// The PS5-style card: compact, top-center, "Screenshot saved" + the
-/// file name; "Screenshot failed" + the reason in `destructive` when
-/// the shot errored. `opacity` fades it out over its last half second.
-fn shot_toast_card(t: ToastNow, opacity: u8) -> impl IntoElement {
-    let (title, title_color) = if t.ok {
-        ("Screenshot saved", theme().foreground)
-    } else {
-        ("Screenshot failed", theme().destructive)
-    };
-    let sub = if t.ok { t.name.clone() } else { t.detail.clone() };
-    view()
-        .size_full()
-        .flex_col()
-        .items_center()
-        .pt(px(56.0))
-        .opacity(f32::from(opacity) / 255.0)
-        .child(
-            view()
-                .flex_col()
-                .gap(px(3.0))
-                .pt(px(12.0))
-                .pb(px(12.0))
-                .px(px(20.0))
-                .rounded(move || theme().radius)
-                .border_1()
-                .border_color(move || card_border())
-                .bg(move || card_bg())
-                .child(
-                    text(title)
-                        .text_size(px(13.0))
-                        .text_color(title_color),
-                )
-                .child(
-                    text(sub)
-                        .text_size(px(11.0))
-                        .text_color(move || theme().muted_foreground),
-                ),
-        )
-}
-
 // ---------------------------------------------------------- app
 
 #[component]
@@ -1426,11 +1787,6 @@ pub fn App() -> impl IntoElement {
     // signal's PartialEq bound without relying on foreign derives)
     let theme_mode = signal(0u8);
     let chords = signal(Vec::<(String, String)>::new());
-    // Share-button shot toast: the overlay window's content reads
-    // `toast`, `toast_op` carries its fade-out. The pipe thread never
-    // touches signals - the tick below ferries its cell notes over.
-    let toast = signal(Option::<ToastNow>::None);
-    let toast_op = signal(255u8);
     let cmds: CmdQ = Arc::new(Mutex::new(VecDeque::new()));
     let cell: CellRef = Arc::new(Mutex::new(Cell::default()));
 
@@ -1446,41 +1802,9 @@ pub fn App() -> impl IntoElement {
         let connected = connected.clone();
         let cmds = cmds.clone();
         let cell = cell.clone();
-        let toast = toast.clone();
-        let toast_op = toast_op.clone();
         spawn(async move {
             prepare_window();
-            open_shot_toast(toast, toast_op);
             apply_tray(&status, &connected, &cmds, &cell);
-        });
-    }
-
-    // 100 ms toast tick: lifts a finished shot out of the cell (the
-    // pipe thread wrote it there), shows it ~2.2 s, fades the last
-    // half second in five steps, clears it.
-    {
-        let toast = toast.clone();
-        let toast_op = toast_op.clone();
-        let cell = cell.clone();
-        set_interval(Duration::from_millis(100), move || {
-            let fresh = cell.lock().unwrap().toast.take();
-            if let Some((ok, name, detail)) = fresh {
-                toast.set(Some(ToastNow {
-                    ok,
-                    name,
-                    detail,
-                    at: Instant::now(),
-                }));
-                toast_op.set(255);
-                return;
-            }
-            let Some(t) = toast.get() else { return };
-            let held = t.at.elapsed().as_secs_f32();
-            if held >= 2.7 {
-                toast.set(None);
-            } else if held > 2.2 {
-                toast_op.set((((2.7 - held) / 0.5) * 255.0) as u8);
-            }
         });
     }
 
@@ -1640,6 +1964,9 @@ pub fn App() -> impl IntoElement {
                                     Tab::Chords => {
                                         chords_tab(chords_panel.clone(), cell.clone(), cmds.clone())
                                             .into_element()
+                                    }
+                                    Tab::Appearance => {
+                                        appearance_tab(cell.clone(), cmds.clone()).into_element()
                                     }
                                     Tab::Log => log_tab(logtail_panel.clone()).into_element(),
                                 }

@@ -4,6 +4,7 @@
 
 use crate::buttons::{self, Btn, Shape};
 use crate::config::ChordsCfg;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -18,6 +19,22 @@ pub enum Action {
     /// (GDI + gdiplus PNG under Pictures\Screenshots), plays a shutter
     /// click and pushes a status event for the GUI's corner card.
     Capture,
+    /// Master volume step via WASAPI (IAudioEndpointVolume) instead of
+    /// injected media keys: the daemon knows the resulting percent and
+    /// mute state and pushes them for the GUI's volume card.
+    VolUp,
+    VolDown,
+    VolMute,
+}
+
+/// Per-binding repeat, xset-style: `delay_ms` after the first fire
+/// before repeats begin, then one fire every `repeat_ms` while the
+/// chord stays held (PS + button past threshold). Configured with an
+/// `@delay/repeat` suffix on the binding (`mdrv:vol-up@300/120`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Repeat {
+    pub delay_ms: u32,
+    pub repeat_ms: u32,
 }
 
 /// Virtual-key codes the named combos use (`send_combo` feeds them to
@@ -91,9 +108,6 @@ const COMBO_NAMES: &[(&[u16], u16, &str)] = &[
     (&[VK_WIN, VK_ALT], b'G' as u16, "mdrv:clip-save"),
     (&[VK_WIN, VK_ALT], b'R' as u16, "mdrv:rec"),
     (&[VK_WIN], b'G' as u16, "mdrv:gamebar"),
-    (&[], VK_VOLUME_UP, "mdrv:vol-up"),
-    (&[], VK_VOLUME_DOWN, "mdrv:vol-down"),
-    (&[], VK_VOLUME_MUTE, "mdrv:mute"),
     (&[], VK_MEDIA_PLAY_PAUSE, "mdrv:play"),
     (&[], VK_MEDIA_NEXT_TRACK, "mdrv:next"),
     (&[], VK_MEDIA_PREV_TRACK, "mdrv:prev"),
@@ -126,9 +140,9 @@ impl Action {
             }
             "mdrv:rec" | "mdrv:record" => Some(Action::Combo(vec![VK_WIN, VK_ALT], b'R' as u16)),
             "mdrv:gamebar" => Some(Action::Combo(vec![VK_WIN], b'G' as u16)),
-            "mdrv:vol-up" => Some(Action::Combo(vec![], VK_VOLUME_UP)),
-            "mdrv:vol-down" => Some(Action::Combo(vec![], VK_VOLUME_DOWN)),
-            "mdrv:mute" => Some(Action::Combo(vec![], VK_VOLUME_MUTE)),
+            "mdrv:vol-up" => Some(Action::VolUp),
+            "mdrv:vol-down" => Some(Action::VolDown),
+            "mdrv:mute" => Some(Action::VolMute),
             "mdrv:play" | "mdrv:play-pause" => Some(Action::Combo(vec![], VK_MEDIA_PLAY_PAUSE)),
             "mdrv:next" => Some(Action::Combo(vec![], VK_MEDIA_NEXT_TRACK)),
             "mdrv:prev" => Some(Action::Combo(vec![], VK_MEDIA_PREV_TRACK)),
@@ -147,6 +161,9 @@ impl Action {
             Action::Shell(s) => format!("shell:{s}"),
             Action::MouseToggle => String::from("mdrv:mouse-toggle"),
             Action::Capture => String::from("mdrv:shot"),
+            Action::VolUp => String::from("mdrv:vol-up"),
+            Action::VolDown => String::from("mdrv:vol-down"),
+            Action::VolMute => String::from("mdrv:mute"),
             Action::Combo(mods, key) => {
                 for (m, k, name) in COMBO_NAMES {
                     if mods.as_slice() == *m && key == k {
@@ -215,32 +232,98 @@ fn parse_keys(s: &str) -> Option<Action> {
     Some(Action::Combo(mods, key))
 }
 
+/// Parses a full binding string: `action` optionally followed by an
+/// `@delay/repeat` suffix (`mdrv:vol-up@300/120`). Volume steps carry a
+/// default repeat, so plain `mdrv:vol-up` repeats out of the box while
+/// `@0/0`-free other actions fire once per PS cycle.
+pub fn parse_binding(s: &str) -> Option<(Action, Option<Repeat>)> {
+    let (main, rep) = match s.split_once('@') {
+        Some((m, r)) => (m, Some(parse_repeat(r)?)),
+        None => (s, None),
+    };
+    let action = Action::parse(main)?;
+    let repeat = rep.or_else(|| default_repeat(&action));
+    Some((action, repeat))
+}
+
+/// `delay/repeat` in milliseconds; both required, sane bounds.
+fn parse_repeat(r: &str) -> Option<Repeat> {
+    let (d, p) = r.split_once('/')?;
+    let delay_ms: u32 = d.trim().parse().ok()?;
+    let repeat_ms: u32 = p.trim().parse().ok()?;
+    if delay_ms == 0 || repeat_ms == 0 || delay_ms > 60_000 || repeat_ms > 60_000 {
+        return None;
+    }
+    Some(Repeat {
+        delay_ms,
+        repeat_ms,
+    })
+}
+
+/// Actions that repeat without an explicit `@` suffix: hold-to-turn
+/// volume feels right (PS5 does it), everything else stays fire-once.
+fn default_repeat(action: &Action) -> Option<Repeat> {
+    match action {
+        Action::VolUp | Action::VolDown => Some(Repeat {
+            delay_ms: 400,
+            repeat_ms: 140,
+        }),
+        _ => None,
+    }
+}
+
+/// The config string that parses back to (action, repeat): `spec()` plus
+/// the `@delay/repeat` suffix unless the repeat is the action's default.
+pub fn binding_spec(action: &Action, repeat: Option<Repeat>) -> String {
+    let mut s = action.spec();
+    if let Some(r) = repeat {
+        if default_repeat(action) != Some(r) {
+            s.push_str(&format!("@{}/{}", r.delay_ms, r.repeat_ms));
+        }
+    }
+    s
+}
+
 pub struct Chord {
     pub button: Btn,
     pub action: Action,
+    pub repeat: Option<Repeat>,
 }
 
 pub struct Engine {
     chords: Vec<Chord>,
     fired: Vec<bool>,
+    /// Next repeat-fire deadline per chord (repeating chords only).
+    next_fire: Vec<Option<Instant>>,
+    /// Analog byte threshold for L2/R2 chord buttons (from
+    /// `[chords] trigger_threshold`, percent of pull).
+    trigger_at: u8,
 }
 
 impl Engine {
     pub fn new(cfg: &ChordsCfg) -> Engine {
         let mut chords = Vec::new();
-        for (name, action_str) in &cfg.map {
+        for (name, binding) in &cfg.map {
             let Some(button) = Btn::parse(name) else {
                 continue;
             };
-            let Some(action) = Action::parse(action_str) else {
+            let Some((action, repeat)) = parse_binding(binding) else {
                 continue;
             };
-            chords.push(Chord { button, action });
+            chords.push(Chord {
+                button,
+                action,
+                repeat,
+            });
         }
         let n = chords.len();
+        // Percent of pull -> analog byte (floor 1% so 0 never fires).
+        let pct = cfg.trigger_threshold.clamp(1, 100) as u16;
         Engine {
             chords,
             fired: vec![false; n],
+            next_fire: vec![None; n],
+            trigger_at: ((pct * 255) / 100) as u8,
         }
     }
 
@@ -252,21 +335,52 @@ impl Engine {
         &self.chords
     }
 
-    /// Advance the state machine on one report; returns fired chord actions.
-    /// A chord fires once per PS press cycle; it re-arms when PS is released.
-    pub fn step(&mut self, buf: &[u8], shape: Shape) -> Vec<(Btn, Action)> {
+    /// Advance the state machine on one report; returns fired chord
+    /// actions with a `repeat` flag (false on the initial fire, true on
+    /// hold-repeats). A chord fires once per PS press cycle; repeating
+    /// chords keep firing every `repeat_ms` while PS + button stay held
+    /// (after `delay_ms`); everything re-arms when PS is released.
+    pub fn step(&mut self, buf: &[u8], shape: Shape) -> Vec<(Btn, Action, bool)> {
         let ps_down = buttons::down(buf, shape, Btn::Ps);
+        let now = Instant::now();
         let mut fired = Vec::new();
         for (i, c) in self.chords.iter().enumerate() {
-            let down = buttons::down(buf, shape, c.button);
-            if ps_down && down && !self.fired[i] {
-                self.fired[i] = true;
-                fired.push((c.button, c.action.clone()));
-            } else if !ps_down && self.fired[i] {
+            let down = self.chord_down(buf, shape, c.button);
+            if ps_down && down {
+                if !self.fired[i] {
+                    self.fired[i] = true;
+                    self.next_fire[i] = c
+                        .repeat
+                        .map(|r| now + Duration::from_millis(r.delay_ms as u64));
+                    fired.push((c.button, c.action.clone(), false));
+                } else if let Some(deadline) = self.next_fire[i] {
+                    if now >= deadline {
+                        let ms = c.repeat.map(|r| r.repeat_ms).unwrap_or(140);
+                        self.next_fire[i] = Some(now + Duration::from_millis(ms as u64));
+                        fired.push((c.button, c.action.clone(), true));
+                    }
+                }
+            } else if !ps_down {
+                // PS released: fully re-arm.
                 self.fired[i] = false;
+                self.next_fire[i] = None;
+            } else {
+                // PS held but the button released: stop repeating, keep
+                // the chord engaged (masked) until PS release.
+                self.next_fire[i] = None;
             }
         }
         fired
+    }
+
+    /// Chord-button down check; L2/R2 use the configured analog pull
+    /// threshold instead of the global default.
+    fn chord_down(&self, buf: &[u8], shape: Shape, button: Btn) -> bool {
+        if matches!(button, Btn::L2 | Btn::R2) {
+            buttons::trigger(buf, shape, button) > self.trigger_at
+        } else {
+            buttons::down(buf, shape, button)
+        }
     }
 
     /// Chord buttons to swallow from this report: any bound button while
@@ -317,6 +431,137 @@ mod tests {
             buf[9] |= 0x80;
         }
         buf
+    }
+
+    #[test]
+    fn analog_trigger_chord_fires() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("l2".into(), "mdrv:vol-down".into());
+        map.insert("r2".into(), "mdrv:vol-up".into());
+        let mut e = Engine::new(&ChordsCfg::from_table(map));
+        // USB input frame, PS held, both triggers fully pulled.
+        let mut b = usb_with(true, false);
+        b[5] = 0xFF;
+        b[6] = 0xFF;
+        assert_eq!(e.step(&b, Shape::Usb).len(), 2);
+        // Held: no re-fire until PS is released.
+        assert!(e.step(&b, Shape::Usb).is_empty());
+        // Half-pulled still counts (threshold ~25%).
+        let mut half = usb_with(true, false);
+        half[6] = 0x41;
+        let ps_up = usb_with(false, false);
+        let _ = e.step(&ps_up, Shape::Usb);
+        assert_eq!(e.step(&half, Shape::Usb).len(), 1);
+    }
+
+    #[test]
+    fn repeat_binding_parse_and_spec() {
+        // Volume steps get the default hold-repeat.
+        let (a, r) = parse_binding("mdrv:vol-up").unwrap();
+        assert_eq!(a, Action::VolUp);
+        assert_eq!(
+            r,
+            Some(Repeat {
+                delay_ms: 400,
+                repeat_ms: 140
+            })
+        );
+        // Explicit suffix wins, on any action.
+        let (a, r) = parse_binding("mdrv:rec@250/100").unwrap();
+        assert_eq!(a, Action::parse("mdrv:rec").unwrap());
+        assert_eq!(
+            r,
+            Some(Repeat {
+                delay_ms: 250,
+                repeat_ms: 100
+            })
+        );
+        // Non-volume actions default to fire-once.
+        let (_, r) = parse_binding("mdrv:mouse-toggle").unwrap();
+        assert_eq!(r, None);
+        // Junk suffixes are rejected whole.
+        assert!(parse_binding("mdrv:rec@0/0").is_none());
+        assert!(parse_binding("mdrv:rec@100").is_none());
+        assert!(parse_binding("mdrv:rec@x/y").is_none());
+        assert!(parse_binding("mdrv:bogus@100/100").is_none());
+        // spec round-trips the suffix; the default suffix is omitted.
+        assert_eq!(
+            binding_spec(
+                &Action::VolUp,
+                Some(Repeat {
+                    delay_ms: 400,
+                    repeat_ms: 140
+                })
+            ),
+            "mdrv:vol-up"
+        );
+        assert_eq!(
+            binding_spec(
+                &Action::VolUp,
+                Some(Repeat {
+                    delay_ms: 300,
+                    repeat_ms: 90
+                })
+            ),
+            "mdrv:vol-up@300/90"
+        );
+        let (a2, r2) = parse_binding(&binding_spec(
+            &Action::VolDown,
+            Some(Repeat {
+                delay_ms: 300,
+                repeat_ms: 90,
+            }),
+        ))
+        .unwrap();
+        assert_eq!(
+            (a2, r2),
+            (
+                Action::VolDown,
+                Some(Repeat {
+                    delay_ms: 300,
+                    repeat_ms: 90
+                })
+            )
+        );
+    }
+
+    #[test]
+    fn hold_repeat_fires_while_held() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("r2".into(), "mdrv:vol-up@30/30".into());
+        let mut e = Engine::new(&ChordsCfg::from_table(map));
+        let mut b = usb_with(true, false);
+        b[6] = 0xFF;
+        // Initial fire, then nothing before the delay elapses.
+        assert_eq!(e.step(&b, Shape::Usb).len(), 1);
+        assert!(e.step(&b, Shape::Usb).is_empty());
+        std::thread::sleep(std::time::Duration::from_millis(45));
+        // Repeats keep coming while held.
+        assert_eq!(e.step(&b, Shape::Usb).len(), 1);
+        std::thread::sleep(std::time::Duration::from_millis(45));
+        assert_eq!(e.step(&b, Shape::Usb).len(), 1);
+        // Button released (PS still held): repeats stop, chord stays engaged.
+        let up = usb_with(true, false);
+        assert!(e.step(&up, Shape::Usb).is_empty());
+        std::thread::sleep(std::time::Duration::from_millis(45));
+        assert!(e.step(&up, Shape::Usb).is_empty());
+    }
+
+    #[test]
+    fn trigger_threshold_from_config() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("r2".into(), "mdrv:vol-up".into());
+        let mut c = ChordsCfg::from_table(map);
+        c.trigger_threshold = 50;
+        let mut e = Engine::new(&c);
+        // 25% pull (0x40) is below the 50% threshold (byte 127).
+        let mut soft = usb_with(true, false);
+        soft[6] = 0x40;
+        assert!(e.step(&soft, Shape::Usb).is_empty());
+        // Full pull fires.
+        let mut hard = usb_with(true, false);
+        hard[6] = 0xFF;
+        assert_eq!(e.step(&hard, Shape::Usb).len(), 1);
     }
 
     #[test]
@@ -371,10 +616,8 @@ mod tests {
             Some(Action::Combo(vec![VK_WIN, VK_SHIFT], b'S' as u16))
         );
         assert_eq!(Action::parse("mdrv:clip"), Action::parse("mdrv:clip-save"));
-        assert_eq!(
-            Action::parse("mdrv:vol-up"),
-            Some(Action::Combo(vec![], VK_VOLUME_UP))
-        );
+        assert_eq!(Action::parse("mdrv:vol-up"), Some(Action::VolUp));
+        assert_eq!(Action::parse("mdrv:mute"), Some(Action::VolMute));
         assert_eq!(
             Action::parse("mdrv:vd-right"),
             Some(Action::Combo(vec![VK_WIN, VK_CTRL], VK_RIGHT))

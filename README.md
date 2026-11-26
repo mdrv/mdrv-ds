@@ -300,9 +300,20 @@ virtual desktop instantly — no capture dialog, exactly like the PS5's
 Share button. The daemon saves a PNG (GDI+ ) to
 `%USERPROFILE%\Pictures\Screenshots` (or `[capture] dir`), plays a
 synthesized camera shutter click (`[capture] sound`, or your own wav via
-`sound_file`), and the GUI shows a PS5-style toast card top-center with
-the file name. Variants: `mdrv:snip` (Win+Shift+S region snip),
-`mdrv:shot-full` (Win+PrtScn, Windows' own full-screen capture).
+`sound_file`), and the GUI shows a PS5-style card (`[capture]
+toast_opacity`, `toast_pos`) with the file name. Variants: `mdrv:snip`
+(Win+Shift+S region snip), `mdrv:shot-full` (Win+PrtScn, Windows' own
+full-screen capture).
+
+### Volume chords (hold-to-repeat)
+
+`mdrv:vol-up` / `mdrv:vol-down` step the master volume and repeat while
+held (defaults: 400 ms delay, then every 140 ms — Linux xkey repeat
+semantics); `mdrv:mute` toggles mute. Every step raises a volume card in
+the GUI (icon + percent, same `toast_pos` corner as the shot toast).
+L2/R2 are analog: `[chords] trigger_threshold` (percent of full pull,
+default 25) sets when a trigger chord fires, and any action can tune its
+repeat with an `@delay/repeat` suffix, e.g. `mdrv:vol-down@300/120`.
 
 The daemon reads the pad's reports concurrently with FF16 (HID broadcasts
 to all open handles) and runs the **keep-alive writer**: a zero-flag 0x02

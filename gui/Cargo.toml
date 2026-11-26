@@ -39,14 +39,15 @@ nsh-platform-windows = { version = "0.6.0", default-features = false, features =
     "net",
 ] }
 
-# Colored-SVG tray fixes live on the fork branch (mdrv-oq/tray-api).
-# The whole nsh chain must be patched together — nsh's crates use
+# Fork branch (mdrv-oq/overlay-standalone, off tray-api): colored-SVG
+# tray fixes + overlays granted to standalone Rust apps (the shot toast
+# HUD). The whole nsh chain must be patched together — nsh's crates use
 # workspace deps, so patching only the platform crate would create a
 # second, distinct nsh-core and break the Component impl.
 [patch.crates-io]
-nsh-core = { git = "https://github.com/mdrv/nsh", branch = "mdrv-oq/tray-api" }
-nsh-base = { git = "https://github.com/mdrv/nsh", branch = "mdrv-oq/tray-api" }
-nsh-engine = { git = "https://github.com/mdrv/nsh", branch = "mdrv-oq/tray-api" }
-nsh-macros = { git = "https://github.com/mdrv/nsh", branch = "mdrv-oq/tray-api" }
-nsh-platform-linux = { git = "https://github.com/mdrv/nsh", branch = "mdrv-oq/tray-api" }
-nsh-platform-windows = { git = "https://github.com/mdrv/nsh", branch = "mdrv-oq/tray-api" }
+nsh-core = { git = "https://github.com/mdrv/nsh", branch = "mdrv-oq/overlay-standalone" }
+nsh-base = { git = "https://github.com/mdrv/nsh", branch = "mdrv-oq/overlay-standalone" }
+nsh-engine = { git = "https://github.com/mdrv/nsh", branch = "mdrv-oq/overlay-standalone" }
+nsh-macros = { git = "https://github.com/mdrv/nsh", branch = "mdrv-oq/overlay-standalone" }
+nsh-platform-linux = { git = "https://github.com/mdrv/nsh", branch = "mdrv-oq/overlay-standalone" }
+nsh-platform-windows = { git = "https://github.com/mdrv/nsh", branch = "mdrv-oq/overlay-standalone" }

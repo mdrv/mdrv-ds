@@ -26,7 +26,7 @@ impl PsCfg {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ChordsCfg {
     /// button name -> action string (`shell:<command>` or `mdrv:mouse-toggle`).
@@ -34,12 +34,27 @@ pub struct ChordsCfg {
     /// (`touchpad = 'mdrv:mouse-toggle'`), not a nested `map = { .. }`.
     #[serde(flatten)]
     pub map: std::collections::BTreeMap<String, String>,
+    /// Analog pull (percent) L2/R2 chords fire past; everything else
+    /// keeps the same threshold for down vs up.
+    pub trigger_threshold: u8,
+}
+
+impl Default for ChordsCfg {
+    fn default() -> Self {
+        Self {
+            map: Default::default(),
+            trigger_threshold: 25,
+        }
+    }
 }
 
 impl ChordsCfg {
     /// Accept both `[chords]` inline keys (toml table) and explicit usage.
     pub fn from_table(t: std::collections::BTreeMap<String, String>) -> Self {
-        Self { map: t }
+        Self {
+            map: t,
+            ..Default::default()
+        }
     }
 }
 
@@ -267,6 +282,12 @@ pub struct CaptureCfg {
     pub sound: bool,
     /// Override the synthesized click with your own wav (full path).
     pub sound_file: String,
+    /// Shot toast opacity, percent (the GUI holds the card at this
+    /// opacity, then fades it out; 50 gives the PS5 feel).
+    pub toast_opacity: u8,
+    /// Where the shot toast shows: "top"|"bottom" x "left"|"center"|
+    /// "right", e.g. "top-left", "bottom-center". Junk = "top-left".
+    pub toast_pos: String,
 }
 
 impl Default for CaptureCfg {
@@ -275,6 +296,8 @@ impl Default for CaptureCfg {
             dir: String::new(),
             sound: true,
             sound_file: String::new(),
+            toast_opacity: 50,
+            toast_pos: "top-left".into(),
         }
     }
 }
@@ -330,20 +353,25 @@ mode = 'pass'
 
 [chords]
 # Button names: south|cross, east|circle, west|square, north|triangle,
-#   l1, r1, l3, r3, l2, r2 (analog, fires past ~25% press),
-#   share|create, options|start, touchpad
+#   l1, r1, l3, r3, l2, r2 (analog), share|create, options|start,
+#   touchpad
+# 'trigger_threshold' = percent of full L2/R2 pull a chord needs
+#   (default 25). Volume actions 'mdrv:vol-up'/'mdrv:vol-down' repeat
+#   while held; any action can carry an explicit '@delay/repeat' (ms),
+#   e.g. 'mdrv:vol-down@300/120'.
 # Actions: 'shell:<command>' runs via powershell; 'mdrv:mouse-toggle'
-#   toggles touchpad-as-mouse. Built-in key combos (the daemon sends
-#   them): 'mdrv:snip' = Win+Shift+S snip, 'mdrv:shot-full' = Win+PrtScn
-#   (saved to Pictures\Screenshots), 'mdrv:clip-save' = Game Bar save
-#   last 30 s, 'mdrv:rec' = toggle recording, 'mdrv:gamebar',
-#   'mdrv:vol-up'/'mdrv:vol-down'/'mdrv:mute', 'mdrv:play',
-#   'mdrv:next'/'mdrv:prev', 'mdrv:desktop', 'mdrv:task-view',
-#   'mdrv:vd-left'/'mdrv:vd-right' (virtual desktops). Any other combo:
-#   'keys:<mods>+<key>', e.g. 'keys:win+alt+g'. Key names: win ctrl
-#   shift alt tab enter esc space del ins home end pgup pgdn arrows
-#   prtsc volup voldown mute play next prev stop f1..f24, single
-#   letters/digits, or hex 0xNN. Last part = tapped key.
+#   toggles touchpad-as-mouse; 'mdrv:shot' = daemon captures the whole
+#   screen itself (PNG + shutter + GUI card). Built-in key combos (the
+#   daemon sends them): 'mdrv:snip' = Win+Shift+S snip, 'mdrv:shot-full'
+#   = Win+PrtScn (saved to Pictures\Screenshots), 'mdrv:clip-save' =
+#   Game Bar save last 30 s, 'mdrv:rec' = toggle recording,
+#   'mdrv:gamebar', 'mdrv:vol-up'/'mdrv:vol-down'/'mdrv:mute',
+#   'mdrv:play', 'mdrv:next'/'mdrv:prev', 'mdrv:desktop',
+#   'mdrv:task-view', 'mdrv:vd-left'/'mdrv:vd-right' (virtual desktops).
+#   Any other combo: 'keys:<mods>+<key>', e.g. 'keys:win+alt+g'. Key
+#   names: win ctrl shift alt tab enter esc space del ins home end pgup
+#   pgdn arrows prtsc volup voldown mute play next prev stop f1..f24,
+#   single letters/digits, or hex 0xNN. Last part = tapped key.
 # Examples:
 # share = 'mdrv:shot'
 # touchpad = 'mdrv:mouse-toggle'
@@ -354,10 +382,15 @@ mode = 'pass'
 # virtual desktop itself and saves a PNG. 'dir' empty = the Windows
 # default %USERPROFILE%\Pictures\Screenshots. 'sound' plays a
 # synthesized camera shutter click on the default output device;
-# 'sound_file' swaps in your own wav (full path).
+# 'sound_file' swaps in your own wav (full path). 'toast_opacity' is
+# how opaque the GUI's shot card stays (percent, 0-100; 50 feels like
+# the PS5). 'toast_pos' places the card: top|bottom x left|center|
+# right, e.g. 'top-left', 'bottom-center'.
 dir = ''
 sound = true
 sound_file = ''
+toast_opacity = 50
+toast_pos = 'top-left'
 
 [input]
 # Radial stick dead zone applied by the in-game shim (fractions of throw).

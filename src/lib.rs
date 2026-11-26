@@ -14,6 +14,7 @@ pub mod pad;
 pub mod pipe;
 pub mod resample;
 pub mod sink;
+pub mod volume;
 pub mod wasapi;
 
 /// Timestamped log line to stdout (the daemon redirects stdout to
