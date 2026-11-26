@@ -311,6 +311,55 @@ fn read_capture_toast_pos(src: &str) -> String {
         .to_owned()
 }
 
+/// Reads [ps].mode ("pass"/"swallow"). "pass" when absent.
+fn read_ps_mode(src: &str) -> String {
+    let Some(doc) = toml_doc(src) else {
+        return "pass".into();
+    };
+    doc.get("ps")
+        .and_then(|c| c.get("mode"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("pass")
+        .to_owned()
+}
+
+/// Kill the daemon and relaunch the installed copy (the same exe
+/// the ps1 daemon-start uses). The GUI's pipe loop reconnects on
+/// its own (~2 s cadence), so the status page recovers by itself.
+fn restart_daemon() -> Result<(), String> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    use std::os::windows::process::CommandExt;
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("mdrv-ds-daemon.exe")))
+        .filter(|p| p.exists())
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA").map(|l| {
+                std::path::PathBuf::from(l)
+                    .join("mdrv-ds-windows")
+                    .join("mdrv-ds-daemon.exe")
+            })
+        })
+        .filter(|p| p.exists());
+    let Some(exe) = exe else {
+        return Err(
+            "mdrv-ds-daemon.exe not found next to the GUI or in %LOCALAPPDATA%\\mdrv-ds-windows"
+                .to_owned(),
+        );
+    };
+    let _ = std::process::Command::new("taskkill")
+        .args(["/IM", "mdrv-ds-daemon.exe", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    std::thread::sleep(Duration::from_millis(800));
+    std::process::Command::new(&exe)
+        .args(["daemon", "--detach"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("spawn failed: {e}"))?;
+    Ok(())
+}
+
 /// Writes a [capture] toast key and asks the daemon to re-read the
 /// config. `None` value resets to the default. The [capture] section
 /// is created when the config does not have one yet. Returns a status
@@ -1324,6 +1373,40 @@ fn status_tab(
                 )
                 .into_element(),
                 knob_row(
+                    "PS button",
+                    {
+                        let m = read_ps_mode(&std::fs::read_to_string(
+                            config_path().unwrap_or_default(),
+                        )
+                        .unwrap_or_default());
+                        move || m.clone()
+                    },
+                    chips([
+                        fix_chip("pass", "ps", "mode", "'pass'", cmds.clone(), cell.clone()),
+                        fix_chip("swallow", "ps", "mode", "'swallow'", cmds.clone(), cell.clone()),
+                    ]),
+                )
+                .into_element(),
+                knob_row(
+                    "Daemon",
+                    move || "background process".to_owned(),
+                    {
+                        let r_cell = cell.clone();
+                        chip("Restart", move || {
+                            r_cell.lock().unwrap().cfg_msg = "daemon: restarting...".to_owned();
+                            let t_cell = r_cell.clone();
+                            std::thread::spawn(move || {
+                                let msg = match restart_daemon() {
+                                    Ok(()) => "daemon: restarted (reconnecting...)".to_owned(),
+                                    Err(e) => format!("daemon restart FAILED: {e}"),
+                                };
+                                t_cell.lock().unwrap().cfg_msg = msg;
+                            });
+                        })
+                    },
+                )
+                .into_element(),
+                knob_row(
                     "Config file",
                     move || "hot reload within ~2 s".to_owned(),
                     chip("Reload now", move || {
@@ -1353,7 +1436,8 @@ fn status_tab(
                 .child(
                     text(
                         "Restart-only: forward, forward_device, buffer_ms, bitrate,\n\
-                         haptics start-up, no_mic, touch settings. Chords are live.",
+                         haptics start-up, no_mic, touch settings. Chords are live.\n\
+                         PS mode applies the next time a game loads the shim."
                     )
                     .text_size(px(12.0))
                     .text_color(move || theme().muted_foreground),
