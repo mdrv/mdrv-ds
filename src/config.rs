@@ -252,6 +252,31 @@ pub struct Settings {
     pub daemon: DaemonCfg,
     pub bt: BtCfg,
     pub usb: UsbCfg,
+    pub capture: CaptureCfg,
+}
+
+/// Share-button screenshot options ([capture]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct CaptureCfg {
+    /// Save folder for Share-button screenshots. Empty = the Windows
+    /// default, %USERPROFILE%\Pictures\Screenshots (created on demand).
+    pub dir: String,
+    /// Play the synthesized camera shutter click after a shot
+    /// (winmm PlaySoundW, default output device).
+    pub sound: bool,
+    /// Override the synthesized click with your own wav (full path).
+    pub sound_file: String,
+}
+
+impl Default for CaptureCfg {
+    fn default() -> Self {
+        Self {
+            dir: String::new(),
+            sound: true,
+            sound_file: String::new(),
+        }
+    }
 }
 
 impl Settings {
@@ -307,12 +332,32 @@ mode = 'pass'
 # Button names: south|cross, east|circle, west|square, north|triangle,
 #   l1, r1, l3, r3, l2, r2 (analog, fires past ~25% press),
 #   share|create, options|start, touchpad
-# Actions: 'shell:<command>' runs via powershell;
-#          'mdrv:mouse-toggle' toggles touchpad-as-mouse (daemon).
+# Actions: 'shell:<command>' runs via powershell; 'mdrv:mouse-toggle'
+#   toggles touchpad-as-mouse. Built-in key combos (the daemon sends
+#   them): 'mdrv:snip' = Win+Shift+S snip, 'mdrv:shot-full' = Win+PrtScn
+#   (saved to Pictures\Screenshots), 'mdrv:clip-save' = Game Bar save
+#   last 30 s, 'mdrv:rec' = toggle recording, 'mdrv:gamebar',
+#   'mdrv:vol-up'/'mdrv:vol-down'/'mdrv:mute', 'mdrv:play',
+#   'mdrv:next'/'mdrv:prev', 'mdrv:desktop', 'mdrv:task-view',
+#   'mdrv:vd-left'/'mdrv:vd-right' (virtual desktops). Any other combo:
+#   'keys:<mods>+<key>', e.g. 'keys:win+alt+g'. Key names: win ctrl
+#   shift alt tab enter esc space del ins home end pgup pgdn arrows
+#   prtsc volup voldown mute play next prev stop f1..f24, single
+#   letters/digits, or hex 0xNN. Last part = tapped key.
 # Examples:
+# share = 'mdrv:shot'
 # touchpad = 'mdrv:mouse-toggle'
 # r3 = 'mdrv:mouse-toggle'
-# share = 'shell:screenshots\capture.ps1'
+
+[capture]
+# Share-button (PS5-style) screenshots: the daemon captures the whole
+# virtual desktop itself and saves a PNG. 'dir' empty = the Windows
+# default %USERPROFILE%\Pictures\Screenshots. 'sound' plays a
+# synthesized camera shutter click on the default output device;
+# 'sound_file' swaps in your own wav (full path).
+dir = ''
+sound = true
+sound_file = ''
 
 [input]
 # Radial stick dead zone applied by the in-game shim (fractions of throw).

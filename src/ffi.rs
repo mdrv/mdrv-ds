@@ -90,11 +90,7 @@ extern "system" {
     ) -> i32;
     pub fn GetLastError() -> u32;
     pub fn OutputDebugStringW(text: *const u16);
-    pub fn CreateMutexW(
-        attributes: *mut c_void,
-        initial_owner: i32,
-        name: *const u16,
-    ) -> isize;
+    pub fn CreateMutexW(attributes: *mut c_void, initial_owner: i32, name: *const u16) -> isize;
     pub fn CreateFileW(
         file_name: *const u16,
         desired_access: u32,
@@ -135,11 +131,20 @@ extern "system" {
 
 #[link(name = "hid")]
 extern "system" {
-    pub fn HidD_GetPreparsedData(hid_device_object: isize, preparsed_data: *mut *mut c_void) -> i32;
+    pub fn HidD_GetPreparsedData(hid_device_object: isize, preparsed_data: *mut *mut c_void)
+        -> i32;
     pub fn HidD_FreePreparsedData(preparsed_data: *mut c_void) -> i32;
     pub fn HidP_GetCaps(preparsed_data: *mut c_void, capabilities: *mut HidpCaps) -> i32;
-    pub fn HidD_SetFeature(hid_device_object: isize, report_buffer: *mut c_void, report_buffer_len: u32) -> i32;
-    pub fn HidD_GetFeature(hid_device_object: isize, report_buffer: *mut c_void, report_buffer_len: u32) -> i32;
+    pub fn HidD_SetFeature(
+        hid_device_object: isize,
+        report_buffer: *mut c_void,
+        report_buffer_len: u32,
+    ) -> i32;
+    pub fn HidD_GetFeature(
+        hid_device_object: isize,
+        report_buffer: *mut c_void,
+        report_buffer_len: u32,
+    ) -> i32;
 }
 
 #[link(name = "winmm")]
@@ -259,7 +264,9 @@ mod mutex_tests {
             DaemonMutex::acquire(name).is_ok(),
             "acquire succeeds after release"
         );
-        assert!(!mutex_held_elsewhere(name.replace("test-", "never-").as_str()));
+        assert!(!mutex_held_elsewhere(
+            name.replace("test-", "never-").as_str()
+        ));
     }
 }
 
@@ -285,4 +292,49 @@ pub fn debug_str(s: &str) {
 pub fn proc_addr(module: isize, name: &[u8]) -> usize {
     debug_assert!(name.last() == Some(&0));
     unsafe { GetProcAddress(module, name.as_ptr()) }
+}
+
+// --- key chord combos (user32) -----------------------------------------
+
+#[link(name = "user32")]
+extern "system" {
+    pub fn keybd_event(vk: u8, scan: u8, flags: u32, extra: usize);
+}
+
+const KEYEVENTF_KEYUP: u32 = 0x0002;
+
+fn key_tap(vk: u16) {
+    unsafe {
+        keybd_event(vk as u8, 0, 0, 0);
+        keybd_event(vk as u8, 0, KEYEVENTF_KEYUP, 0);
+    }
+}
+
+fn key_down(vk: u16) {
+    unsafe { keybd_event(vk as u8, 0, 0, 0) }
+}
+
+fn key_up(vk: u16) {
+    unsafe { keybd_event(vk as u8, 0, KEYEVENTF_KEYUP, 0) }
+}
+
+/// Sends a Windows key combo the way the keyboard would: hold every
+/// modifier in `mods`, tap `key`, release the modifiers in reverse.
+/// The ~30 ms gaps matter: Game Bar and the Snipping Tool hook the
+/// key-down, and a zero-gap synthetic sequence can arrive as one burst
+/// they ignore.
+///
+/// Runs on the caller's thread; the daemon spawns a thread per chord
+/// action so the HID read loop never stalls behind the ~90 ms this takes.
+pub fn send_combo(mods: &[u16], key: u16) {
+    for m in mods {
+        key_down(*m);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    key_tap(key);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    for m in mods.iter().rev() {
+        key_up(*m);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(30));
 }

@@ -55,6 +55,16 @@ pub struct Status {
     /// Touchpad-as-mouse style: "relative" | "absolute" (restart-only).
     #[serde(default)]
     pub touch_mode: String,
+    /// Sequence number of the last Share-button screenshot (0 = none).
+    /// The GUI watches this to pop the PS5-style corner card once.
+    #[serde(default)]
+    pub shot_seq: u64,
+    /// Saved PNG path for that shot, empty on failure.
+    #[serde(default)]
+    pub shot_path: String,
+    /// Error text on failure, empty on success.
+    #[serde(default)]
+    pub shot_err: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -94,6 +104,9 @@ impl Default for Shared {
                 battery: None,
                 charging: None,
                 touch_mode: String::new(),
+                shot_seq: 0,
+                shot_path: String::new(),
+                shot_err: String::new(),
             }),
             version: AtomicU64::new(0),
         }
@@ -155,6 +168,26 @@ pub fn log_ring() -> Vec<String> {
     log_snapshot()
 }
 
+/// Last Share-button screenshot result: `(seq, path, err)`. Written by
+/// the daemon's capture thread; the next status tick publishes it and
+/// the GUI pops its corner card when `shot_seq` moves.
+static LAST_SHOT: Mutex<Option<(u64, String, String)>> = Mutex::new(None);
+static SHOT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Records a finished screenshot attempt (empty `err` = success).
+pub fn set_last_shot(path: &str, err: &str) {
+    let seq = SHOT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    *LAST_SHOT.lock().unwrap() = Some((seq, path.to_owned(), err.to_owned()));
+}
+
+fn last_shot() -> (u64, String, String) {
+    LAST_SHOT
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or((0, String::new(), String::new()))
+}
+
 // ------------------------------------------------------ status + reload
 
 /// Collects a fresh [`Status`] from live daemon state + a fresh config
@@ -199,6 +232,7 @@ pub fn collect_status(cfg_path: &std::path::Path) -> Status {
             None => (None, None),
         }
     };
+    let shot = last_shot();
     Status {
         pad,
         transport,
@@ -219,6 +253,9 @@ pub fn collect_status(cfg_path: &std::path::Path) -> Status {
             crate::config::TouchMode::Absolute => "absolute",
         }
         .to_owned(),
+        shot_seq: shot.0,
+        shot_path: shot.1,
+        shot_err: shot.2,
     }
 }
 
@@ -667,6 +704,9 @@ mod tests {
             battery: Some(75),
             charging: Some("charging".into()),
             touch_mode: "relative".into(),
+            shot_seq: 1,
+            shot_path: "C:\\Users\\me\\Pictures\\Screenshots\\shot.png".into(),
+            shot_err: String::new(),
         };
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v["transport"], "bt");
@@ -675,6 +715,7 @@ mod tests {
         assert_eq!(v["battery"], 75);
         assert_eq!(v["charging"], "charging");
         assert_eq!(v["touch_mode"], "relative");
+        assert_eq!(v["shot_seq"], 1);
         // Battery is absent (null) until the pad reports one.
         let empty = Status { battery: None, charging: None, ..s };
         let e = serde_json::to_value(&empty).unwrap();

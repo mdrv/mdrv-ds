@@ -18,8 +18,8 @@
 
 use nsh_base::theme;
 use nsh_base::{ScrollbarLook, ScrollbarMode, ScrollbarMotion, ScrollbarTheme};
-use nsh_core::desktop::{TrayTitleRun, WindowAttributes};
-use nsh_core::element::desktop::{MenuItem, current_window, quit, set_tray, tray};
+use nsh_core::desktop::{TrayTitleRun, WindowAttributes, WindowKind, WindowPosition};
+use nsh_core::element::desktop::{MenuItem, current_window, displays, open_window, quit, set_tray, tray, window};
 use nsh_core::element::{ImageSrc, input};
 use nsh_core::prelude::*;
 use serde::Deserialize;
@@ -27,7 +27,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use toml_edit::DocumentMut;
 
 pub const PIPE_NAME: &str = "\\\\.\\pipe\\mdrv-ds";
@@ -69,6 +69,15 @@ pub struct Status {
     /// "relative" | "absolute" touchpad-as-mouse style (restart-only).
     #[serde(default)]
     pub touch_mode: String,
+    /// Bumped by the daemon on every Share-button screenshot.
+    #[serde(default)]
+    pub shot_seq: u64,
+    /// Where the last shot was saved ("" = none yet).
+    #[serde(default)]
+    pub shot_path: String,
+    /// Why the last shot failed ("" = ok).
+    #[serde(default)]
+    pub shot_err: String,
 }
 
 #[derive(Deserialize)]
@@ -102,6 +111,9 @@ struct Cell {
     reload_msg: String,
     cfg_msg: String,
     chords: Vec<(String, String)>,
+    /// A finished Share-button shot the pipe thread saw: (ok, file name,
+    /// error detail). Taken by the toast tick on the runtime thread.
+    toast: Option<(bool, String, String)>,
 }
 
 /// UI -> pipe-thread command queue. Never fails and survives
@@ -355,6 +367,10 @@ fn pipe_loop(cell: CellRef, cmds: CmdQ) {
             });
         }
         let reader = BufReader::new(file);
+        // The daemon bumps shot_seq on every Share-button shot; 0 is
+        // "no shot yet", so a fresh daemon's first shot (seq 1) always
+        // differs from the tracker no matter where it restarts from.
+        let mut last_shot = 0u64;
         for line in reader.lines() {
             let Ok(line) = line else { break };
             let Ok(p) = serde_json::from_str::<Pushed>(&line) else {
@@ -364,6 +380,16 @@ fn pipe_loop(cell: CellRef, cmds: CmdQ) {
             match p.event.as_str() {
                 "status" => {
                     if let Some(s) = p.status {
+                        if s.shot_seq != 0 && s.shot_seq != last_shot {
+                            last_shot = s.shot_seq;
+                            let name = std::path::Path::new(&s.shot_path)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| s.shot_path.clone());
+                            let ok = s.shot_err.is_empty();
+                            let detail = if ok { String::new() } else { s.shot_err.clone() };
+                            c.toast = Some((ok, name, detail));
+                        }
                         c.status = s;
                     }
                     if let Some(log) = p.log {
@@ -1181,8 +1207,11 @@ fn chords_tab(
     rows.push(
         text(
             "Bind buttons to actions. Empty input + Set = unbind.\n\
-             shell:<command> runs via powershell; mdrv:mouse-toggle\n\
-             flips touchpad-mouse mode. Edits need a daemon restart.",
+             Built-ins: mdrv:snip (Win+Shift+S snip), mdrv:shot-full,\n\
+             mdrv:clip-save, mdrv:rec, mdrv:mouse-toggle, mdrv:vol-up,\n\
+             mdrv:vol-down, mdrv:mute, mdrv:play, mdrv:next, mdrv:prev,\n\
+             mdrv:desktop, mdrv:vd-left/right. Any combo: keys:win+alt+g.\n\
+             shell:<command> runs via powershell. Edits apply live.",
         )
         .text_size(px(12.0))
         .text_color(move || theme().muted_foreground)
@@ -1305,6 +1334,85 @@ fn log_dump_path() -> Option<PathBuf> {
         .map(|d| PathBuf::from(d).join("mdrv-ds-windows").join("gui-log.txt"))
 }
 
+// ------------------------------------------------------- shot toast
+
+/// A finished Share-button shot being toasted: ok or failed, what to
+/// show, and when it appeared (the fade is timed off it).
+#[derive(Clone, PartialEq)]
+struct ToastNow {
+    ok: bool,
+    name: String,
+    detail: String,
+    at: Instant,
+}
+
+/// Opens the shot toast window: a full-display `WindowKind::Overlay` HUD
+/// (transparent, pointer-through, never focused, above everything) whose
+/// card sits top-center like the PS5's notifications. The window lives
+/// as long as the app; its content is empty unless a shot is up. A host
+/// that refuses overlays just means no toast: shots still land in the
+/// daemon log and the status.
+fn open_shot_toast(toast: Signal<Option<ToastNow>>, opacity: Signal<u8>) {
+    let all = displays();
+    let Some(d) = all.iter().find(|d| d.primary).or_else(|| all.first()) else {
+        return;
+    };
+    let _ = open_window(
+        window()
+            .id("shot-toast")
+            .kind(WindowKind::Overlay)
+            .default_size(size(d.bounds.size.width, d.bounds.size.height))
+            .default_position(WindowPosition::At(point(
+                d.bounds.origin.x,
+                d.bounds.origin.y,
+            )))
+            .content(move || {
+                let t = toast.get()?;
+                Some(shot_toast_card(t, opacity.get()))
+            }),
+    );
+}
+
+/// The PS5-style card: compact, top-center, "Screenshot saved" + the
+/// file name; "Screenshot failed" + the reason in `destructive` when
+/// the shot errored. `opacity` fades it out over its last half second.
+fn shot_toast_card(t: ToastNow, opacity: u8) -> impl IntoElement {
+    let (title, title_color) = if t.ok {
+        ("Screenshot saved", theme().foreground)
+    } else {
+        ("Screenshot failed", theme().destructive)
+    };
+    let sub = if t.ok { t.name.clone() } else { t.detail.clone() };
+    view()
+        .size_full()
+        .flex_col()
+        .items_center()
+        .pt(px(56.0))
+        .opacity(f32::from(opacity) / 255.0)
+        .child(
+            view()
+                .flex_col()
+                .gap(px(3.0))
+                .pt(px(12.0))
+                .pb(px(12.0))
+                .px(px(20.0))
+                .rounded(move || theme().radius)
+                .border_1()
+                .border_color(move || card_border())
+                .bg(move || card_bg())
+                .child(
+                    text(title)
+                        .text_size(px(13.0))
+                        .text_color(title_color),
+                )
+                .child(
+                    text(sub)
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+}
+
 // ---------------------------------------------------------- app
 
 #[component]
@@ -1318,6 +1426,11 @@ pub fn App() -> impl IntoElement {
     // signal's PartialEq bound without relying on foreign derives)
     let theme_mode = signal(0u8);
     let chords = signal(Vec::<(String, String)>::new());
+    // Share-button shot toast: the overlay window's content reads
+    // `toast`, `toast_op` carries its fade-out. The pipe thread never
+    // touches signals - the tick below ferries its cell notes over.
+    let toast = signal(Option::<ToastNow>::None);
+    let toast_op = signal(255u8);
     let cmds: CmdQ = Arc::new(Mutex::new(VecDeque::new()));
     let cell: CellRef = Arc::new(Mutex::new(Cell::default()));
 
@@ -1333,9 +1446,41 @@ pub fn App() -> impl IntoElement {
         let connected = connected.clone();
         let cmds = cmds.clone();
         let cell = cell.clone();
+        let toast = toast.clone();
+        let toast_op = toast_op.clone();
         spawn(async move {
             prepare_window();
+            open_shot_toast(toast, toast_op);
             apply_tray(&status, &connected, &cmds, &cell);
+        });
+    }
+
+    // 100 ms toast tick: lifts a finished shot out of the cell (the
+    // pipe thread wrote it there), shows it ~2.2 s, fades the last
+    // half second in five steps, clears it.
+    {
+        let toast = toast.clone();
+        let toast_op = toast_op.clone();
+        let cell = cell.clone();
+        set_interval(Duration::from_millis(100), move || {
+            let fresh = cell.lock().unwrap().toast.take();
+            if let Some((ok, name, detail)) = fresh {
+                toast.set(Some(ToastNow {
+                    ok,
+                    name,
+                    detail,
+                    at: Instant::now(),
+                }));
+                toast_op.set(255);
+                return;
+            }
+            let Some(t) = toast.get() else { return };
+            let held = t.at.elapsed().as_secs_f32();
+            if held >= 2.7 {
+                toast.set(None);
+            } else if held > 2.2 {
+                toast_op.set((((2.7 - held) / 0.5) * 255.0) as u8);
+            }
         });
     }
 

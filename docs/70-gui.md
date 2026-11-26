@@ -132,6 +132,18 @@ Tooltip: `mdrv-ds · <state>` plus `· <battery>` when a pad is attached.
 The battery label always names the charge state (`75% (charging)`,
 `full`, `unknown`), never a bare number.
 
+## Shot toast
+
+When the daemon's `mdrv:shot` chord fires, the pipe thread sees the
+`shot_seq` bump in the pushed status and lifts it into the cell; a
+100 ms tick on the runtime thread shows a PS5-style card top-center of
+a full-display `WindowKind::Overlay` window (transparent, pointer
+-through, never focused, opened once for the app's life; `nsh.json`
+grants `capabilities.windows.overlay`). The card names the saved file
+(or the failure reason in `destructive`), holds ~2.2 s and fades over
+0.5 s in five 100 ms steps. The window's content shares the app's
+signals — no IPC between dashboard and toast.
+
 ## Icon pipeline
 
 - `gui/icon.svg` — source of truth (user artwork: pink→purple gradient,

@@ -105,6 +105,24 @@ directory offset, the RVA math, and the NtReadFile bypass.
   combo button (and PS in swallow mode) is masked until PS release, so
   releases never surface as fresh presses. Analog L2/R2 chords fire past
   ~25% (0x40) with 0x30 release hysteresis.
+- Chord actions: `shell:<command>` spawns powershell;
+  `mdrv:mouse-toggle` flips touchpad-as-mouse; the `mdrv:*` combo names
+  (snip, shot-full, clip-save, rec, vol-up, mute, play, next, prev,
+  desktop, task-view, vd-left/right) and any `keys:<mods>+<key>` combo
+  are sent as real keyboard input (user32 `keybd_event`, mods held,
+  key tapped, mods released, ~30 ms gaps, on a side thread so the HID
+  read loop never stalls). Live config edits apply via pipe reload -
+  no daemon restart needed.
+- `mdrv:shot` is the daemon's own PS5-style capture instead of a key
+  combo: BitBlt of the whole virtual desktop (top-down 32bpp
+  CreateDIBSection, SRCCOPY|CAPTUREBLT), PNG encode via GDI+
+  (GdipCreateBitmapFromHBITMAP → GdipSaveImageToFile), a synthesized
+  camera-shutter wav on the default output device (winmm `PlaySoundW`,
+  async; `[capture] sound`/`sound_file` to tune), then a GUI toast
+  (overlay `WindowKind::Overlay` window, top-center card, fades ~0.5 s).
+  Default folder %USERPROFILE%\Pictures\Screenshots, name
+  `YYYY-MM-DD_HH-MM-SS.png` ([capture] dir overrides). Failures surface
+  in the toast, the daemon log and `status` (`shot_path`/`shot_err`).
 - The daemon does NOT transform game input — masking happens only in the
   shim (in-process). The daemon acts on the same chords via its own
   shared read (HID multicasts to all handles).

@@ -6,6 +6,9 @@
   "rust": ".",
   "root": "App",
   "icon": "icon.png",
+  "capabilities": {
+    "windows": { "overlay": true }
+  },
   "window": {
     "defaultSize": { "width": 420, "height": 640 },
     "minSize": { "width": 300, "height": 400 },

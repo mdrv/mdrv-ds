@@ -2,6 +2,7 @@ pub mod asi;
 pub mod bt;
 pub mod buttons;
 pub mod calibration;
+pub mod capture;
 pub mod chords;
 pub mod config;
 pub mod deadzone;

@@ -16,8 +16,7 @@ fn main() {
     // terminal coupling, no window), re-spawns itself windowless with
     // stdout/stderr on the log file, and exits — the daemon survives
     // terminal closes and outlives every launcher.
-    if args.first().map(String::as_str) == Some("daemon")
-        && args.contains(&"--detach".to_string())
+    if args.first().map(String::as_str) == Some("daemon") && args.contains(&"--detach".to_string())
     {
         // flock-equivalent: fail fast if a daemon already holds the mutex
         // (before opening a console or spawning anything)
@@ -145,7 +144,9 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
 const AUTOSTART_TASK: &str = "mdrv-ds-windows daemon";
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn autostart_xml(exe: &str) -> String {
@@ -210,9 +211,7 @@ fn daemon_deploy_self() -> Result<std::path::PathBuf, String> {
     let me = std::env::current_exe().unwrap_or(deployed.clone());
     if me != deployed {
         std::fs::copy(&me, &deployed).map_err(|e| {
-            format!(
-                "deploying daemon exe failed ({e}) - is the daemon running? daemon-stop first"
-            )
+            format!("deploying daemon exe failed ({e}) - is the daemon running? daemon-stop first")
         })?;
     }
     Ok(deployed)
@@ -226,7 +225,11 @@ fn autostart_verb(args: &[String]) -> i32 {
         let (code, _) = schtasks(&["/Query", "/TN", AUTOSTART_TASK]);
         println!(
             "autostart: {}",
-            if code == 0 { "registered (logon, hidden)" } else { "not registered" }
+            if code == 0 {
+                "registered (logon, hidden)"
+            } else {
+                "not registered"
+            }
         );
         return 0;
     }
@@ -270,13 +273,23 @@ fn autostart_verb(args: &[String]) -> i32 {
         eprintln!("writing task xml failed: {e}");
         return 1;
     }
-    let (code, text) = schtasks(&["/Create", "/TN", AUTOSTART_TASK, "/XML", &tmp.to_string_lossy(), "/F"]);
+    let (code, text) = schtasks(&[
+        "/Create",
+        "/TN",
+        AUTOSTART_TASK,
+        "/XML",
+        &tmp.to_string_lossy(),
+        "/F",
+    ]);
     if code != 0 {
         eprintln!("schtasks failed: {}", text.trim());
         eprintln!("(if access is denied, run once from an elevated prompt)");
         return 1;
     }
-    println!("autostart: registered (logon, hidden; log: {})", log.display());
+    println!(
+        "autostart: registered (logon, hidden; log: {})",
+        log.display()
+    );
     // Convenience: start it now if not already running.
     if running.is_none() {
         let _ = Command::new("powershell")
@@ -305,7 +318,9 @@ fn forward_test(args: &[String]) -> i32 {
             (cfg.bt.forward_device.clone(), 10)
         }
     };
-    let buffer_ms = flag_value(args, "--buffer-ms").and_then(|v| v.parse().ok()).unwrap_or(40u32);
+    let buffer_ms = flag_value(args, "--buffer-ms")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(40u32);
     let mut fw = match mdrv_ds::wasapi::ForwardRender::start(&device, buffer_ms) {
         Ok(Some(f)) => f,
         Ok(None) => {
@@ -317,7 +332,10 @@ fn forward_test(args: &[String]) -> i32 {
             return 1;
         }
     };
-    println!("forward-test: 440 Hz tone -> {} for {seconds} s (listen now)", fw.describe);
+    println!(
+        "forward-test: 440 Hz tone -> {} for {seconds} s (listen now)",
+        fw.describe
+    );
     let mut phase = 0.0f32;
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let mut next = Instant::now();
@@ -353,7 +371,8 @@ fn forward_test(args: &[String]) -> i32 {
 /// audio via WASAPI process loopback and report per-channel energy. If
 /// FF16's quad stream survives (ch3/4 active), haptics can be derived
 /// straight from loopback.
-fn loopback_probe(args: &[String]) -> i32 {    let Some(pid) = args.first().and_then(|v| v.parse::<u32>().ok()) else {
+fn loopback_probe(args: &[String]) -> i32 {
+    let Some(pid) = args.first().and_then(|v| v.parse::<u32>().ok()) else {
         eprintln!("usage: loopback-probe <pid> [--seconds N] [--channels N]");
         return 2;
     };
@@ -731,7 +750,7 @@ fn monitor() -> i32 {
     }
 }
 
-fn run_action(action: &chords::Action) {
+fn run_action(action: &chords::Action, cfg_path: &std::path::Path) {
     match action {
         chords::Action::MouseToggle => {
             let now = !mouse_mode_on();
@@ -740,6 +759,41 @@ fn run_action(action: &chords::Action) {
                 "[daemon] touchpad-as-mouse {}",
                 if now { "on" } else { "off" }
             );
+        }
+        chords::Action::Capture => {
+            // Capture, encode and sound run on a side thread: BitBlt can
+            // block for a frame or two and the HID read loop must never
+            // stall. Settings come from disk so [capture] edits apply
+            // live like every other knob.
+            let cp = cfg_path.to_owned();
+            std::thread::spawn(move || {
+                let cfg = mdrv_ds::config::Settings::load_or_default(&cp);
+                let dir = if cfg.capture.dir.is_empty() {
+                    None
+                } else {
+                    Some(std::path::PathBuf::from(&cfg.capture.dir))
+                };
+                let sound_file = if cfg.capture.sound_file.is_empty() {
+                    None
+                } else {
+                    Some(std::path::PathBuf::from(&cfg.capture.sound_file))
+                };
+                let (path, err) = mdrv_ds::capture::run_shot(dir.as_deref(), cfg.capture.sound, sound_file.as_deref());
+                mdrv_ds::pipe::set_last_shot(&path, &err);
+                if err.is_empty() {
+                    mdrv_ds::logln(&format!("[daemon] shot saved: {path}"));
+                } else {
+                    mdrv_ds::logln(&format!("[daemon] shot FAILED: {err}"));
+                }
+            });
+        }
+        chords::Action::Combo(mods, key) => {
+            println!("[daemon] key combo: {}", action.spec());
+            // Off the read loop: send_combo takes ~90 ms of sleeps, and a
+            // stalled HID read would drop pad reports.
+            let mods = mods.clone();
+            let key = *key;
+            std::thread::spawn(move || mdrv_ds::ffi::send_combo(&mods, key));
         }
         chords::Action::Shell(cmd) => {
             let _ = Command::new("powershell")
@@ -765,9 +819,9 @@ fn usb_vol(cfg_path: &std::path::Path) -> u8 {
 /// "jack"/"speaker" override it.
 fn usb_routing_loop(path: &str, rx: std::sync::mpsc::Receiver<bool>, cfg_path: std::path::PathBuf) {
     use std::io::Write;
-let mut latched = false; // physical jack state
-let mut engaged: Option<bool> = None; // effective route last engaged
-let mut muted: Option<bool> = None; // forward-mute state last engaged
+    let mut latched = false; // physical jack state
+    let mut engaged: Option<bool> = None; // effective route last engaged
+    let mut muted: Option<bool> = None; // forward-mute state last engaged
     loop {
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .read(true)
@@ -808,7 +862,9 @@ let mut muted: Option<bool> = None; // forward-mute state last engaged
                             if mute { ", muted (forward)" } else { "" }
                         ));
                     }
-                    if f.write_all(&mdrv_ds::jack::usb_engage_report(jack, vol)).is_err() {
+                    if f.write_all(&mdrv_ds::jack::usb_engage_report(jack, vol))
+                        .is_err()
+                    {
                         break;
                     }
                     continue;
@@ -829,7 +885,11 @@ let mut muted: Option<bool> = None; // forward-mute state last engaged
 /// is empty (jack_plugged() == false); with the jack plugged the pad's
 /// native UAC jack carries the music and the Q15 stays silent. Haptics
 /// (ch3/4) are NEVER touched here — the pad plays them natively via UAC.
-fn usb_forward_loop(cfg_bt: mdrv_ds::config::BtCfg, usb_buffer_ms: u32, _cfg_path: std::path::PathBuf) {
+fn usb_forward_loop(
+    cfg_bt: mdrv_ds::config::BtCfg,
+    usb_buffer_ms: u32,
+    _cfg_path: std::path::PathBuf,
+) {
     loop {
         // gate on transport: USB only (BT forwarding belongs to the sink)
         match mdrv_ds::bt::find_output_pad() {
@@ -846,23 +906,21 @@ fn usb_forward_loop(cfg_bt: mdrv_ds::config::BtCfg, usb_buffer_ms: u32, _cfg_pat
             }
             std::thread::sleep(std::time::Duration::from_secs(2));
         };
-        let mut fw = match mdrv_ds::wasapi::ForwardRender::start(
-            &cfg_bt.forward_device,
-            usb_buffer_ms,
-        ) {
-            Ok(Some(f)) => {
-                mdrv_ds::logln(&format!(
-                    "[usb-forward] -> {} (buffer {usb_buffer_ms} ms)",
-                    f.describe
-                ));
-                f
-            }
-            _ => {
-                mdrv_ds::logln("[usb-forward] render unavailable - retrying");
-                std::thread::sleep(std::time::Duration::from_secs(5));
-                continue;
-            }
-        };
+        let mut fw =
+            match mdrv_ds::wasapi::ForwardRender::start(&cfg_bt.forward_device, usb_buffer_ms) {
+                Ok(Some(f)) => {
+                    mdrv_ds::logln(&format!(
+                        "[usb-forward] -> {} (buffer {usb_buffer_ms} ms)",
+                        f.describe
+                    ));
+                    f
+                }
+                _ => {
+                    mdrv_ds::logln("[usb-forward] render unavailable - retrying");
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    continue;
+                }
+            };
         let mut cap = match mdrv_ds::wasapi::ProcessCapture::start(pid, 4) {
             Ok(c) => c,
             Err(e) => {
@@ -951,11 +1009,7 @@ fn daemon() -> i32 {
     println!("  config: {}", cfg_path.display());
     println!("  chords: {}", engine.lock().unwrap().chords().len());
     for c in engine.lock().unwrap().chords() {
-        let a = match &c.action {
-            chords::Action::MouseToggle => String::from("mdrv:mouse-toggle"),
-            chords::Action::Shell(s) => format!("shell:{s}"),
-        };
-        println!("    PS+{} -> {}", c.button.name(), a);
+        println!("    PS+{} -> {}", c.button.name(), c.action.spec());
     }
     println!(
         "  touchpad-as-mouse: {} (toggle via chord or `mouse` verb)",
@@ -1125,7 +1179,7 @@ fn daemon() -> i32 {
                     let fired = engine.lock().unwrap().step(&buf[..n], shape);
                     for (btn, action) in fired {
                         println!("[daemon] chord PS+{} fired", btn.name());
-                        run_action(&action);
+                        run_action(&action, &cfg_path);
                     }
                     if mouse_mode_on() {
                         let ps = buttons::down(&buf[..n], shape, buttons::Btn::Ps);

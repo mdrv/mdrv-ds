@@ -84,8 +84,22 @@ mode = "pass" # 'swallow' strips the PS bit from the game's reports
 # Button names: south|cross, east|circle, west|square, north|triangle,
 #   l1, r1, l3, r3, l2, r2 (analog, fires past ~25%), share|create,
 #   options|start, touchpad
-# Actions: 'shell:<command>' or 'mdrv:mouse-toggle'
+# Actions: 'shell:<command>', 'mdrv:mouse-toggle', built-in combos
+#   ('mdrv:snip' = Win+Shift+S, 'mdrv:shot-full', 'mdrv:clip-save',
+#   'mdrv:rec', 'mdrv:vol-up', 'mdrv:mute', 'mdrv:play', ...), any
+#   combo: 'keys:win+alt+g', or the daemon's own PS5-style capture:
+#   'mdrv:shot' = instant full-screen PNG (+ shutter click + GUI toast),
+#   folder/sound under [capture] below.
+# share = 'mdrv:shot'
 # touchpad = 'mdrv:mouse-toggle'
+
+[capture]
+# 'mdrv:shot' options: 'dir' empty = %USERPROFILE%\Pictures\Screenshots;
+# 'sound' = synthesized camera shutter click on the default output
+# device; 'sound_file' = your own wav instead (full path).
+dir = ''
+sound = true
+sound_file = ''
 
 [input]
 # Radial dead zone applied by the shim (fractions of throw). Set
@@ -279,6 +293,17 @@ Touchpad gestures (mouse mode on, `touch_mode = 'relative'` default):
 Keep `PS+touchpad` unbound in `[chords]` — it collides with the
 PS+press right click; `PS+R3` is the mouse-mode toggle.
 
+### PS+Share screenshots (PS5-style)
+
+`share = 'mdrv:shot'` in `[chords]` makes PS+Share capture the whole
+virtual desktop instantly — no capture dialog, exactly like the PS5's
+Share button. The daemon saves a PNG (GDI+ ) to
+`%USERPROFILE%\Pictures\Screenshots` (or `[capture] dir`), plays a
+synthesized camera shutter click (`[capture] sound`, or your own wav via
+`sound_file`), and the GUI shows a PS5-style toast card top-center with
+the file name. Variants: `mdrv:snip` (Win+Shift+S region snip),
+`mdrv:shot-full` (Win+PrtScn, Windows' own full-screen capture).
+
 The daemon reads the pad's reports concurrently with FF16 (HID broadcasts
 to all open handles) and runs the **keep-alive writer**: a zero-flag 0x02
 output report every 2 s (no valid bits set — a no-op state that never
@@ -382,6 +407,7 @@ PS swallow; the daemon and `calibrate` work without any game files.
 | ----------------------------------- | --------------------------------------------------- |
 | `src/asi.rs`                        | DllMain, IAT hooks (read + write), transform tap    |
 | `src/chords.rs`                     | PS-led chord engine (fire + mask semantics)         |
+| `src/capture.rs`                    | Share-button shot: GDI+ PNG, shutter click          |
 | `src/buttons.rs`                    | USB/BT button maps, touch decode, masking helpers   |
 | `src/jack.rs`                       | Jack-detect latch, USB routing reports, sticky path |
 | `src/bt.rs`                         | BT dialect: state/report builders, CRC, PadWriter   |
