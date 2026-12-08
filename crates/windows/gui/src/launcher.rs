@@ -291,7 +291,10 @@ pub fn Launcher() -> impl IntoElement {
         // The encode runs off-thread; hand finished work to the view.
         set_interval(Duration::from_millis(200), move || {
             if let Some(done) = backgrounds.poll() {
-                shown_bg.set(done.cached);
+                if shown_bg.get() != done.cached {
+                    log::debug!("background ready: {}", done.cached);
+                    shown_bg.set(done.cached);
+                }
             }
         });
     }
@@ -558,20 +561,26 @@ fn fullscreen(
         // The containing block for the absolutely positioned background.
         .relative()
         .bg(move || theme().background)
-        // The highlighted game's art, dimmed for legibility. It mounts
-        // only while the current game has a background — exactly one
-        // image decoded at a time. Absolute from its static spot: as
-        // the first child that is the view's top-left corner.
-        .child(if shown_bg.get().is_empty() {
-            view().absolute().size_full().into_element()
-        } else {
-            image(shown_bg.get())
-                .absolute()
-                .size_full()
-                .object_fit(ResizeMode::Cover)
-                .opacity(0.35)
-                .into_element()
-        })
+        // The highlighted game's art, dimmed for legibility. The uri
+        // and the dim are reactive: the element stays mounted (the
+        // tree is built once per open) and swaps what it shows when
+        // the worker delivers a background. While there is none it
+        // points at a transparent pixel, costing nothing.
+        .child(
+            image(move || {
+                if shown_bg.get().is_empty() {
+                    ImageSrc::from(svg_data_uri(
+                        "<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'/>",
+                    ))
+                } else {
+                    ImageSrc::from(shown_bg.get())
+                }
+            })
+            .absolute()
+            .size_full()
+            .object_fit(ResizeMode::Cover)
+            .opacity(move || if shown_bg.get().is_empty() { 0.0 } else { 0.35 }),
+        )
         // The drag handle pins to the true top-left; the shelf centers
         // in the space under it.
         .child(
