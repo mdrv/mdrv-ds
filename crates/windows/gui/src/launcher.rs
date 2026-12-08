@@ -311,11 +311,12 @@ pub fn Launcher() -> impl IntoElement {
     let open = signal(true);
     // The background crossfades between games: the outgoing art drops to
     // a back layer and holds while the incoming one fades in above it.
-    // The duration is config.toml's [launcher] bg_fade_ms (0: instant).
+    // The fade is a UI-thread animated value; its length is config.toml's
+    // [launcher] bg_fade_ms (0: instant swap).
     let bg_fade_ms = load_bg_fade_ms();
     let back_bg = signal(String::new());
     let front_bg = signal(String::new());
-    let front_op = signal(1.0f32);
+    let front_op = animated_value(1.0);
     let backgrounds = Backgrounds::spawn();
     {
         let backgrounds = backgrounds.clone();
@@ -347,17 +348,11 @@ pub fn Launcher() -> impl IntoElement {
                     if bg_fade_ms > 0 && !outgoing.is_empty() {
                         back_bg.set(outgoing);
                         front_bg.set(done.cached);
-                        // The layer's reactive duration reads 0 while
-                        // the target is 0, so this leg lands instantly;
-                        // a frame later the 1 animates over fade_ms.
+                        // set jumps (stopping any fade in flight); the
+                        // timing then rises on the UI thread while the
+                        // old art holds underneath.
                         front_op.set(0.0);
-                        {
-                            let front_op = front_op.clone();
-                            spawn(async move {
-                                timer(Duration::from_millis(30)).await;
-                                front_op.set(1.0);
-                            });
-                        }
+                        front_op.timing(1.0, bg_fade_ms as f32, Easing::EaseInOut);
                     } else {
                         back_bg.set(String::new());
                         front_bg.set(done.cached);
@@ -504,7 +499,6 @@ pub fn Launcher() -> impl IntoElement {
             back_bg.clone(),
             front_bg.clone(),
             front_op.clone(),
-            bg_fade_ms,
         )
         })
 }
@@ -615,15 +609,14 @@ fn take_foreground() -> bool {
 /// grid. The selection stays reactive (tiles watch the signal); the
 /// game list itself is a snapshot for the window's lifetime, and the
 /// background arrives through the double-buffered layers (filled by
-/// the encode worker's poll). `bg_fade_ms` crossfades between games;
-/// 0 swaps instantly.
+/// the encode worker's poll). The front layer's fade rides the
+/// `front_op` animated value; the poll's `bg_fade_ms` times it.
 fn fullscreen(
     games: Signal<Vec<Game>>,
     selected: Signal<usize>,
     back_bg: Signal<String>,
     front_bg: Signal<String>,
-    front_op: Signal<f32>,
-    bg_fade_ms: u32,
+    front_op: AnimatedValue,
 ) -> impl IntoElement + use<> {
     let games_list = games.get();
     let hint = if games_list.is_empty() {
@@ -653,26 +646,13 @@ fn fullscreen(
                 .opacity(move || if back_bg.get().is_empty() { 0.0 } else { 0.35 }),
         )
         .child({
-            let mut front = image(move || buffered(front_bg.get()))
+            image(move || buffered(front_bg.get()))
                 .absolute()
                 .size_full()
                 .object_fit(ResizeMode::Cover)
-                .opacity(move || {
-                    if front_bg.get().is_empty() {
-                        0.0
-                    } else {
-                        front_op.get() * 0.35
-                    }
-                });
-            if bg_fade_ms > 0 {
-                // The reactive duration keeps the poll's drop to 0
-                // instant and only the rise back to 1 animated.
-                front = front
-                    .transition_opacity()
-                    .duration(move || if front_op.get() < 1.0 { 0.0 } else { bg_fade_ms as f32 })
-                    .ease_in_out();
-            }
-            front
+                // The fade progress rides a UI-thread animated value,
+                // mapped onto the legibility dim.
+                .bind_opacity(&front_op.interpolate(&[0.0, 1.0], &[0.0, 0.35]))
         })
         // The drag handle pins to the true top-left; the shelf centers
         // in the space under it.
