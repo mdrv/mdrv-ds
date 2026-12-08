@@ -33,6 +33,17 @@ toml_edit = "0.22"
 # sources). Same versions nsh's svg feature already compiles.
 resvg = "0.46"
 tiny-skia = "0.11"
+# Launcher backgrounds: hash-match the source file (sha2), decode it
+# (image), crop/resize to 1080p and encode AVIF into a cache (image's
+# built-in avif encoder).
+sha2 = "0.10"
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
+    "avif",
+] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 nsh-platform-windows = { version = "0.8.0", default-features = false, features = [

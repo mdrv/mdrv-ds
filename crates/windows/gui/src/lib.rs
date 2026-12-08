@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use toml_edit::DocumentMut;
 
+pub mod background;
 pub mod launcher;
 pub mod toast;
 pub mod volume_card;

@@ -1,22 +1,25 @@
-//! mdrv-ds launcher: a fullscreen game-cover overlay driven by the pad.
+//! mdrv-ds launcher: a fullscreen game-cover window driven by the pad.
 //!
-//! One nsh window of kind [`WindowKind::Overlay`], anchored to all four
-//! screen edges (`screenAnchor: "all"`): on Wayland a layer-shell surface
-//! (fork layer-shell work), on Windows a plain frameless topmost window.
-//! The game list comes from `games.toml` next to the daemon's
-//! `config.toml`; every entry shows a cover (or its title as a
-//! placeholder) and starts on Enter.
+//! One borderless nsh window anchored to all four screen edges
+//! (`screenAnchor: "all"`): on Wayland a layer-shell surface, on Windows
+//! a plain frameless window. The game list comes from `games.toml` next
+//! to the daemon's `config.toml`; every entry shows a cover (or its
+//! title as a placeholder) and starts on Enter. The highlighted game's
+//! background art shows behind the grid ([`crate::background`]):
+//! cropped to 16:9, resized to 1080p, cached as AVIF, hash-matched to
+//! the source file.
 //!
 //! Input rides on app-wide [`on_key`] bindings: arrows move the
-//! selection, Enter starts the game, Escape leaves. The pad reaches these
-//! through the daemon's uinput bridge once that lands; the mouse already
-//! works (the overlay window takes the pointer).
+//! selection, Enter starts the game, Escape leaves. The pad reaches
+//! these through the daemon's nav bridge (D-pad and left stick tap the
+//! arrows, cross Enter, circle Escape).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use nsh_base::theme;
+use crate::background::Backgrounds;
 use crate::{icon_svg, svg_data_uri};
 use nsh_core::desktop::{
     WindowAnchor, WindowAttributes, WindowFrame, WindowFrameStyle, WindowKind,
@@ -74,6 +77,11 @@ pub struct Game {
     /// Cover art: an image file path or URL.
     #[serde(default)]
     pub cover: Option<String>,
+    /// Wide art shown behind the grid while this game is highlighted.
+    /// Any size works: it is cropped to 16:9, resized to 1080p and
+    /// cached as AVIF (hash-matched to the file).
+    #[serde(default)]
+    pub background: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -225,6 +233,7 @@ mod tests {
             dir: None,
             args: None,
             cover: None,
+            background: None,
         };
         let cmd = command_for(&g);
         assert_eq!(
@@ -241,6 +250,7 @@ mod tests {
             dir: Some(r"D:\Games\T".into()),
             args: Some("-full  -windowed".into()),
             cover: None,
+            background: None,
         };
         let cmd = command_for(&g);
         assert_eq!(cmd.get_current_dir(), Some(std::path::Path::new(r"D:\Games\T")));
@@ -257,6 +267,34 @@ pub fn Launcher() -> impl IntoElement {
     let games = signal(load_games());
     let selected = signal(0usize);
     let open = signal(true);
+    let shown_bg = signal(String::new());
+    let backgrounds = Backgrounds::spawn();
+    {
+        let backgrounds = backgrounds.clone();
+        let games = games.clone();
+        let selected = selected.clone();
+        // Follow the selection: only the highlighted game's background
+        // is ever asked for (and only that one image is decoded).
+        effect(move || {
+            let index = selected.get();
+            let want = games
+                .get()
+                .get(index)
+                .and_then(|g| g.background.clone())
+                .unwrap_or_default();
+            backgrounds.request(want);
+        });
+    }
+    {
+        let backgrounds = backgrounds.clone();
+        let shown_bg = shown_bg.clone();
+        // The encode runs off-thread; hand finished work to the view.
+        set_interval(Duration::from_millis(200), move || {
+            if let Some(done) = backgrounds.poll() {
+                shown_bg.set(done.cached);
+            }
+        });
+    }
 
     // The host window only exists to run the app; the launcher window is
     // the surface the user sees. Hiding it keeps the app alive while the
@@ -388,7 +426,7 @@ pub fn Launcher() -> impl IntoElement {
             // the foreground with its spawn context; the focus taker is
             // started from the root (it retries while the window comes
             // up) — nothing to do here.
-            fullscreen(games.clone(), selected.clone())
+            fullscreen(games.clone(), selected.clone(), shown_bg.clone())
         })
 }
 
@@ -494,10 +532,16 @@ fn take_foreground() -> bool {
     }
 }
 
-/// The fullscreen view: the cover grid over the theme's background.
-/// The selection stays reactive (tiles watch the signal); the game list
-/// itself is a snapshot for the window's lifetime.
-fn fullscreen(games: Signal<Vec<Game>>, selected: Signal<usize>) -> impl IntoElement + use<> {
+/// The fullscreen view: the highlighted game's art behind the cover
+/// grid. The selection stays reactive (tiles watch the signal); the
+/// game list itself is a snapshot for the window's lifetime, and the
+/// background follows it through `shown_bg` (filled by the encode
+/// worker's poll).
+fn fullscreen(
+    games: Signal<Vec<Game>>,
+    selected: Signal<usize>,
+    shown_bg: Signal<String>,
+) -> impl IntoElement + use<> {
     let games_list = games.get();
     let hint = if games_list.is_empty() {
         match games_path() {
@@ -511,6 +555,23 @@ fn fullscreen(games: Signal<Vec<Game>>, selected: Signal<usize>) -> impl IntoEle
     view()
         .size_full()
         .flex_col()
+        // The containing block for the absolutely positioned background.
+        .relative()
+        .bg(move || theme().background)
+        // The highlighted game's art, dimmed for legibility. It mounts
+        // only while the current game has a background — exactly one
+        // image decoded at a time. Absolute from its static spot: as
+        // the first child that is the view's top-left corner.
+        .child(if shown_bg.get().is_empty() {
+            view().absolute().size_full().into_element()
+        } else {
+            image(shown_bg.get())
+                .absolute()
+                .size_full()
+                .object_fit(ResizeMode::Cover)
+                .opacity(0.35)
+                .into_element()
+        })
         // The drag handle pins to the true top-left; the shelf centers
         // in the space under it.
         .child(
