@@ -316,7 +316,17 @@ pub fn Launcher() -> impl IntoElement {
     let bg_fade_ms = load_bg_fade_ms();
     let back_bg = signal(String::new());
     let front_bg = signal(String::new());
+    // Both layers crossfade over the solid theme background, so the
+    // combined art intensity stays ~constant: the outgoing art rides
+    // back_op down while the incoming one rides front_op up. The
+    // interpolated nodes are made here, in the component's owner: a
+    // node made inside the content closure is kept by that ephemeral
+    // owner, which drops right after the tree is built — the node is
+    // released and the fade freezes wherever it was.
     let front_op = animated_value(1.0);
+    let front_dim = front_op.interpolate(&[0.0, 1.0], &[0.0, 0.35]);
+    let back_op = animated_value(0.0);
+    let back_dim = back_op.interpolate(&[0.0, 1.0], &[0.0, 0.35]);
     let backgrounds = Backgrounds::spawn();
     {
         let backgrounds = backgrounds.clone();
@@ -339,6 +349,7 @@ pub fn Launcher() -> impl IntoElement {
         let back_bg = back_bg.clone();
         let front_bg = front_bg.clone();
         let front_op = front_op.clone();
+        let back_op = back_op.clone();
         // The encode runs off-thread; hand finished work to the view.
         set_interval(Duration::from_millis(200), move || {
             if let Some(done) = backgrounds.poll() {
@@ -346,15 +357,19 @@ pub fn Launcher() -> impl IntoElement {
                     log::debug!("background ready: {}", done.cached);
                     let outgoing = front_bg.get();
                     if bg_fade_ms > 0 && !outgoing.is_empty() {
+                        // Crossfade: the old art appears on the back
+                        // layer at once, then rides down while the new
+                        // one rides up; both timings run on the UI
+                        // thread over the solid background.
                         back_bg.set(outgoing);
+                        back_op.set(1.0);
                         front_bg.set(done.cached);
-                        // set jumps (stopping any fade in flight); the
-                        // timing then rises on the UI thread while the
-                        // old art holds underneath.
                         front_op.set(0.0);
                         front_op.timing(1.0, bg_fade_ms as f32, Easing::EaseInOut);
+                        back_op.timing(0.0, bg_fade_ms as f32, Easing::EaseInOut);
                     } else {
                         back_bg.set(String::new());
+                        back_op.set(0.0);
                         front_bg.set(done.cached);
                         front_op.set(1.0);
                     }
@@ -498,7 +513,8 @@ pub fn Launcher() -> impl IntoElement {
             selected.clone(),
             back_bg.clone(),
             front_bg.clone(),
-            front_op.clone(),
+            front_dim,
+            back_dim,
         )
         })
 }
@@ -616,7 +632,8 @@ fn fullscreen(
     selected: Signal<usize>,
     back_bg: Signal<String>,
     front_bg: Signal<String>,
-    front_op: AnimatedValue,
+    front_dim: AnimatedNode,
+    back_dim: AnimatedNode,
 ) -> impl IntoElement + use<> {
     let games_list = games.get();
     let hint = if games_list.is_empty() {
@@ -634,25 +651,27 @@ fn fullscreen(
         // The containing block for the absolutely positioned background.
         .relative()
         .bg(move || theme().background)
-        // The highlighted game's art, dimmed for legibility, double
-        // buffered: while a new game's art fades in on the front
-        // layer, the old one holds underneath at the same dim. An
-        // empty layer points at a transparent pixel, costing nothing.
+        // The highlighted game's art behind the covers, double
+        // buffered over the solid theme background: both layers'
+        // opacities ride component-owned animated nodes, so the old
+        // art fades out while the new one fades in at the same rate.
+        // An empty layer points at a transparent pixel, costing
+        // nothing.
         .child(
             image(move || buffered(back_bg.get()))
                 .absolute()
                 .size_full()
                 .object_fit(ResizeMode::Cover)
-                .opacity(move || if back_bg.get().is_empty() { 0.0 } else { 0.35 }),
+                .bind_opacity(&back_dim),
         )
         .child({
             image(move || buffered(front_bg.get()))
                 .absolute()
                 .size_full()
                 .object_fit(ResizeMode::Cover)
-                // The fade progress rides a UI-thread animated value,
-                // mapped onto the legibility dim.
-                .bind_opacity(&front_op.interpolate(&[0.0, 1.0], &[0.0, 0.35]))
+                // The fade progress rides the component-owned animated
+                // node (0..1 mapped onto the legibility dim).
+                .bind_opacity(&front_dim)
         })
         // The drag handle pins to the true top-left; the shelf centers
         // in the space under it.
