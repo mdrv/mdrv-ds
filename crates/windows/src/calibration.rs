@@ -68,7 +68,11 @@ impl FeaturePad {
         let n = payload.len().min(FEATURE_LEN - 1);
         buf[1..1 + n].copy_from_slice(&payload[..n]);
         let ok = unsafe {
-            crate::ffi::HidD_SetFeature(self.handle, buf.as_mut_ptr() as *mut c_void, FEATURE_LEN as u32)
+            crate::ffi::HidD_SetFeature(
+                self.handle,
+                buf.as_mut_ptr() as *mut c_void,
+                FEATURE_LEN as u32,
+            )
         };
         if ok == 0 {
             return Err(std::io::Error::last_os_error());
@@ -80,7 +84,11 @@ impl FeaturePad {
         let mut buf = [0u8; FEATURE_LEN];
         buf[0] = report_id;
         let ok = unsafe {
-            crate::ffi::HidD_GetFeature(self.handle, buf.as_mut_ptr() as *mut c_void, FEATURE_LEN as u32)
+            crate::ffi::HidD_GetFeature(
+                self.handle,
+                buf.as_mut_ptr() as *mut c_void,
+                FEATURE_LEN as u32,
+            )
         };
         if ok == 0 {
             return Err(std::io::Error::last_os_error());
@@ -172,7 +180,9 @@ impl FeaturePad {
 }
 
 pub fn block_to_toml(block: &[u16; 12]) -> String {
-    let names = ["LL", "LT", "RL", "RT", "LR", "LB", "RR", "RB", "LX", "LY", "RX", "RY"];
+    let names = [
+        "LL", "LT", "RL", "RT", "LR", "LB", "RR", "RB", "LX", "LY", "RX", "RY",
+    ];
     let mut s = String::from("# mdrv-ds calibration backup\n[calibration]\nblock = [");
     s.push_str(
         &block

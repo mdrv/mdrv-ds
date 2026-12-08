@@ -24,3 +24,9 @@ panic = "abort"
 
 [profile.dev]
 panic = "abort"
+
+# cargo binstall resolves this package's bins out of the Windows release
+# archive without building: the same file install.ps1 fetches.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/mdrv-ds-windows-x86_64.zip"
+bin-dir = "mdrv-ds-{ version }/{ bin }{ binary-ext }"

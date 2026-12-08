@@ -24,21 +24,23 @@ fn main() -> impl std::process::Termination {
     // The app is a windows-subsystem exe: stderr goes nowhere, so the
     // platform's warnings (denied windows, failed pipes) land in this
     // file next to the daemon's log instead.
-    let log = std::env::var_os("LOCALAPPDATA")
-        .map(|d| std::path::PathBuf::from(d).join("mdrv-ds").join("gui-stderr.log"));
-    match log
-        .and_then(|p| {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(p)
-                .ok()
-        }) {
-        Some(file) => env_logger::Builder::from_env(
-            env_logger::Env::default().default_filter_or("debug"),
-        )
-        .target(env_logger::Target::Pipe(Box::new(file)))
-        .init(),
+    let log = std::env::var_os("LOCALAPPDATA").map(|d| {
+        std::path::PathBuf::from(d)
+            .join("mdrv-ds")
+            .join("gui-stderr.log")
+    });
+    match log.and_then(|p| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .ok()
+    }) {
+        Some(file) => {
+            env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("debug"))
+                .target(env_logger::Target::Pipe(Box::new(file)))
+                .init()
+        }
         None => env_logger::init(),
     }
     platform::run_app(

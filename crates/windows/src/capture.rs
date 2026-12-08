@@ -56,7 +56,17 @@ extern "system" {
     fn DeleteDC(hdc: isize) -> i32;
     fn SelectObject(hdc: isize, obj: isize) -> isize;
     fn DeleteObject(obj: isize) -> i32;
-    fn BitBlt(dst: isize, x: i32, y: i32, w: i32, h: i32, src: isize, sx: i32, sy: i32, rop: u32) -> i32;
+    fn BitBlt(
+        dst: isize,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        src: isize,
+        sx: i32,
+        sy: i32,
+        rop: u32,
+    ) -> i32;
     fn CreateDIBSection(
         hdc: isize,
         bmi: *const BitMapInfo,
@@ -94,10 +104,19 @@ struct GdiplusStartupInput {
 
 #[link(name = "gdiplus")]
 extern "system" {
-    fn GdiplusStartup(token: *mut usize, input: *const GdiplusStartupInput, output: *mut usize) -> i32;
+    fn GdiplusStartup(
+        token: *mut usize,
+        input: *const GdiplusStartupInput,
+        output: *mut usize,
+    ) -> i32;
     fn GdiplusShutdown(token: usize);
     fn GdipCreateBitmapFromHBITMAP(hbm: isize, hpal: isize, image: *mut usize) -> i32;
-    fn GdipSaveImageToFile(image: usize, filename: *const u16, clsid: *const Guid, params: *const usize) -> i32;
+    fn GdipSaveImageToFile(
+        image: usize,
+        filename: *const u16,
+        clsid: *const Guid,
+        params: *const usize,
+    ) -> i32;
     fn GdipDisposeImage(image: usize) -> i32;
 }
 
@@ -190,7 +209,13 @@ pub fn capture_to(dir: &Path) -> Result<PathBuf, String> {
             if GdiplusStartup(&mut token, &input, std::ptr::null_mut()) == 0 {
                 let mut image: usize = 0;
                 if GdipCreateBitmapFromHBITMAP(hbmp, 0, &mut image) == 0 {
-                    if GdipSaveImageToFile(image, wide.as_ptr(), &PNG_ENCODER_CLSID, std::ptr::null()) == 0 {
+                    if GdipSaveImageToFile(
+                        image,
+                        wide.as_ptr(),
+                        &PNG_ENCODER_CLSID,
+                        std::ptr::null(),
+                    ) == 0
+                    {
                         saved = Ok(path);
                     } else {
                         saved = Err(format!("GdipSaveImageToFile failed: {}", path.display()));

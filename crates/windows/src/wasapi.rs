@@ -1,4 +1,4 @@
-﻿//! WASAPI capture via the `wasapi` crate (replaces the hand-rolled COM
+//! WASAPI capture via the `wasapi` crate (replaces the hand-rolled COM
 //! FFI, which tripped over ReleaseBuffer ABI quirks). Prefers the
 //! VB-CABLE "CABLE Output" capture endpoint (the canonical consumption
 //! side; loopback of the virtual render endpoint does not deliver
@@ -29,9 +29,9 @@ impl LoopbackCapture {
                 eprintln!("wasapi: capture thread error: {e}");
             }
         });
-        let sample_rate = rate_rx
-            .recv_timeout(Duration::from_secs(3))
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("capture start: {e}")))?;
+        let sample_rate = rate_rx.recv_timeout(Duration::from_secs(3)).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::Other, format!("capture start: {e}"))
+        })?;
         Ok(LoopbackCapture {
             stop,
             handle: Some(handle),
@@ -65,7 +65,10 @@ fn capture_thread(
     let mut n = collection.get_nbr_devices()?;
     for i in 0..n {
         let d = collection.get_device_at_index(i)?;
-        if d.get_friendlyname()?.to_ascii_lowercase().contains("cable output") {
+        if d.get_friendlyname()?
+            .to_ascii_lowercase()
+            .contains("cable output")
+        {
             device = Some(d);
             break;
         }
@@ -77,15 +80,25 @@ fn capture_thread(
         }
         None => {
             let d = wasapi::get_default_device(&Direction::Capture)?;
-            eprintln!("wasapi: capturing from default capture device {}", d.get_friendlyname()?);
+            eprintln!(
+                "wasapi: capturing from default capture device {}",
+                d.get_friendlyname()?
+            );
             d
         }
     };
-    let mut client = device.get_iaudioclient().map_err(|e| format!("get_iaudioclient: {e}"))?;
-    let fmt = client.get_mixformat().map_err(|e| format!("get_mixformat: {e}"))?;
+    let mut client = device
+        .get_iaudioclient()
+        .map_err(|e| format!("get_iaudioclient: {e}"))?;
+    let fmt = client
+        .get_mixformat()
+        .map_err(|e| format!("get_mixformat: {e}"))?;
     let rate = fmt.get_samplespersec();
     let channels = fmt.get_nchannels() as usize;
-    eprintln!("wasapi: mix format {rate} Hz, {channels} ch, {} bits", fmt.get_bitspersample());
+    eprintln!(
+        "wasapi: mix format {rate} Hz, {channels} ch, {} bits",
+        fmt.get_bitspersample()
+    );
     if fmt.get_subformat().map_err(|e| format!("subformat: {e}"))? != SampleType::Float {
         return Err("capture endpoint mix format is not IEEE float".into());
     }
@@ -96,7 +109,9 @@ fn capture_thread(
     let event = client
         .set_get_eventhandle()
         .map_err(|e| format!("set_get_eventhandle: {e}"))?;
-    client.start_stream().map_err(|e| format!("start_stream: {e}"))?;
+    client
+        .start_stream()
+        .map_err(|e| format!("start_stream: {e}"))?;
     let capture = client
         .get_audiocaptureclient()
         .map_err(|e| format!("get_audiocaptureclient: {e}"))?;
@@ -162,7 +177,11 @@ pub struct LoopbackStats {
 /// activity. The caller REQUESTS the format — the engine converts — so
 /// channel count here is what we asked for, and energy in the extra
 /// channels is the signal (e.g. FF16's RL/RR haptic intent at ch3/4).
-pub fn probe_process(pid: u32, seconds: u64, channels: usize) -> Result<LoopbackStats, Box<dyn std::error::Error>> {
+pub fn probe_process(
+    pid: u32,
+    seconds: u64,
+    channels: usize,
+) -> Result<LoopbackStats, Box<dyn std::error::Error>> {
     wasapi::initialize_mta().ok();
     // NOTE: the crate's `include_tree` docs are INVERTED relative to its
     // code — false selects EXCLUDE_TARGET_PROCESS_TREE (everything EXCEPT
@@ -177,7 +196,9 @@ pub fn probe_process(pid: u32, seconds: u64, channels: usize) -> Result<Loopback
     let event = client
         .set_get_eventhandle()
         .map_err(|e| format!("set_get_eventhandle: {e}"))?;
-    client.start_stream().map_err(|e| format!("start_stream: {e}"))?;
+    client
+        .start_stream()
+        .map_err(|e| format!("start_stream: {e}"))?;
     let capture = client
         .get_audiocaptureclient()
         .map_err(|e| format!("get_audiocaptureclient: {e}"))?;
@@ -301,7 +322,9 @@ fn process_capture_thread(
     let event = client
         .set_get_eventhandle()
         .map_err(|e| format!("set_get_eventhandle: {e}"))?;
-    client.start_stream().map_err(|e| format!("start_stream: {e}"))?;
+    client
+        .start_stream()
+        .map_err(|e| format!("start_stream: {e}"))?;
     let capture = client
         .get_audiocaptureclient()
         .map_err(|e| format!("get_audiocaptureclient: {e}"))?;
@@ -422,11 +445,13 @@ fn render_setup_and_loop(
     report: &dyn Fn(String),
 ) -> Result<(), String> {
     wasapi::initialize_mta().ok();
-    let collection = DeviceCollection::new(&Direction::Render).map_err(|e| format!("render enum: {e}"))?;
+    let collection =
+        DeviceCollection::new(&Direction::Render).map_err(|e| format!("render enum: {e}"))?;
     let mut device = None;
     if want.is_empty() {
         device = Some(
-            wasapi::get_default_device(&Direction::Render).map_err(|e| format!("default render: {e}"))?,
+            wasapi::get_default_device(&Direction::Render)
+                .map_err(|e| format!("default render: {e}"))?,
         );
     } else {
         for i in 0..collection.get_nbr_devices().unwrap_or(0) {
@@ -445,8 +470,12 @@ fn render_setup_and_loop(
     let device = device.ok_or_else(|| format!("no render endpoint matching '{want}'"))?;
     let describe = device.get_friendlyname().unwrap_or_else(|_| "?".into());
     report(describe.clone());
-    let mut client = device.get_iaudioclient().map_err(|e| format!("get_iaudioclient: {e}"))?;
-    let fmt = client.get_mixformat().map_err(|e| format!("mixformat: {e}"))?;
+    let mut client = device
+        .get_iaudioclient()
+        .map_err(|e| format!("get_iaudioclient: {e}"))?;
+    let fmt = client
+        .get_mixformat()
+        .map_err(|e| format!("mixformat: {e}"))?;
     let channels = fmt.get_nchannels() as usize;
     let _rate = fmt.get_samplespersec();
     if channels < 2 {
@@ -491,9 +520,7 @@ fn render_setup_and_loop(
     render
         .write_to_device(buf_frames, &silence, None)
         .map_err(|e| format!("pre-fill: {e}"))?;
-    client
-        .start_stream()
-        .map_err(|e| format!("start: {e}"))?;
+    client.start_stream().map_err(|e| format!("start: {e}"))?;
     // Report success ONLY after the endpoint is live — the spawner takes
     // the first channel message as the setup verdict.
     report(describe.clone());
@@ -549,7 +576,9 @@ fn render_setup_and_loop(
                 if render.write_to_device(frames, &buf, None).is_err() {
                     write_errs += 1;
                     if write_errs >= 10 {
-                        crate::logln("forward render: endpoint writes failing - closing for re-open");
+                        crate::logln(
+                            "forward render: endpoint writes failing - closing for re-open",
+                        );
                         let _ = client.stop_stream();
                         return Ok(());
                     }
@@ -567,7 +596,8 @@ fn render_setup_and_loop(
 /// Render endpoints: (friendly name, is default, mix-format channels,
 /// mix-format rate). The shared-mix channel count decides whether the
 /// game's quad stream survives (channels beyond the mix get folded).
-pub fn describe_render_endpoints() -> Result<Vec<(String, bool, u16, u32)>, Box<dyn std::error::Error>> {
+pub fn describe_render_endpoints(
+) -> Result<Vec<(String, bool, u16, u32)>, Box<dyn std::error::Error>> {
     wasapi::initialize_mta().ok();
     let collection = DeviceCollection::new(&Direction::Render)?;
     let default = wasapi::get_default_device(&Direction::Render)?;

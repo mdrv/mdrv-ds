@@ -445,17 +445,26 @@ mod tests {
         usb[53] = 0x07; // discharging, 70-79 %
         assert_eq!(
             battery(&usb, Shape::Usb).unwrap(),
-            Battery { percent: 75, charge: Charge::Discharging }
+            Battery {
+                percent: 75,
+                charge: Charge::Discharging
+            }
         );
         usb[53] = 0x13; // charging, 30-39 %
         assert_eq!(battery(&usb, Shape::Usb).unwrap().charge, Charge::Charging);
         usb[53] = 0x2F;
         assert_eq!(
             battery(&usb, Shape::Usb).unwrap(),
-            Battery { percent: 100, charge: Charge::Full }
+            Battery {
+                percent: 100,
+                charge: Charge::Full
+            }
         );
         usb[53] = 0xAC; // voltage/temperature out of range
-        assert_eq!(battery(&usb, Shape::Usb).unwrap().charge, Charge::NotCharging);
+        assert_eq!(
+            battery(&usb, Shape::Usb).unwrap().charge,
+            Charge::NotCharging
+        );
         usb[53] = 0xF2; // charging error
         assert_eq!(battery(&usb, Shape::Usb).unwrap().charge, Charge::Unknown);
 

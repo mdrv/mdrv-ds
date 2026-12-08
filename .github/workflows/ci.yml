@@ -1,0 +1,64 @@
+# Every push runs the same gate a person runs: the scripts, on both hosts.
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux - check and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libudev-dev libpipewire-0.3-dev libspa-0.2-dev libxkbcommon-x11-dev libxkbcommon-dev libxcb1-dev libfontconfig1-dev libfreetype6-dev libopus-dev shellcheck
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check (format, scripts' shell, versions)
+        run: |
+          bash scripts/fmt.sh --check
+          shellcheck scripts/*.sh
+          bash scripts/version-check.sh
+      - name: Test (clippy, then every test)
+        run: bash scripts/test.sh
+
+  windows:
+    name: Windows - check and test
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Dependencies
+        run: |
+          choco install nasm -y --no-progress
+          echo "C:\Program Files\NASM" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check (format, versions)
+        run: |
+          bash scripts/fmt.sh --check
+          bash scripts/version-check.sh
+      - name: Test (clippy, then every test)
+        run: bash scripts/test.sh

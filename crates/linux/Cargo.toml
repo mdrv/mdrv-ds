@@ -18,3 +18,14 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 pipewire = "0.10"
 libspa = "0.10"
+
+# binstall maps the glibc triples onto the release archives' names.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/mdrv-ds-linux-{ target }.tar.gz"
+bin-dir = "mdrv-ds-{ version }/{ bin }"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/mdrv-ds-linux-x86_64.tar.gz"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/mdrv-ds-linux-aarch64.tar.gz"

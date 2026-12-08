@@ -148,7 +148,11 @@ impl StateBlock {
     }
 
     /// Resistance-style trigger effect: mode + param[0]=start, param[1]=force.
-    pub fn trigger(&mut self, left: Option<(u8, u8, u8)>, right: Option<(u8, u8, u8)>) -> &mut Self {
+    pub fn trigger(
+        &mut self,
+        left: Option<(u8, u8, u8)>,
+        right: Option<(u8, u8, u8)>,
+    ) -> &mut Self {
         if let Some((mode, start, force)) = left {
             self.0[O_TRIGGER_L_MODE] = mode;
             self.0[O_TRIGGER_L_PARAM] = start;
@@ -274,12 +278,7 @@ pub fn audio_report_036_flags(
     r
 }
 
-pub fn audio_report_035(
-    seq: u8,
-    counter: u8,
-    frame: &[u8; OPUS_BYTES],
-    jack: bool,
-) -> Vec<u8> {
+pub fn audio_report_035(seq: u8, counter: u8, frame: &[u8; OPUS_BYTES], jack: bool) -> Vec<u8> {
     let mut r = vec![0u8; REPORT_0X35];
     r[0] = 0x35;
     r[1] = seq << 4;
@@ -344,7 +343,10 @@ pub struct PadWriter {
 
 impl PadWriter {
     pub fn open(path: &str, out_len: usize) -> std::io::Result<PadWriter> {
-        let file = OpenOptions::new().read(true).write(true).open(Path::new(path))?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(Path::new(path))?;
         Ok(PadWriter {
             transport: Transport::from_path(path),
             out_len: out_len.max(48),
@@ -484,7 +486,12 @@ mod tests {
         assert_eq!(r[1], 0x30);
         assert_eq!(r[2], 0x10);
         let tail = r[REPORT_0X31 - 4..].to_vec();
-        assert_eq!(tail, crc32_seed(0xA2, &r[..REPORT_0X31 - 4]).to_le_bytes().to_vec());
+        assert_eq!(
+            tail,
+            crc32_seed(0xA2, &r[..REPORT_0X31 - 4])
+                .to_le_bytes()
+                .to_vec()
+        );
     }
 
     #[test]
@@ -509,7 +516,9 @@ mod tests {
         assert_eq!(r[144 + 100], 7);
         assert_eq!(
             r[REPORT_0X36 - 4..].to_vec(),
-            crc32_seed(0xA2, &r[..REPORT_0X36 - 4]).to_le_bytes().to_vec()
+            crc32_seed(0xA2, &r[..REPORT_0X36 - 4])
+                .to_le_bytes()
+                .to_vec()
         );
     }
 

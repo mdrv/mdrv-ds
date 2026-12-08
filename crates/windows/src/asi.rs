@@ -31,26 +31,59 @@ static DIAG: AtomicU64 = AtomicU64::new(0);
 
 #[allow(non_snake_case)]
 struct OrigFns {
-    CreateFileW: unsafe extern "system" fn(*const u16, u32, u32, *mut c_void, u32, u32, *mut c_void) -> isize,
-    CreateFileA: unsafe extern "system" fn(*const u8, u32, u32, *mut c_void, u32, u32, *mut c_void) -> isize,
+    CreateFileW: unsafe extern "system" fn(
+        *const u16,
+        u32,
+        u32,
+        *mut c_void,
+        u32,
+        u32,
+        *mut c_void,
+    ) -> isize,
+    CreateFileA:
+        unsafe extern "system" fn(*const u8, u32, u32, *mut c_void, u32, u32, *mut c_void) -> isize,
     ReadFile: unsafe extern "system" fn(isize, *mut c_void, u32, *mut u32, *mut c_void) -> i32,
     WriteFile: unsafe extern "system" fn(isize, *const c_void, u32, *mut u32, *mut c_void) -> i32,
     GetOverlappedResult: unsafe extern "system" fn(isize, *mut c_void, *mut u32, i32) -> i32,
     GetOverlappedResultEx: unsafe extern "system" fn(isize, *mut c_void, *mut u32, u32, i32) -> i32,
     CloseHandle: unsafe extern "system" fn(isize) -> i32,
     HidD_GetInputReport: unsafe extern "system" fn(isize, *mut c_void, u32) -> i32,
-    NtReadFile: unsafe extern "system" fn(isize, *mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, u32, *mut c_void, *mut c_void) -> i32,
+    NtReadFile: unsafe extern "system" fn(
+        isize,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        u32,
+        *mut c_void,
+        *mut c_void,
+    ) -> i32,
 }
 
-type CreateFileW_t = unsafe extern "system" fn(*const u16, u32, u32, *mut c_void, u32, u32, *mut c_void) -> isize;
-type CreateFileA_t = unsafe extern "system" fn(*const u8, u32, u32, *mut c_void, u32, u32, *mut c_void) -> isize;
+type CreateFileW_t =
+    unsafe extern "system" fn(*const u16, u32, u32, *mut c_void, u32, u32, *mut c_void) -> isize;
+type CreateFileA_t =
+    unsafe extern "system" fn(*const u8, u32, u32, *mut c_void, u32, u32, *mut c_void) -> isize;
 type ReadFile_t = unsafe extern "system" fn(isize, *mut c_void, u32, *mut u32, *mut c_void) -> i32;
-type WriteFile_t = unsafe extern "system" fn(isize, *const c_void, u32, *mut u32, *mut c_void) -> i32;
+type WriteFile_t =
+    unsafe extern "system" fn(isize, *const c_void, u32, *mut u32, *mut c_void) -> i32;
 type GetOverlappedResult_t = unsafe extern "system" fn(isize, *mut c_void, *mut u32, i32) -> i32;
-type GetOverlappedResultEx_t = unsafe extern "system" fn(isize, *mut c_void, *mut u32, u32, i32) -> i32;
+type GetOverlappedResultEx_t =
+    unsafe extern "system" fn(isize, *mut c_void, *mut u32, u32, i32) -> i32;
 type CloseHandle_t = unsafe extern "system" fn(isize) -> i32;
 type HidD_GetInputReport_t = unsafe extern "system" fn(isize, *mut c_void, u32) -> i32;
-type NtReadFile_t = unsafe extern "system" fn(isize, *mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, u32, *mut c_void, *mut c_void) -> i32;
+type NtReadFile_t = unsafe extern "system" fn(
+    isize,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    u32,
+    *mut c_void,
+    *mut c_void,
+) -> i32;
 
 /// Entry point used by the ASI loader. Installs the IAT hooks for the
 /// DualSense input path; everything else passes through untouched.
@@ -85,10 +118,7 @@ fn diag_set(bit: u32) {
 
 fn diag_counts(kernel: u64, hid: u64, tracked: u64) {
     DIAG.store(
-        (DIAG.load(Ordering::Relaxed) & 0xFF)
-            | (kernel << 8)
-            | (hid << 16)
-            | (tracked << 24),
+        (DIAG.load(Ordering::Relaxed) & 0xFF) | (kernel << 8) | (hid << 16) | (tracked << 24),
         Ordering::Relaxed,
     );
 }
@@ -125,7 +155,9 @@ unsafe fn install() {
         ReadFile: std::mem::transmute::<usize, ReadFile_t>(rf),
         WriteFile: std::mem::transmute::<usize, WriteFile_t>(wf),
         GetOverlappedResult: std::mem::transmute::<usize, GetOverlappedResult_t>(gor),
-        GetOverlappedResultEx: std::mem::transmute::<usize, GetOverlappedResultEx_t>(if gorex == 0 { gor } else { gorex }),
+        GetOverlappedResultEx: std::mem::transmute::<usize, GetOverlappedResultEx_t>(
+            if gorex == 0 { gor } else { gorex },
+        ),
         CloseHandle: std::mem::transmute::<usize, CloseHandle_t>(ch),
         HidD_GetInputReport: std::mem::transmute::<usize, HidD_GetInputReport_t>(hdir),
         NtReadFile: std::mem::transmute::<usize, NtReadFile_t>(ntrf),
@@ -372,13 +404,8 @@ unsafe extern "system" fn hook_read_file(
     overlapped: *mut c_void,
 ) -> i32 {
     diag_set(3);
-    let ok = ((*ORIG.get().unwrap()).ReadFile)(
-        handle,
-        buffer,
-        bytes_to_read,
-        bytes_read,
-        overlapped,
-    );
+    let ok =
+        ((*ORIG.get().unwrap()).ReadFile)(handle, buffer, bytes_to_read, bytes_read, overlapped);
     if is_tracked(handle) {
         if ok != 0 {
             let got = if bytes_read.is_null() { 0 } else { *bytes_read };
@@ -390,9 +417,7 @@ unsafe extern "system" fn hook_read_file(
                     .unwrap()
                     .insert(overlapped as usize, buffer as usize);
             }
-        } else if !overlapped.is_null()
-            && ffi::GetLastError() == ffi::ERROR_IO_PENDING
-        {
+        } else if !overlapped.is_null() && ffi::GetLastError() == ffi::ERROR_IO_PENDING {
             pending()
                 .lock()
                 .unwrap()
@@ -437,13 +462,7 @@ unsafe extern "system" fn hook_write_file(
             TRANSFORM_COUNT.fetch_add(1, Ordering::Relaxed);
         }
     }
-    ((*ORIG.get().unwrap()).WriteFile)(
-        handle,
-        buffer,
-        bytes_to_write,
-        bytes_written,
-        overlapped,
-    )
+    ((*ORIG.get().unwrap()).WriteFile)(handle, buffer, bytes_to_write, bytes_written, overlapped)
 }
 
 unsafe extern "system" fn hook_gor(
@@ -479,12 +498,13 @@ unsafe fn gor_transform(handle: isize, overlapped: *mut c_void, transferred: *mu
     if ok == 0 || overlapped.is_null() || !is_tracked(handle) {
         return;
     }
-    let buf = pending()
-        .lock()
-        .unwrap()
-        .remove(&(overlapped as usize));
+    let buf = pending().lock().unwrap().remove(&(overlapped as usize));
     if let Some(buf) = buf {
-        let got = if transferred.is_null() { 0 } else { *transferred };
+        let got = if transferred.is_null() {
+            0
+        } else {
+            *transferred
+        };
         transform(handle, buf as *mut u8, got as usize);
     }
 }
@@ -556,13 +576,17 @@ fn bytes_is_dualsense(bytes: &[u8]) -> bool {
     crate::pad::lower_matches(&String::from_utf8_lossy(bytes).to_ascii_lowercase())
 }
 
-
-
 /// Patch the IAT of the module at `base` for one DLL: route every import
 /// of `funcs` to `new_addrs` (parallel arrays) and return how many were
 /// found and patched. `apiset` additionally accepts api-ms-win-* raw-dylib
 /// descriptors (Rust std imports file/io APIs through those).
-unsafe fn iat_patch(base: isize, dll: &str, funcs: &[&str], new_addrs: &[usize], apiset: bool) -> usize {
+unsafe fn iat_patch(
+    base: isize,
+    dll: &str,
+    funcs: &[&str],
+    new_addrs: &[usize],
+    apiset: bool,
+) -> usize {
     let base = base as usize;
     if base == 0 {
         return 0;

@@ -113,11 +113,10 @@ impl Backgrounds {
             }
             match process(&want) {
                 Ok(cached) => {
-                    *self.done.lock().unwrap() =
-                        Some(Done {
-                            source: want.clone(),
-                            cached,
-                        });
+                    *self.done.lock().unwrap() = Some(Done {
+                        source: want.clone(),
+                        cached,
+                    });
                 }
                 Err(err) => {
                     log::warn!("the background {want} is not processable: {err}");

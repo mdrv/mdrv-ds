@@ -125,11 +125,19 @@ fn mouse_button(flags: u32) {
 }
 
 pub fn click_left(down: bool) {
-    mouse_button(if down { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP });
+    mouse_button(if down {
+        MOUSEEVENTF_LEFTDOWN
+    } else {
+        MOUSEEVENTF_LEFTUP
+    });
 }
 
 pub fn click_right(down: bool) {
-    mouse_button(if down { MOUSEEVENTF_RIGHTDOWN } else { MOUSEEVENTF_RIGHTUP });
+    mouse_button(if down {
+        MOUSEEVENTF_RIGHTDOWN
+    } else {
+        MOUSEEVENTF_RIGHTUP
+    });
 }
 
 // ---- touchpad state machine (pure; unit-tested) ---------------------------
@@ -161,7 +169,13 @@ pub struct TouchCfg {
 
 impl Default for TouchCfg {
     fn default() -> Self {
-        Self { sens: 1.5, tap_ms: 200, long_ms: 450, tap_move: 25.0, drag_move: 40.0 }
+        Self {
+            sens: 1.5,
+            tap_ms: 200,
+            long_ms: 450,
+            tap_move: 25.0,
+            drag_move: 40.0,
+        }
     }
 }
 
@@ -355,10 +369,22 @@ mod tests {
         assert!(s.step(Some((1000, 500)), false, false, t0, &c).is_empty());
         // +2 px right, +1 px down at sens 1.5 -> 3.0, 1.5: emits integers,
         // keeps the 0.5 y residue
-        let acts = s.step(Some((1002, 501)), false, false, t0 + Duration::from_millis(10), &c);
+        let acts = s.step(
+            Some((1002, 501)),
+            false,
+            false,
+            t0 + Duration::from_millis(10),
+            &c,
+        );
         assert_eq!(acts, vec![TouchAction::MoveRel(3.0, 1.0)]);
         // residue + next 1 px y = 2.0 -> emits 2 (sub-pixel carry-over)
-        let acts = s.step(Some((1002, 502)), false, false, t0 + Duration::from_millis(20), &c);
+        let acts = s.step(
+            Some((1002, 502)),
+            false,
+            false,
+            t0 + Duration::from_millis(20),
+            &c,
+        );
         assert_eq!(acts, vec![TouchAction::MoveRel(0.0, 2.0)]);
     }
 
@@ -382,7 +408,13 @@ mod tests {
         assert!(acts.is_empty(), "slow lift is not a tap");
         let mut s = TouchState::default();
         let _ = s.step(Some((500, 500)), false, false, t0, &c);
-        let _ = s.step(Some((700, 500)), false, false, t0 + Duration::from_millis(20), &c);
+        let _ = s.step(
+            Some((700, 500)),
+            false,
+            false,
+            t0 + Duration::from_millis(20),
+            &c,
+        );
         let acts = s.step(None, false, false, t0 + Duration::from_millis(50), &c);
         assert!(acts.is_empty(), "moving touch is not a tap");
     }
@@ -393,11 +425,23 @@ mod tests {
         let t0 = Instant::now();
         let c = cfg();
         let _ = s.step(Some((500, 500)), true, false, t0, &c);
-        let acts = s.step(Some((500, 500)), false, false, t0 + Duration::from_millis(100), &c);
+        let acts = s.step(
+            Some((500, 500)),
+            false,
+            false,
+            t0 + Duration::from_millis(100),
+            &c,
+        );
         assert_eq!(acts, vec![TouchAction::LeftClick]);
         let mut s = TouchState::default();
         let _ = s.step(Some((500, 500)), true, false, t0, &c);
-        let acts = s.step(Some((500, 500)), true, false, t0 + Duration::from_millis(500), &c);
+        let acts = s.step(
+            Some((500, 500)),
+            true,
+            false,
+            t0 + Duration::from_millis(500),
+            &c,
+        );
         assert_eq!(acts, vec![TouchAction::RightClick]);
     }
 
@@ -411,11 +455,39 @@ mod tests {
         let c = cfg();
         let _ = s.step(Some((500, 500)), false, false, t0, &c);
         // wander 60 px total before pressing
-        let _ = s.step(Some((530, 500)), false, false, t0 + Duration::from_millis(10), &c);
-        let _ = s.step(Some((530, 530)), false, false, t0 + Duration::from_millis(20), &c);
-        let _ = s.step(Some((530, 530)), true, false, t0 + Duration::from_millis(30), &c);
-        let acts = s.step(Some((530, 530)), true, false, t0 + Duration::from_millis(500), &c);
-        assert_eq!(acts, vec![TouchAction::RightClick], "still finger = right click");
+        let _ = s.step(
+            Some((530, 500)),
+            false,
+            false,
+            t0 + Duration::from_millis(10),
+            &c,
+        );
+        let _ = s.step(
+            Some((530, 530)),
+            false,
+            false,
+            t0 + Duration::from_millis(20),
+            &c,
+        );
+        let _ = s.step(
+            Some((530, 530)),
+            true,
+            false,
+            t0 + Duration::from_millis(30),
+            &c,
+        );
+        let acts = s.step(
+            Some((530, 530)),
+            true,
+            false,
+            t0 + Duration::from_millis(500),
+            &c,
+        );
+        assert_eq!(
+            acts,
+            vec![TouchAction::RightClick],
+            "still finger = right click"
+        );
     }
 
     #[test]
@@ -426,12 +498,30 @@ mod tests {
         // PS already held, press arrives
         let acts = s.step(Some((500, 500)), true, true, t0, &c);
         assert!(acts.is_empty(), "30 ms guard, no fire on press frame");
-        let acts = s.step(Some((500, 500)), true, true, t0 + Duration::from_millis(50), &c);
+        let acts = s.step(
+            Some((500, 500)),
+            true,
+            true,
+            t0 + Duration::from_millis(50),
+            &c,
+        );
         assert_eq!(acts, vec![TouchAction::RightClick]);
         // fires once per press; no left-click on release
-        let acts = s.step(Some((500, 500)), true, true, t0 + Duration::from_millis(100), &c);
+        let acts = s.step(
+            Some((500, 500)),
+            true,
+            true,
+            t0 + Duration::from_millis(100),
+            &c,
+        );
         assert!(acts.is_empty());
-        let acts = s.step(Some((500, 500)), false, true, t0 + Duration::from_millis(150), &c);
+        let acts = s.step(
+            Some((500, 500)),
+            false,
+            true,
+            t0 + Duration::from_millis(150),
+            &c,
+        );
         assert!(acts.is_empty());
     }
 
@@ -442,10 +532,22 @@ mod tests {
         let c = cfg();
         let _ = s.step(Some((500, 500)), true, false, t0, &c);
         // big displacement while held -> left goes down (drag)
-        let acts = s.step(Some((600, 500)), true, false, t0 + Duration::from_millis(30), &c);
+        let acts = s.step(
+            Some((600, 500)),
+            true,
+            false,
+            t0 + Duration::from_millis(30),
+            &c,
+        );
         assert!(acts.contains(&TouchAction::LeftDown));
         // release after drag -> left up, NO click
-        let acts = s.step(Some((600, 500)), false, false, t0 + Duration::from_millis(60), &c);
+        let acts = s.step(
+            Some((600, 500)),
+            false,
+            false,
+            t0 + Duration::from_millis(60),
+            &c,
+        );
         assert_eq!(acts, vec![TouchAction::LeftUp]);
     }
 
@@ -458,7 +560,13 @@ mod tests {
         let acts = s.step(None, false, true, t0 + Duration::from_millis(50), &c);
         assert!(acts.is_empty(), "chords own the pad while PS is held");
         // and the touch context was reset: next frame sees a fresh touch
-        let _ = s.step(Some((500, 500)), false, false, t0 + Duration::from_millis(60), &c);
+        let _ = s.step(
+            Some((500, 500)),
+            false,
+            false,
+            t0 + Duration::from_millis(60),
+            &c,
+        );
         let acts = s.step(None, false, false, t0 + Duration::from_millis(90), &c);
         assert_eq!(acts, vec![TouchAction::LeftClick]);
     }

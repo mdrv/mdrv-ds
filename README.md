@@ -2,8 +2,26 @@
 
 DualSense (and DualShock 4) over Bluetooth for gaming — proxy daemon,
 audio-haptics streaming, and companion tools. Workspace covering the
-Linux daemon today, the Windows daemon (import pending), and the shared
-protocol core.
+Linux daemon, the Windows daemon (a subtree under `crates/windows` with
+its own workspace and GUI), and the shared protocol core.
+
+## Installing
+
+Windows (PowerShell; installs to `%LOCALAPPDATA%\Programs\mdrv-ds`,
+offers PATH and logon autostart):
+
+    powershell -c "irm https://github.com/mdrv/mdrv-ds/releases/latest/download/install.ps1 | iex"
+
+`cargo binstall` works for `mdrv-ds-linux` (glibc), `mdrv-ds-windows`
+and `mdrv-ds-gui` — the release archives carry binstall metadata. Or
+build from source: `just test && just caps` on Linux, `mdrv-ds.ps1
+build` on Windows.
+
+## Releasing
+
+    just bump 0.2.0          # say the version in every manifest and lock, commit it
+    just tag "a note"        # annotate v0.2.0
+    git push origin main --follow-tags   # the workflow gates, builds, publishes
 
 Full mechanics, traps, and per-topic deep dives:
 `/x/m/v270/mdrv-ds/` (00-overview, 10-haptics-over-bluetooth,
@@ -15,13 +33,14 @@ Full mechanics, traps, and per-topic deep dives:
 | ---------------- | --------------------- | ------------- | ----------------------------------------------------------------------------------------------- |
 | `crates/core`    | `mdrv-ds-core` 0.0.1  | lib           | platform-free protocol dialect + media/input math; publishable                                  |
 | `crates/linux`   | `mdrv-ds-linux` 0.0.1 | bin `mdrv-ds` | the Linux daemon (BT L2CAP owner, uhid virtual pad, PipeWire capture → Opus → haptics)          |
-| `crates/windows` | —                     | scaffold      | import from github.com/mdrv/mdrv-ds-windows; stays out of default-members until it cross-builds |
+| `crates/windows` | `mdrv-ds-windows`      | bin `mdrv-ds` + lib `mdrv_ds` (the FF16 shim)  | the Windows daemon; its `gui/` sub-workspace builds the launcher and the dashboard. Own workspace, excluded from the parent build |
 
-Versioning: all crates 0.0.1 until the first crates.io publish.
+Versioning: one version for the whole suite — `just bump X.Y.Z` says it
+in every manifest and lock, `just tag` marks the head.
 
 ## Build & deploy (Linux)
 
-    make release    # cargo build --release + setcap the daemon binary
+    just caps       # cargo build --release + setcap the daemon binary
 
 `crates/linux` deliberately keeps `[[bin]] name = "mdrv-ds"` and the
 workspace builds into `target/`, so the existing systemd units
@@ -29,7 +48,7 @@ workspace builds into `target/`, so the existing systemd units
 with an ExecStartPre setcap of `cap_net_bind_service,cap_net_raw,
 cap_sys_ptrace`) keep working unchanged. The daemon needs those caps to
 bind PSM 0x11/0x13; cargo strips file capabilities on every rebuild —
-the unit's ExecStartPre re-applies them (or use `make release`).
+the unit's ExecStartPre re-applies them (or use `just caps`).
 
     systemctl --user restart mdrv-ds.service
 

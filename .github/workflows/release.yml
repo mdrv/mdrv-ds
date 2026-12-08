@@ -1,69 +1,153 @@
+# A tag builds and publishes a release: gate, then both hosts, then one
+# publish. A tag pushed alone starts no hook, so the gate runs here too.
 name: release
-
 on:
   push:
-    tags: ["v*"]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  linux:
-    runs-on: ubuntu-latest
+  gate:
+    name: Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install system deps
+        with:
+          persist-credentials: false
+      - name: The tag is annotated and matches the manifests
+        run: bash scripts/tag-check.sh "$GITHUB_REF_NAME"
+      - name: Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libudev-dev libpipewire-0.3-dev libspa-0.2-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig1-dev libfreetype6-dev libopus-dev
-      - name: Build (daemon + clock)
-        run: cargo build --release -p mdrv-ds-linux -p mdrv-ds-clock
-      - name: Package daemon
+          sudo apt-get install -y pkg-config libudev-dev libpipewire-0.3-dev libspa-0.2-dev libxkbcommon-x11-dev libxkbcommon-dev libxcb1-dev libfontconfig1-dev libfreetype6-dev libopus-dev shellcheck
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check
         run: |
-          mkdir -p dist pkg/mdrv-ds
-          cp target/release/mdrv-ds pkg/mdrv-ds/
-          cp -r deploy pkg/mdrv-ds/deploy
-          cp config/config.toml.example pkg/mdrv-ds/
-          cp README.md pkg/mdrv-ds/
-          tar -czf "dist/mdrv-ds-${GITHUB_REF_NAME#v}-linux-x86_64.tar.gz" -C pkg mdrv-ds
-      - name: Package clock
-        run: tar -czf "dist/clock-${GITHUB_REF_NAME#v}-linux-x86_64.tar.gz" -C target/release clock
-      - uses: actions/upload-artifact@v7
-        with:
-          name: linux-dist
-          path: dist/*
+          bash scripts/fmt.sh --check
+          shellcheck scripts/*.sh
+          bash scripts/version-check.sh
+      - name: Test
+        run: bash scripts/test.sh
 
-  windows:
-    runs-on: windows-latest
+  build-linux:
+    name: Build Linux (${{ matrix.arch }})
+    needs: gate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      # -p mdrv-ds-shell rides along as the portability gate.
-      - name: Build clock (+ shell portability gate)
-        run: cargo build --release -p mdrv-ds-clock -p mdrv-ds-shell
-      - name: Package clock
-        shell: pwsh
+        with:
+          persist-credentials: false
+      - name: Dependencies
         run: |
-          $ver = $env:GITHUB_REF_NAME -replace '^v',''
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Compress-Archive -Path target/release/clock.exe -DestinationPath "dist/clock-$ver-windows-x86_64.zip"
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libudev-dev libpipewire-0.3-dev libspa-0.2-dev libxkbcommon-x11-dev libxkbcommon-dev libxcb1-dev libfontconfig1-dev libfreetype6-dev libopus-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked -p mdrv-ds-linux
+      - name: Pack
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          mkdir -p "pkg/mdrv-ds-$ver"
+          cp target/release/mdrv-ds "pkg/mdrv-ds-$ver/"
+          cp -r deploy config "pkg/mdrv-ds-$ver/"
+          cp README.md "pkg/mdrv-ds-$ver/"
+          tar -czf "mdrv-ds-linux-${{ matrix.arch }}.tar.gz" -C pkg "mdrv-ds-$ver"
       - uses: actions/upload-artifact@v7
         with:
-          name: windows-dist
-          path: dist/*
+          name: bins-linux-${{ matrix.arch }}
+          path: mdrv-ds-linux-*.tar.gz
+          if-no-files-found: error
 
-  release:
-    if: always() && !cancelled() && startsWith(github.ref, 'refs/tags/')
-    needs: [linux, windows]
-    runs-on: ubuntu-latest
+  build-windows:
+    name: Build Windows
+    needs: gate
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Dependencies
+        run: |
+          choco install nasm -y --no-progress
+          echo "C:\Program Files\NASM" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the daemon, the shim and the GUI
+        run: |
+          cargo build --release --locked --manifest-path crates/windows/Cargo.toml
+          cargo build --release --locked --manifest-path crates/windows/gui/Cargo.toml
+      - name: Pack
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          mkdir -p "pkg/mdrv-ds-$ver"
+          cp crates/windows/target/release/mdrv-ds.exe "pkg/mdrv-ds-$ver/"
+          cp crates/windows/target/release/mdrv_ds.dll "pkg/mdrv-ds-$ver/"
+          cp crates/windows/gui/target/release/mdrv-ds-launcher.exe "pkg/mdrv-ds-$ver/"
+          cp crates/windows/gui/target/release/mdrv-ds-gui.exe "pkg/mdrv-ds-$ver/"
+          cp crates/windows/gui/icon.ico "pkg/mdrv-ds-$ver/"
+          cp crates/windows/README.md "pkg/mdrv-ds-$ver/"
+          powershell -NoProfile -Command "Compress-Archive -Path 'pkg/mdrv-ds-$ver' -DestinationPath 'mdrv-ds-windows-x86_64.zip' -Force"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bins-windows
+          path: mdrv-ds-windows-x86_64.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
+          pattern: bins-*
           merge-multiple: true
           path: dist
-      - name: Create release
-        run: gh release create "$GITHUB_REF_NAME" --repo mdrv/mdrv-ds --title "$GITHUB_REF_NAME" --generate-notes dist/*
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Checksums and the installer
+        run: |
+          cd dist
+          sha256sum mdrv-ds-linux-x86_64.tar.gz mdrv-ds-linux-aarch64.tar.gz mdrv-ds-windows-x86_64.zip > SHA256SUMS.txt
+          cp ../install.ps1 .
+      - name: Create and fill the release
+        run: |
+          rev=$(grep -o 'git+https://github.com/mdrv/nsh?branch=main#[0-9a-f]*' crates/windows/gui/Cargo.lock | head -1 | sed 's/.*#//')
+          [ -n "$rev" ] || { echo "no nsh rev in crates/windows/gui/Cargo.lock"; exit 1; }
+          short=${rev:0:9}
+          notes="Built against [mdrv/nsh@${short}](https://github.com/mdrv/nsh/commit/${rev})."$'\n'$'\n'"Install: [install.ps1](https://github.com/mdrv/mdrv-ds/releases/latest/download/install.ps1) - see the README's Installing section."
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --title "$TAG" --notes "$notes"
+          gh release upload "$TAG" dist/* --clobber

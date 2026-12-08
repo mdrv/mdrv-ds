@@ -93,9 +93,18 @@ struct PAINTSTRUCT {
 unsafe extern "system" {
     fn RegisterClassW(w: *const WNDCLASSW) -> u16;
     fn CreateWindowExW(
-        ex: u32, class: *const u16, title: *const u16, style: u32,
-        x: i32, y: i32, w: i32, h: i32,
-        parent: isize, menu: isize, inst: isize, param: isize,
+        ex: u32,
+        class: *const u16,
+        title: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: isize,
+        menu: isize,
+        inst: isize,
+        param: isize,
     ) -> isize;
     fn DefWindowProcW(h: isize, msg: u32, w: usize, l: isize) -> isize;
     fn ShowWindow(h: isize, cmd: i32) -> i32;
@@ -118,9 +127,19 @@ unsafe extern "system" {
     fn CreatePen(style: i32, width: i32, c: u32) -> isize;
     fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> isize;
     fn CreateFontW(
-        h: i32, w: i32, esc: i32, orient: i32, weight: i32,
-        italic: u32, underline: u32, strike: u32,
-        charset: u32, out_prec: u32, clip_prec: u32, quality: u32, pitch: u32,
+        h: i32,
+        w: i32,
+        esc: i32,
+        orient: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strike: u32,
+        charset: u32,
+        out_prec: u32,
+        clip_prec: u32,
+        quality: u32,
+        pitch: u32,
         face: *const u16,
     ) -> isize;
     fn SelectObject(h: isize, o: isize) -> isize;
@@ -171,74 +190,107 @@ unsafe extern "system" fn wndproc(h: isize, msg: u32, w: usize, l: isize) -> isi
 /// line and a gray subtitle, all GDI.
 unsafe fn paint(h: isize) {
     unsafe {
-    let mut ps = PAINTSTRUCT {
-        hdc: 0,
-        f_erase: 0,
-        rc: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-        f_restore: 0,
-        f_inc_update: 0,
-        _reserved: [0; 64],
-    };
-    let hdc = BeginPaint(h, &mut ps);
-    if hdc == 0 {
-        return;
-    }
-    CARD.with(|c| {
-        let guard = c.borrow();
-        let Some(card) = guard.as_ref() else { return };
-        let (w, hh, r, s) = (card.w, card.h, card.r, card.scale);
-        let bg = CreateSolidBrush(rgb(26, 26, 31));
-        let pen = CreatePen(PS_SOLID, 1, rgb(62, 62, 72));
-        let old_brush = SelectObject(hdc, bg);
-        let old_pen = SelectObject(hdc, pen);
-        RoundRect(hdc, 0, 0, w + 1, hh + 1, r * 2, r * 2);
-        SelectObject(hdc, old_brush);
-        SelectObject(hdc, old_pen);
-        DeleteObject(bg);
-        DeleteObject(pen);
-
-        let bold = CreateFontW(
-            -(15 * s), 0, 0, 0, 700, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-            CLEARTYPE_QUALITY, 0,
-            wide("Segoe UI").as_ptr(),
-        );
-        let plain = CreateFontW(
-            -(12 * s), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-            CLEARTYPE_QUALITY, 0,
-            wide("Segoe UI").as_ptr(),
-        );
-        SetBkMode(hdc, TRANSPARENT_BK);
-
-        SetTextColor(hdc, card.title_color);
-        SelectObject(hdc, bold);
-        let mut tr = RECT {
-            left: 18 * s,
-            top: 10 * s,
-            right: w - 18 * s,
-            bottom: 38 * s,
+        let mut ps = PAINTSTRUCT {
+            hdc: 0,
+            f_erase: 0,
+            rc: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            f_restore: 0,
+            f_inc_update: 0,
+            _reserved: [0; 64],
         };
-        DrawTextW(
-            hdc, card.title.as_ptr(), -1, &mut tr,
-            DT_CENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-        );
+        let hdc = BeginPaint(h, &mut ps);
+        if hdc == 0 {
+            return;
+        }
+        CARD.with(|c| {
+            let guard = c.borrow();
+            let Some(card) = guard.as_ref() else { return };
+            let (w, hh, r, s) = (card.w, card.h, card.r, card.scale);
+            let bg = CreateSolidBrush(rgb(26, 26, 31));
+            let pen = CreatePen(PS_SOLID, 1, rgb(62, 62, 72));
+            let old_brush = SelectObject(hdc, bg);
+            let old_pen = SelectObject(hdc, pen);
+            RoundRect(hdc, 0, 0, w + 1, hh + 1, r * 2, r * 2);
+            SelectObject(hdc, old_brush);
+            SelectObject(hdc, old_pen);
+            DeleteObject(bg);
+            DeleteObject(pen);
 
-        SetTextColor(hdc, rgb(148, 148, 158));
-        SelectObject(hdc, plain);
-        let mut sr = RECT {
-            left: 18 * s,
-            top: 40 * s,
-            right: w - 18 * s,
-            bottom: hh - 10 * s,
-        };
-        DrawTextW(
-            hdc, card.sub.as_ptr(), -1, &mut sr,
-            DT_CENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-        );
+            let bold = CreateFontW(
+                -(15 * s),
+                0,
+                0,
+                0,
+                700,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                0,
+                0,
+                CLEARTYPE_QUALITY,
+                0,
+                wide("Segoe UI").as_ptr(),
+            );
+            let plain = CreateFontW(
+                -(12 * s),
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                0,
+                0,
+                CLEARTYPE_QUALITY,
+                0,
+                wide("Segoe UI").as_ptr(),
+            );
+            SetBkMode(hdc, TRANSPARENT_BK);
 
-        DeleteObject(bold);
-        DeleteObject(plain);
-    });
-    EndPaint(h, &ps);
+            SetTextColor(hdc, card.title_color);
+            SelectObject(hdc, bold);
+            let mut tr = RECT {
+                left: 18 * s,
+                top: 10 * s,
+                right: w - 18 * s,
+                bottom: 38 * s,
+            };
+            DrawTextW(
+                hdc,
+                card.title.as_ptr(),
+                -1,
+                &mut tr,
+                DT_CENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+
+            SetTextColor(hdc, rgb(148, 148, 158));
+            SelectObject(hdc, plain);
+            let mut sr = RECT {
+                left: 18 * s,
+                top: 40 * s,
+                right: w - 18 * s,
+                bottom: hh - 10 * s,
+            };
+            DrawTextW(
+                hdc,
+                card.sub.as_ptr(),
+                -1,
+                &mut sr,
+                DT_CENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+
+            DeleteObject(bold);
+            DeleteObject(plain);
+        });
+        EndPaint(h, &ps);
     }
 }
 
@@ -268,7 +320,12 @@ fn register_class() {
 /// default is 128 = 50%); `pos` a "top|bottom left|center|right" pair
 /// like "top-left" (junk falls back to it).
 pub fn show(ok: bool, sub: String, alpha0: u8, pos: String) {
-    let title = if ok { "Screenshot saved" } else { "Screenshot failed" }.to_owned();
+    let title = if ok {
+        "Screenshot saved"
+    } else {
+        "Screenshot failed"
+    }
+    .to_owned();
     std::thread::spawn(move || run(&title, &sub, ok, alpha0, &pos));
 }
 
@@ -295,12 +352,20 @@ fn run(title: &str, sub: &str, ok: bool, alpha0: u8, pos: &str) {
         } else {
             margin
         };
-        let y = if bottom { screen_h - h - margin } else { margin };
+        let y = if bottom {
+            screen_h - h - margin
+        } else {
+            margin
+        };
 
         CARD.with(|c| {
             *c.borrow_mut() = Some(Card {
                 title: wide(title),
-                title_color: if ok { rgb(235, 235, 240) } else { rgb(235, 95, 95) },
+                title_color: if ok {
+                    rgb(235, 235, 240)
+                } else {
+                    rgb(235, 95, 95)
+                },
                 sub: wide(sub),
                 w,
                 h,
@@ -311,18 +376,27 @@ fn run(title: &str, sub: &str, ok: bool, alpha0: u8, pos: &str) {
 
         let class = wide("mdrvDsToast");
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW
-                | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+            WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
             class.as_ptr(),
             std::ptr::null(),
             WS_POPUP,
-            x, y, w, h,
-            0, 0, GetModuleHandleW(std::ptr::null()), 0,
+            x,
+            y,
+            w,
+            h,
+            0,
+            0,
+            GetModuleHandleW(std::ptr::null()),
+            0,
         );
         if hwnd == 0 {
             return;
         }
-        SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2), 1);
+        SetWindowRgn(
+            hwnd,
+            CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2),
+            1,
+        );
         SetLayeredWindowAttributes(hwnd, 0, alpha0, LWA_ALPHA);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
@@ -332,7 +406,13 @@ fn run(title: &str, sub: &str, ok: bool, alpha0: u8, pos: &str) {
         let mut alpha = alpha0;
         loop {
             let mut msg = MSG {
-                hwnd: 0, message: 0, wParam: 0, lParam: 0, time: 0, pt_x: 0, pt_y: 0,
+                hwnd: 0,
+                message: 0,
+                wParam: 0,
+                lParam: 0,
+                time: 0,
+                pt_x: 0,
+                pt_y: 0,
             };
             while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
                 TranslateMessage(&msg);

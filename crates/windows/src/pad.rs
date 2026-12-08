@@ -48,7 +48,13 @@ pub fn find_pads() -> Vec<PadInfo> {
         let mut index = 0u32;
         loop {
             let mut did = SpDeviceInterfaceData::new();
-            if SetupDiEnumDeviceInterfaces(set, std::ptr::null(), &GUID_DEVINTERFACE_HID, index, &mut did) == 0
+            if SetupDiEnumDeviceInterfaces(
+                set,
+                std::ptr::null(),
+                &GUID_DEVINTERFACE_HID,
+                index,
+                &mut did,
+            ) == 0
             {
                 if trace {
                     eprintln!("pad: enum stopped at index {index}, err={}", GetLastError());
@@ -165,7 +171,8 @@ unsafe fn probe_caps(path: &str) -> Option<HidpCaps> {
         return None;
     }
     let mut preparsed: *mut c_void = std::ptr::null_mut();
-    if HidD_GetPreparsedData(handle, &mut preparsed as *mut *mut c_void) == 0 || preparsed.is_null() {
+    if HidD_GetPreparsedData(handle, &mut preparsed as *mut *mut c_void) == 0 || preparsed.is_null()
+    {
         CloseHandle(handle);
         return None;
     }
@@ -199,7 +206,11 @@ pub fn spawn_keepalive_opt(device_path: &str, _enable: bool) {
         // are valid shapes with correct CRC (BT) — a CRC-less 0x31 upsets
         // the pad and disrupts its input stream.
         loop {
-            if let Ok(mut f) = std::fs::OpenOptions::new().read(true).write(true).open(&path) {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+            {
                 loop {
                     // EXACT report length only: padded writes transmit
                     // oversized reports over BT and desync the pad's HID

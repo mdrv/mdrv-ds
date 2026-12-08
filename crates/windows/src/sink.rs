@@ -96,8 +96,9 @@ pub fn tone(
     amplitude: i16,
     silence: bool,
 ) -> std::io::Result<u64> {
-    let mut encoder = OpusEncoder::new(160_000)
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "opus encoder init failed"))?;
+    let mut encoder = OpusEncoder::new(160_000).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::Other, "opus encoder init failed")
+    })?;
     if do_init {
         writer.write_raw(&bt::init_report_032(&[0u8; 63]))?;
     }
@@ -105,7 +106,11 @@ pub fn tone(
     vol.volumes(hp_volume, !jack);
     writer.write_state(&vol)?;
 
-    let comp = if pitch_comp { 48000.0f32 / 45000.0f32 } else { 1.0 };
+    let comp = if pitch_comp {
+        48000.0f32 / 45000.0f32
+    } else {
+        1.0
+    };
     let freq = 440.0f32 * comp;
     let interval = Duration::from_micros(interval_us);
     let mut phase = 0.0f32;
@@ -118,7 +123,11 @@ pub fn tone(
     let mut next = Instant::now();
     while Instant::now() < deadline {
         for s in 0..480 {
-            let v = if silence { 0 } else { (phase.sin() * amplitude as f32) as i16 };
+            let v = if silence {
+                0
+            } else {
+                (phase.sin() * amplitude as f32) as i16
+            };
             pcm[s * 2] = v;
             pcm[s * 2 + 1] = v;
             phase += 2.0 * std::f32::consts::PI * freq / 48000.0;
@@ -126,9 +135,9 @@ pub fn tone(
                 phase -= 2.0 * std::f32::consts::PI * 1000.0;
             }
         }
-        let n = encoder.encode(&pcm, &mut frame).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::Other, "opus encode failed")
-        })?;
+        let n = encoder
+            .encode(&pcm, &mut frame)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "opus encode failed"))?;
         if n != OPUS_BYTES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Other,
@@ -179,7 +188,11 @@ pub fn probe(seconds: u64) -> std::io::Result<(u32, u64, u64, f32, f32)> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let mean = if samples > 0 { (sum / (samples * 2) as f64) as f32 } else { 0.0 };
+    let mean = if samples > 0 {
+        (sum / (samples * 2) as f64) as f32
+    } else {
+        0.0
+    };
     Ok((capture.sample_rate, packets, samples, peak, mean))
 }
 /// Uniform view over the two capture sources (stereo cable / quad
@@ -240,7 +253,11 @@ impl AudioSource for crate::wasapi::ProcessCapture {
     }
 }
 
-pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> std::io::Result<SinkStats> {
+pub fn run(
+    writer: &mut PadWriter,
+    cfg: &SinkConfig,
+    game_pid: Option<u32>,
+) -> std::io::Result<SinkStats> {
     let frame_bytes = (cfg.bitrate / 800) as usize;
     if frame_bytes > OPUS_BYTES {
         return Err(std::io::Error::new(
@@ -255,18 +272,19 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
             let cap = crate::wasapi::ProcessCapture::start(pid, 4).ok();
             if cap.is_some() {
                 crate::logln(&format!(
-            "sink: source = process loopback pid {pid} (4 ch, haptics from RL/RR)"
-        ));            }
+                    "sink: source = process loopback pid {pid} (4 ch, haptics from RL/RR)"
+                ));
+            }
             cap
         }
         _ => None,
     };
     let mut haptic_frames = 0u64;
-    let (mut capture, mut hap_in, mut hap): (Box<dyn AudioSource>, Vec<f32>, [u8; 64]) =
-        match quad {
-            Some(cap) => (Box::new(cap), Vec::with_capacity(4800), [0u8; 64]),
-            None => (Box::new(LoopbackCapture::start()?), Vec::new(), [0u8; 64]),
-        };
+    let (mut capture, mut hap_in, mut hap): (Box<dyn AudioSource>, Vec<f32>, [u8; 64]) = match quad
+    {
+        Some(cap) => (Box::new(cap), Vec::with_capacity(4800), [0u8; 64]),
+        None => (Box::new(LoopbackCapture::start()?), Vec::new(), [0u8; 64]),
+    };
     let mut encoder = OpusEncoder::new(cfg.bitrate).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::Other, "opus encoder init failed")
     })?;
@@ -289,13 +307,14 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
     let mut last_route = cfg.jack_now();
     let mut haptic_gain = cfg.haptic_gain;
     // Live reload: refresh volume/haptics gain from the config file.
-    let reload = |cfg: &SinkConfig, vol: &mut StateBlock, cur_vol: &mut u8, gain: &mut f32, jack: bool| {
-        let Some(p) = &cfg.cfg_path else { return };
-        let bt = crate::config::Settings::load_or_default(p).bt;
-        *gain = bt.haptic_gain;
-        *cur_vol = crate::config::vol_byte(bt.volume, bt.curve);
-        vol.audio_route(*cur_vol, jack);
-    };
+    let reload =
+        |cfg: &SinkConfig, vol: &mut StateBlock, cur_vol: &mut u8, gain: &mut f32, jack: bool| {
+            let Some(p) = &cfg.cfg_path else { return };
+            let bt = crate::config::Settings::load_or_default(p).bt;
+            *gain = bt.haptic_gain;
+            *cur_vol = crate::config::vol_byte(bt.volume, bt.curve);
+            vol.audio_route(*cur_vol, jack);
+        };
 
     let mut opus_frame = vec![0u8; frame_bytes];
     // Pre-encoded silence frame: used while forwarding (pad gets a valid
@@ -314,14 +333,19 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
     if cfg.forward {
         match crate::wasapi::ForwardRender::start(&cfg.forward_device, cfg.forward_buffer_ms) {
             Ok(Some(f)) => {
-                crate::logln(&format!("sink: forward -> {} (buffer {} ms)", f.describe, cfg.forward_buffer_ms));
+                crate::logln(&format!(
+                    "sink: forward -> {} (buffer {} ms)",
+                    f.describe, cfg.forward_buffer_ms
+                ));
                 // keep it alive - the match arm used to log-and-DROP the
                 // render thread, leaving forward=None forever (pad always
                 // played, JA11 always silent)
                 forward = Some(f);
             }
             Ok(None) => {}
-            Err(e) => crate::logln(&format!("sink: forward unavailable ({e}) - pad keeps the music")),
+            Err(e) => crate::logln(&format!(
+                "sink: forward unavailable ({e}) - pad keeps the music"
+            )),
         }
     }
     let mut pcm = [0i16; 480 * 2];
@@ -337,9 +361,7 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
     // Game-pid liveness runs on a BACKGROUND poller thread: tasklist
     // costs 200-300 ms, and doing that inline stalled the sink loop
     // every ~1 s (audible dropouts). The sink only reads the atomic.
-    let live_pid = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
-        game_pid.unwrap_or(0),
-    ));
+    let live_pid = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(game_pid.unwrap_or(0)));
     let poll_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _poller = game_pid.map(|_| {
         let lp = live_pid.clone();
@@ -389,7 +411,9 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
                             }
                             if f.tx.send(stereo).is_err() {
                                 // render thread died: fall back to the pad
-                                crate::logln("sink: forward render died - falling back to pad audio");
+                                crate::logln(
+                                    "sink: forward render died - falling back to pad audio",
+                                );
                                 forward_dead = true;
                             }
                         }
@@ -410,7 +434,7 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
                     }
                 }
                 Some(_) => break true, // drained for now
-                None => break false, // capture thread died
+                None => break false,   // capture thread died
             }
         };
         if !source_alive {
@@ -480,7 +504,10 @@ pub fn run(writer: &mut PadWriter, cfg: &SinkConfig, game_pid: Option<u32>) -> s
                 hap = [0u8; 64];
             }
             let Some(n) = encoder.encode(&pcm, &mut opus_frame) else {
-                return Err(std::io::Error::new(std::io::ErrorKind::Other, "opus encode failed"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "opus encode failed",
+                ));
             };
             if n != frame_bytes {
                 return Err(std::io::Error::new(
@@ -577,7 +604,9 @@ mod tests {
         let h = hap_from_window(&w, 1.0);
         assert!(h.iter().all(|&v| (v as i8).abs() == 64));
         // alternating sign -> averages near zero
-        let w: Vec<f32> = (0..512).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let w: Vec<f32> = (0..512)
+            .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
         let h = hap_from_window(&w, 1.0);
         assert!(h.iter().all(|&v| (v as i8).abs() <= 1));
         // gain scales and clamps

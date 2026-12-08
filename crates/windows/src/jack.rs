@@ -76,7 +76,11 @@ pub struct JackLatch {
 
 impl Default for JackLatch {
     fn default() -> Self {
-        Self { int: 0, latched: false, last_high: None }
+        Self {
+            int: 0,
+            latched: false,
+            last_high: None,
+        }
     }
 }
 
@@ -149,7 +153,11 @@ pub fn usb_reassert_report(jack: bool) -> [u8; 48] {
     r[0] = 0x02;
     let s = &mut r[1..48];
     s[0] = 0x80; // audio-ctl enable only (path authority)
-    s[7] = if jack { PATH_JACK | 0x09 } else { PATH_SPEAKER | 0x09 };
+    s[7] = if jack {
+        PATH_JACK | 0x09
+    } else {
+        PATH_SPEAKER | 0x09
+    };
     r
 }
 
@@ -160,8 +168,7 @@ pub fn sticky_path(report: &mut [u8], jack: bool) -> bool {
     if report.first() != Some(&0x02) || report.len() < 9 {
         return false;
     }
-    let want = (report[8] & !PATH_MASK)
-        | if jack { PATH_JACK } else { PATH_SPEAKER };
+    let want = (report[8] & !PATH_MASK) | if jack { PATH_JACK } else { PATH_SPEAKER };
     if report[8] == want {
         return false;
     }
@@ -171,7 +178,12 @@ pub fn sticky_path(report: &mut [u8], jack: bool) -> bool {
 
 /// Feed a latch from a raw report (input frames only — echo frames carry
 /// garbage in the status bytes).
-pub fn feed_report(latch: &mut JackLatch, report: &[u8], shape: Shape, now: Instant) -> Option<bool> {
+pub fn feed_report(
+    latch: &mut JackLatch,
+    report: &[u8],
+    shape: Shape,
+    now: Instant,
+) -> Option<bool> {
     if !buttons::is_input_frame(report, shape) {
         return None;
     }

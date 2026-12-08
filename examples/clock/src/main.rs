@@ -73,7 +73,8 @@ fn send_line(line: &str) -> Result<(), String> {
     let mut s = std::os::unix::net::UnixStream::connect(sock_path())
         .map_err(|e| format!("connect: {e}"))?;
     let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(300)));
-    s.write_all(format!("{line}\n").as_bytes()).map_err(|e| format!("write: {e}"))
+    s.write_all(format!("{line}\n").as_bytes())
+        .map_err(|e| format!("write: {e}"))
 }
 
 /// Toggle: a live instance dies, otherwise a detached one is summoned.
@@ -194,8 +195,7 @@ fn clock_toml_path() -> std::path::PathBuf {
 impl ClockCfg {
     fn load() -> Self {
         let text = std::fs::read_to_string(clock_toml_path()).unwrap_or_default();
-        let sec: ClockSection =
-            toml::from_str(&text).unwrap_or_default();
+        let sec: ClockSection = toml::from_str(&text).unwrap_or_default();
         let fmt = sec.to_fmt();
 
         #[derive(serde::Deserialize, Default)]
@@ -211,7 +211,11 @@ impl ClockCfg {
 
         Self {
             fmt,
-            color: extra.color.as_deref().and_then(parse_hex).unwrap_or(rgba(0xFFFF_FFFF)),
+            color: extra
+                .color
+                .as_deref()
+                .and_then(parse_hex)
+                .unwrap_or(rgba(0xFFFF_FFFF)),
             font: extra.font.filter(|f| !f.trim().is_empty()),
             size_frac: extra.size.unwrap_or(0.28).clamp(0.05, 0.60),
             weight: FontWeight(extra.weight.unwrap_or(400.0).clamp(100.0, 900.0)),
@@ -333,10 +337,7 @@ impl Render for ClockView {
             .text_color(self.cfg.color)
             .child(self.text.clone());
         if self.cfg.tabular {
-            el = el.font_features(FontFeatures(std::sync::Arc::new(vec![(
-                "tnum".into(),
-                1,
-            )])));
+            el = el.font_features(FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])));
         }
         if let Some(f) = &self.family {
             el = el.font_family(f.clone());
@@ -370,7 +371,11 @@ fn show() {
                 namespace: APP.into(),
                 // Overlay sits above fullscreen games on desktop
                 // compositors; Top is the gamescope-safe layer.
-                layer: if in_gamescope() { Layer::Top } else { Layer::Overlay },
+                layer: if in_gamescope() {
+                    Layer::Top
+                } else {
+                    Layer::Overlay
+                },
                 // Passive screensaver: never take the keyboard, never
                 // catch the pointer — the toggle verbs are the only exit.
                 keyboard_interactivity: KeyboardInteractivity::None,

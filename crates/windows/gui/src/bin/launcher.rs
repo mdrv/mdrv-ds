@@ -38,11 +38,11 @@ fn main() -> impl std::process::Termination {
             .open(p)
             .ok()
     }) {
-        Some(file) => env_logger::Builder::from_env(
-            env_logger::Env::default().default_filter_or("debug"),
-        )
-        .target(env_logger::Target::Pipe(Box::new(file)))
-        .init(),
+        Some(file) => {
+            env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("debug"))
+                .target(env_logger::Target::Pipe(Box::new(file)))
+                .init()
+        }
         None => env_logger::init(),
     }
     // What the app declares it may reach, built from the user's own
@@ -55,10 +55,17 @@ fn main() -> impl std::process::Termination {
     windows.overlay = true;
     caps.windows = Some(windows);
     caps.application = true;
-    let mut roots: Vec<String> = vec![mdrv_ds_gui::background::cache_dir().to_string_lossy().into_owned()];
+    let mut roots: Vec<String> = vec![
+        mdrv_ds_gui::background::cache_dir()
+            .to_string_lossy()
+            .into_owned(),
+    ];
     for game in mdrv_ds_gui::launcher::load_games() {
         for source in [&game.cover, &game.background] {
-            if let Some(dir) = source.as_deref().and_then(|c| std::path::Path::new(c).parent()) {
+            if let Some(dir) = source
+                .as_deref()
+                .and_then(|c| std::path::Path::new(c).parent())
+            {
                 let dir = dir.to_string_lossy().into_owned();
                 if !roots.contains(&dir) {
                     roots.push(dir);
@@ -86,4 +93,6 @@ fn main() -> impl std::process::Termination {
 }
 
 #[cfg(not(target_os = "windows"))]
-compile_error!("mdrv-ds-launcher is Windows-only for now (the Linux port adds nsh-platform-linux).");
+compile_error!(
+    "mdrv-ds-launcher is Windows-only for now (the Linux port adds nsh-platform-linux)."
+);

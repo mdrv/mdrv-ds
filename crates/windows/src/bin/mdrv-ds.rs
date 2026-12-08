@@ -586,7 +586,8 @@ fn launcher_exe(cfg: &config::Settings) -> std::path::PathBuf {
     installed
 }
 
-fn mouse_state_path() -> PathBuf {    let base = std::env::var("LOCALAPPDATA")
+fn mouse_state_path() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
         .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into());
     Path::new(&base).join("mdrv-ds").join("mouse-mode")
 }
@@ -844,7 +845,9 @@ fn run_action(action: &chords::Action, cfg_path: &std::path::Path) {
             std::thread::spawn(move || {
                 let exe = launcher_exe(&mdrv_ds::config::Settings::load_or_default(&cfg_path));
                 match Command::new(&exe).spawn() {
-                    Ok(_) => mdrv_ds::logln(&format!("[daemon] launcher started: {}", exe.display())),
+                    Ok(_) => {
+                        mdrv_ds::logln(&format!("[daemon] launcher started: {}", exe.display()))
+                    }
                     Err(e) => mdrv_ds::logln(&format!(
                         "[daemon] launcher FAILED ({}): {e}",
                         exe.display()
@@ -864,12 +867,14 @@ fn run_action(action: &chords::Action, cfg_path: &std::path::Path) {
 /// "overlay"/"capture" onto its shortcut path). Side thread: a connect
 /// attempt can block briefly while DanteTL is starting.
 fn dantetl_command(command: &'static str) {
-    std::thread::spawn(move || match mdrv_ds::ipc::send_command("dantetl-commands", command) {
-        Ok(()) => mdrv_ds::logln(&format!("[daemon] dantetl: {command}")),
-        Err(code) => mdrv_ds::logln(&format!(
-            "[daemon] dantetl unreachable for '{command}' (win32 error {code})"
-        )),
-    });
+    std::thread::spawn(
+        move || match mdrv_ds::ipc::send_command("dantetl-commands", command) {
+            Ok(()) => mdrv_ds::logln(&format!("[daemon] dantetl: {command}")),
+            Err(code) => mdrv_ds::logln(&format!(
+                "[daemon] dantetl unreachable for '{command}' (win32 error {code})"
+            )),
+        },
+    );
 }
 
 /// Master-volume step on a side thread (WASAPI COM calls take a few ms

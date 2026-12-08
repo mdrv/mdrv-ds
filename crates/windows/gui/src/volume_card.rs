@@ -9,8 +9,8 @@
 
 #![allow(non_snake_case)]
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 // ------------------------------------------------------------- constants
@@ -64,7 +64,11 @@ fn render_icon(svg: &str, px: u32) -> Option<(Vec<u8>, u32)> {
     let tree = resvg::usvg::Tree::from_str(svg, &opt).ok()?;
     let mut pixmap = tiny_skia::Pixmap::new(px, px)?;
     let s = px as f32 / 21.0;
-    resvg::render(&tree, tiny_skia::Transform::from_scale(s, s), &mut pixmap.as_mut());
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(s, s),
+        &mut pixmap.as_mut(),
+    );
     Some((pixmap.data().to_vec(), px))
 }
 
@@ -73,7 +77,12 @@ fn render_icon(svg: &str, px: u32) -> Option<(Vec<u8>, u32)> {
 fn composite_over_plate(data: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; data.len()];
     for (i, chunk) in data.chunks_exact(4).enumerate() {
-        let (r, g, b, a) = (chunk[0] as u32, chunk[1] as u32, chunk[2] as u32, chunk[3] as u32);
+        let (r, g, b, a) = (
+            chunk[0] as u32,
+            chunk[1] as u32,
+            chunk[2] as u32,
+            chunk[3] as u32,
+        );
         let inv = 255 - a;
         out[i * 4] = (b + 31 * inv / 255) as u8;
         out[i * 4 + 1] = (g + 26 * inv / 255) as u8;
@@ -154,9 +163,18 @@ struct BITMAPINFO {
 unsafe extern "system" {
     fn RegisterClassW(w: *const WNDCLASSW) -> u16;
     fn CreateWindowExW(
-        ex: u32, class: *const u16, title: *const u16, style: u32,
-        x: i32, y: i32, w: i32, h: i32,
-        parent: isize, menu: isize, inst: isize, param: isize,
+        ex: u32,
+        class: *const u16,
+        title: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: isize,
+        menu: isize,
+        inst: isize,
+        param: isize,
     ) -> isize;
     fn DefWindowProcW(h: isize, msg: u32, w: usize, l: isize) -> isize;
     fn ShowWindow(h: isize, cmd: i32) -> i32;
@@ -180,9 +198,19 @@ unsafe extern "system" {
     fn CreatePen(style: i32, width: i32, c: u32) -> isize;
     fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> isize;
     fn CreateFontW(
-        h: i32, w: i32, esc: i32, orient: i32, weight: i32,
-        italic: u32, underline: u32, strike: u32,
-        charset: u32, out_prec: u32, clip_prec: u32, quality: u32, pitch: u32,
+        h: i32,
+        w: i32,
+        esc: i32,
+        orient: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strike: u32,
+        charset: u32,
+        out_prec: u32,
+        clip_prec: u32,
+        quality: u32,
+        pitch: u32,
         face: *const u16,
     ) -> isize;
     fn SelectObject(h: isize, o: isize) -> isize;
@@ -193,8 +221,25 @@ unsafe extern "system" {
     fn DrawTextW(h: isize, s: *const u16, n: i32, r: *mut RECT, f: u32) -> i32;
     fn CreateCompatibleDC(h: isize) -> isize;
     fn DeleteDC(h: isize) -> i32;
-    fn CreateDIBSection(h: isize, bmi: *const BITMAPINFO, usage: u32, bits: *mut *mut u8, section: isize, offset: u32) -> isize;
-    fn BitBlt(dst: isize, dx: i32, dy: i32, w: i32, hh: i32, src: isize, sx: i32, sy: i32, rop: u32) -> i32;
+    fn CreateDIBSection(
+        h: isize,
+        bmi: *const BITMAPINFO,
+        usage: u32,
+        bits: *mut *mut u8,
+        section: isize,
+        offset: u32,
+    ) -> isize;
+    fn BitBlt(
+        dst: isize,
+        dx: i32,
+        dy: i32,
+        w: i32,
+        hh: i32,
+        src: isize,
+        sx: i32,
+        sy: i32,
+        rop: u32,
+    ) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -247,116 +292,149 @@ unsafe extern "system" fn wndproc(h: isize, msg: u32, w: usize, l: isize) -> isi
 
 unsafe fn paint(h: isize) {
     unsafe {
-    let mut ps = PAINTSTRUCT {
-        hdc: 0,
-        f_erase: 0,
-        rc: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-        f_restore: 0,
-        f_inc_update: 0,
-        _reserved: [0; 64],
-    };
-    let hdc = BeginPaint(h, &mut ps);
-    if hdc == 0 {
-        return;
-    }
-    CARD.with(|c| {
-        let guard = c.borrow();
-        let Some(card) = guard.as_ref() else { return };
-        let (w, hh, r, s) = (card.w, card.h, card.r, card.scale);
-        let bg = CreateSolidBrush(rgb(26, 26, 31));
-        let pen = CreatePen(PS_SOLID, 1, rgb(62, 62, 72));
-        let old_brush = SelectObject(hdc, bg);
-        let old_pen = SelectObject(hdc, pen);
-        RoundRect(hdc, 0, 0, w + 1, hh + 1, r * 2, r * 2);
-        SelectObject(hdc, old_brush);
-        SelectObject(hdc, old_pen);
-        DeleteObject(bg);
-        DeleteObject(pen);
-
-        // Icon: opaque BGRA block composited over the exact plate
-        // color, blitted through a memory DIB.
-        let px = card.icon_px;
-        let mut bits: *mut u8 = std::ptr::null_mut();
-        let bmi = BITMAPINFO {
-            header: BITMAPINFOHEADER {
-                bi_size: 40,
-                bi_width: px,
-                bi_height: -px, // top-down
-                bi_planes: 1,
-                bi_bit_count: 32,
-                bi_compression: 0, // BI_RGB
-                bi_size_image: 0,
-                bi_x_pels: 0,
-                bi_y_pels: 0,
-                bi_clr_used: 0,
-                bi_clr_important: 0,
+        let mut ps = PAINTSTRUCT {
+            hdc: 0,
+            f_erase: 0,
+            rc: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
             },
-            colors: [0],
+            f_restore: 0,
+            f_inc_update: 0,
+            _reserved: [0; 64],
         };
-        let mem = CreateCompatibleDC(hdc);
-        let dib = CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &mut bits, 0, 0);
-        if mem != 0 && dib != 0 && !bits.is_null() {
-            std::ptr::copy_nonoverlapping(card.icon.as_ptr(), bits, card.icon.len());
-            let old = SelectObject(mem, dib);
-            let ix = 14 * s;
-            let iy = (hh - px) / 2;
-            BitBlt(hdc, ix, iy, px, px, mem, 0, 0, SRCCOPY);
-            SelectObject(mem, old);
+        let hdc = BeginPaint(h, &mut ps);
+        if hdc == 0 {
+            return;
         }
-        if dib != 0 {
-            DeleteObject(dib);
-        }
-        if mem != 0 {
-            DeleteDC(mem);
-        }
+        CARD.with(|c| {
+            let guard = c.borrow();
+            let Some(card) = guard.as_ref() else { return };
+            let (w, hh, r, s) = (card.w, card.h, card.r, card.scale);
+            let bg = CreateSolidBrush(rgb(26, 26, 31));
+            let pen = CreatePen(PS_SOLID, 1, rgb(62, 62, 72));
+            let old_brush = SelectObject(hdc, bg);
+            let old_pen = SelectObject(hdc, pen);
+            RoundRect(hdc, 0, 0, w + 1, hh + 1, r * 2, r * 2);
+            SelectObject(hdc, old_brush);
+            SelectObject(hdc, old_pen);
+            DeleteObject(bg);
+            DeleteObject(pen);
 
-        let bold = CreateFontW(
-            -(17 * s), 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-            CLEARTYPE_QUALITY, 0,
-            wide("Segoe UI").as_ptr(),
-        );
-        let plain = CreateFontW(
-            -(11 * s), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-            CLEARTYPE_QUALITY, 0,
-            wide("Segoe UI").as_ptr(),
-        );
-        SetBkMode(hdc, TRANSPARENT_BK);
+            // Icon: opaque BGRA block composited over the exact plate
+            // color, blitted through a memory DIB.
+            let px = card.icon_px;
+            let mut bits: *mut u8 = std::ptr::null_mut();
+            let bmi = BITMAPINFO {
+                header: BITMAPINFOHEADER {
+                    bi_size: 40,
+                    bi_width: px,
+                    bi_height: -px, // top-down
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: 0, // BI_RGB
+                    bi_size_image: 0,
+                    bi_x_pels: 0,
+                    bi_y_pels: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                colors: [0],
+            };
+            let mem = CreateCompatibleDC(hdc);
+            let dib = CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &mut bits, 0, 0);
+            if mem != 0 && dib != 0 && !bits.is_null() {
+                std::ptr::copy_nonoverlapping(card.icon.as_ptr(), bits, card.icon.len());
+                let old = SelectObject(mem, dib);
+                let ix = 14 * s;
+                let iy = (hh - px) / 2;
+                BitBlt(hdc, ix, iy, px, px, mem, 0, 0, SRCCOPY);
+                SelectObject(mem, old);
+            }
+            if dib != 0 {
+                DeleteObject(dib);
+            }
+            if mem != 0 {
+                DeleteDC(mem);
+            }
 
-        SetTextColor(hdc, rgb(235, 235, 240));
-        SelectObject(hdc, bold);
-        let pct_txt = wide(&format!("{}%", card.pct));
-        let tx = 14 * s + px + 10 * s;
-        let mut pr = RECT {
-            left: tx,
-            top: if card.muted { 6 * s } else { 0 },
-            right: w - 10 * s,
-            bottom: if card.muted { hh - 16 * s } else { hh },
-        };
-        DrawTextW(
-            hdc, pct_txt.as_ptr(), -1, &mut pr,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
+            let bold = CreateFontW(
+                -(17 * s),
+                0,
+                0,
+                0,
+                600,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                0,
+                0,
+                CLEARTYPE_QUALITY,
+                0,
+                wide("Segoe UI").as_ptr(),
+            );
+            let plain = CreateFontW(
+                -(11 * s),
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                0,
+                0,
+                CLEARTYPE_QUALITY,
+                0,
+                wide("Segoe UI").as_ptr(),
+            );
+            SetBkMode(hdc, TRANSPARENT_BK);
 
-        if card.muted {
-            SetTextColor(hdc, rgb(235, 95, 95));
-            SelectObject(hdc, plain);
-            let mtxt = wide("Muted");
-            let mut mr = RECT {
+            SetTextColor(hdc, rgb(235, 235, 240));
+            SelectObject(hdc, bold);
+            let pct_txt = wide(&format!("{}%", card.pct));
+            let tx = 14 * s + px + 10 * s;
+            let mut pr = RECT {
                 left: tx,
-                top: hh - 18 * s,
+                top: if card.muted { 6 * s } else { 0 },
                 right: w - 10 * s,
-                bottom: hh - 2 * s,
+                bottom: if card.muted { hh - 16 * s } else { hh },
             };
             DrawTextW(
-                hdc, mtxt.as_ptr(), -1, &mut mr,
-                DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
+                hdc,
+                pct_txt.as_ptr(),
+                -1,
+                &mut pr,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
-        }
 
-        DeleteObject(bold);
-        DeleteObject(plain);
-    });
-    EndPaint(h, &ps);
+            if card.muted {
+                SetTextColor(hdc, rgb(235, 95, 95));
+                SelectObject(hdc, plain);
+                let mtxt = wide("Muted");
+                let mut mr = RECT {
+                    left: tx,
+                    top: hh - 18 * s,
+                    right: w - 10 * s,
+                    bottom: hh - 2 * s,
+                };
+                DrawTextW(
+                    hdc,
+                    mtxt.as_ptr(),
+                    -1,
+                    &mut mr,
+                    DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+
+            DeleteObject(bold);
+            DeleteObject(plain);
+        });
+        EndPaint(h, &ps);
     }
 }
 
@@ -462,18 +540,31 @@ fn worker() {
                     let (x, y) = place(w, h, &cur_pos, 24 * scale);
                     let class = wide("mdrvDsVolume");
                     hwnd = CreateWindowExW(
-                        WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW
-                            | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+                        WS_EX_TOPMOST
+                            | WS_EX_TRANSPARENT
+                            | WS_EX_TOOLWINDOW
+                            | WS_EX_LAYERED
+                            | WS_EX_NOACTIVATE,
                         class.as_ptr(),
                         std::ptr::null(),
                         WS_POPUP,
-                        x, y, w, h,
-                        0, 0, GetModuleHandleW(std::ptr::null()), 0,
+                        x,
+                        y,
+                        w,
+                        h,
+                        0,
+                        0,
+                        GetModuleHandleW(std::ptr::null()),
+                        0,
                     );
                     if hwnd == 0 {
                         return;
                     }
-                    SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2), 1);
+                    SetWindowRgn(
+                        hwnd,
+                        CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2),
+                        1,
+                    );
                     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 }
                 InvalidateRect(hwnd, 0, 1);
@@ -483,7 +574,13 @@ fn worker() {
 
             // Pump messages so WM_PAINT lands.
             let mut msg = MSG {
-                hwnd: 0, message: 0, wParam: 0, lParam: 0, time: 0, pt_x: 0, pt_y: 0,
+                hwnd: 0,
+                message: 0,
+                wParam: 0,
+                lParam: 0,
+                time: 0,
+                pt_x: 0,
+                pt_y: 0,
             };
             while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
                 TranslateMessage(&msg);

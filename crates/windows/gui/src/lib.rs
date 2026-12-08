@@ -345,8 +345,7 @@ fn restart_daemon() -> Result<(), String> {
         .filter(|p| p.exists());
     let Some(exe) = exe else {
         return Err(
-            "mdrv-ds-daemon.exe not found next to the GUI or in %LOCALAPPDATA%\\mdrv-ds"
-                .to_owned(),
+            "mdrv-ds-daemon.exe not found next to the GUI or in %LOCALAPPDATA%\\mdrv-ds".to_owned(),
         );
     };
     let _ = std::process::Command::new("taskkill")
@@ -427,7 +426,12 @@ fn toast_set_and_reload(key: &str, value: Option<&str>, cmds: &CmdQ) -> String {
 fn read_chords_threshold(src: &str) -> String {
     src.parse::<DocumentMut>()
         .ok()
-        .and_then(|d| d.get("chords")?.get("trigger_threshold")?.as_str().map(String::from))
+        .and_then(|d| {
+            d.get("chords")?
+                .get("trigger_threshold")?
+                .as_str()
+                .map(String::from)
+        })
         .unwrap_or_else(|| "25".into())
 }
 
@@ -579,8 +583,8 @@ fn pipe_loop(cell: CellRef, cmds: CmdQ) {
                             // way. Opacity + position come from the
                             // config's [capture] section, read per shot
                             // so edits apply to the very next shot.
-                            let cfg_src = config_path()
-                                .and_then(|p| std::fs::read_to_string(p).ok());
+                            let cfg_src =
+                                config_path().and_then(|p| std::fs::read_to_string(p).ok());
                             let pct = cfg_src
                                 .as_deref()
                                 .map(read_capture_toast_opacity)
@@ -1377,36 +1381,39 @@ fn status_tab(
                 knob_row(
                     "PS button",
                     {
-                        let m = read_ps_mode(&std::fs::read_to_string(
-                            config_path().unwrap_or_default(),
-                        )
-                        .unwrap_or_default());
+                        let m = read_ps_mode(
+                            &std::fs::read_to_string(config_path().unwrap_or_default())
+                                .unwrap_or_default(),
+                        );
                         move || m.clone()
                     },
                     chips([
                         fix_chip("pass", "ps", "mode", "'pass'", cmds.clone(), cell.clone()),
-                        fix_chip("swallow", "ps", "mode", "'swallow'", cmds.clone(), cell.clone()),
+                        fix_chip(
+                            "swallow",
+                            "ps",
+                            "mode",
+                            "'swallow'",
+                            cmds.clone(),
+                            cell.clone(),
+                        ),
                     ]),
                 )
                 .into_element(),
-                knob_row(
-                    "Daemon",
-                    move || "background process".to_owned(),
-                    {
-                        let r_cell = cell.clone();
-                        chip("Restart", move || {
-                            r_cell.lock().unwrap().cfg_msg = "daemon: restarting...".to_owned();
-                            let t_cell = r_cell.clone();
-                            std::thread::spawn(move || {
-                                let msg = match restart_daemon() {
-                                    Ok(()) => "daemon: restarted (reconnecting...)".to_owned(),
-                                    Err(e) => format!("daemon restart FAILED: {e}"),
-                                };
-                                t_cell.lock().unwrap().cfg_msg = msg;
-                            });
-                        })
-                    },
-                )
+                knob_row("Daemon", move || "background process".to_owned(), {
+                    let r_cell = cell.clone();
+                    chip("Restart", move || {
+                        r_cell.lock().unwrap().cfg_msg = "daemon: restarting...".to_owned();
+                        let t_cell = r_cell.clone();
+                        std::thread::spawn(move || {
+                            let msg = match restart_daemon() {
+                                Ok(()) => "daemon: restarted (reconnecting...)".to_owned(),
+                                Err(e) => format!("daemon restart FAILED: {e}"),
+                            };
+                            t_cell.lock().unwrap().cfg_msg = msg;
+                        });
+                    })
+                })
                 .into_element(),
                 knob_row(
                     "Config file",
@@ -1439,7 +1446,7 @@ fn status_tab(
                     text(
                         "Restart-only: forward, forward_device, buffer_ms, bitrate,\n\
                          haptics start-up, no_mic, touch settings. Chords are live.\n\
-                         PS mode applies the next time a game loads the shim."
+                         PS mode applies the next time a game loads the shim.",
                     )
                     .text_size(px(12.0))
                     .text_color(move || theme().muted_foreground),
@@ -1633,74 +1640,82 @@ fn chords_tab(
                     .border_1()
                     .border_color(move || card_border())
                     .bg(move || card_bg())
-                    .child(text("hold-repeat: @delay/repeat (ms); empty = off").text_size(px(11.0)).text_color(move || theme().muted_foreground))
                     .child(
-                        chips([
-                            num_input(
-                                {
-                                    let a = adv2.clone();
-                                    move || a.get()[i].1.clone()
-                                },
-                                {
-                                    let a = adv3.clone();
-                                    move |val: &str| a.update(|s| s[i].1 = val.to_owned())
-                                },
-                                "delay ms",
-                            )
-                            .into_element(),
-                            num_input(
-                                {
-                                    let a = adv4.clone();
-                                    move || a.get()[i].2.clone()
-                                },
-                                {
-                                    let a = adv5.clone();
-                                    move |val: &str| a.update(|s| s[i].2 = val.to_owned())
-                                },
-                                "repeat ms",
-                            )
-                            .into_element(),
-                            chip("Apply", move || {
-                                let (d, r) = {
-                                    let s = adv6.get();
-                                    (s[i].1.trim().to_owned(), s[i].2.trim().to_owned())
-                                };
-                                let msg = if d.is_empty() && r.is_empty() {
-                                    "repeat: cleared (re-Set the action to drop @)".to_owned()
-                                } else if d.parse::<u32>().map(|v| (1..=60000).contains(&v)) != Ok(true)
-                                    || r.parse::<u32>().map(|v| (1..=60000).contains(&v)) != Ok(true)
-                                {
-                                    "repeat: need delay/repeat ms in 1-60000".to_owned()
-                                } else {
-                                    let cur = chords_apply
-                                        .get()
-                                        .iter()
-                                        .find(|(k, _)| k == btn)
-                                        .map(|(_, a)| a.clone())
-                                        .unwrap_or_default();
-                                    let base = cur
-                                        .split_once('@')
-                                        .map(|(b, _)| b.to_owned())
-                                        .unwrap_or(cur);
-                                    if base.is_empty() || base == "unbound" {
-                                        "repeat: bind an action first".to_owned()
-                                    } else {
-                                        chord_set_and_reload(
-                                            btn,
-                                            Some(&format!("{base}@{d}/{r}")),
-                                            &cmds_adv2,
-                                        )
-                                    }
-                                };
-                                cell_adv2.lock().unwrap().cfg_msg = msg;
-                            })
-                            .into_element(),
-                        ]),
+                        text("hold-repeat: @delay/repeat (ms); empty = off")
+                            .text_size(px(11.0))
+                            .text_color(move || theme().muted_foreground),
                     )
+                    .child(chips([
+                        num_input(
+                            {
+                                let a = adv2.clone();
+                                move || a.get()[i].1.clone()
+                            },
+                            {
+                                let a = adv3.clone();
+                                move |val: &str| a.update(|s| s[i].1 = val.to_owned())
+                            },
+                            "delay ms",
+                        )
+                        .into_element(),
+                        num_input(
+                            {
+                                let a = adv4.clone();
+                                move || a.get()[i].2.clone()
+                            },
+                            {
+                                let a = adv5.clone();
+                                move |val: &str| a.update(|s| s[i].2 = val.to_owned())
+                            },
+                            "repeat ms",
+                        )
+                        .into_element(),
+                        chip("Apply", move || {
+                            let (d, r) = {
+                                let s = adv6.get();
+                                (s[i].1.trim().to_owned(), s[i].2.trim().to_owned())
+                            };
+                            let msg = if d.is_empty() && r.is_empty() {
+                                "repeat: cleared (re-Set the action to drop @)".to_owned()
+                            } else if d.parse::<u32>().map(|v| (1..=60000).contains(&v)) != Ok(true)
+                                || r.parse::<u32>().map(|v| (1..=60000).contains(&v)) != Ok(true)
+                            {
+                                "repeat: need delay/repeat ms in 1-60000".to_owned()
+                            } else {
+                                let cur = chords_apply
+                                    .get()
+                                    .iter()
+                                    .find(|(k, _)| k == btn)
+                                    .map(|(_, a)| a.clone())
+                                    .unwrap_or_default();
+                                let base = cur
+                                    .split_once('@')
+                                    .map(|(b, _)| b.to_owned())
+                                    .unwrap_or(cur);
+                                if base.is_empty() || base == "unbound" {
+                                    "repeat: bind an action first".to_owned()
+                                } else {
+                                    chord_set_and_reload(
+                                        btn,
+                                        Some(&format!("{base}@{d}/{r}")),
+                                        &cmds_adv2,
+                                    )
+                                }
+                            };
+                            cell_adv2.lock().unwrap().cfg_msg = msg;
+                        })
+                        .into_element(),
+                    ]))
                     .into_element()
             },
         ));
-        rows.push(view().flex_col().gap(px(4.0)).children(cells).into_element());
+        rows.push(
+            view()
+                .flex_col()
+                .gap(px(4.0))
+                .children(cells)
+                .into_element(),
+        );
     }
     card("Chords \u{b7} hold PS + button", rows)
 }
@@ -1783,11 +1798,7 @@ fn appearance_tab(cell: CellRef, cmds: CmdQ) -> impl IntoElement {
             "shot toast position",
             move || {
                 let d = p_val.get()[1].clone();
-                if d.is_empty() {
-                    cur_pos.clone()
-                } else {
-                    d
-                }
+                if d.is_empty() { cur_pos.clone() } else { d }
             },
             chips([
                 num_input(
@@ -1843,7 +1854,10 @@ fn log_tab(logtail: Signal<String>) -> impl IntoElement {
                     },
                 )
                 .into_element(),
-                chip("Copy", move || { nsh_core::element::set_clipboard_text(copy.get()); }).into_element(),
+                chip("Copy", move || {
+                    nsh_core::element::set_clipboard_text(copy.get());
+                })
+                .into_element(),
                 chip("Save", move || {
                     saved.set(match log_dump_path() {
                         Some(p) => match std::fs::write(&p, save.get()) {

@@ -18,14 +18,16 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
-use nsh_base::theme;
 use crate::background::Backgrounds;
 use crate::{icon_svg, svg_data_uri};
+use nsh_base::theme;
 use nsh_core::desktop::{
     WindowAnchor, WindowAttributes, WindowFrame, WindowFrameStyle, WindowKind,
 };
 use nsh_core::element::ImageSrc;
-use nsh_core::element::desktop::{current_window, displays, quit, set_tray, tray, window, MenuItem};
+use nsh_core::element::desktop::{
+    MenuItem, current_window, displays, quit, set_tray, tray, window,
+};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 
@@ -119,7 +121,8 @@ pub fn hold_single_instance() {}
 
 /// Reads `games.toml`; an unreadable or invalid file is an empty list
 /// (the launcher still opens and says so).
-pub fn load_games() -> Vec<Game> {    let Some(path) = games_path() else {
+pub fn load_games() -> Vec<Game> {
+    let Some(path) = games_path() else {
         log::warn!("launcher: no games.toml location known");
         return Vec::new();
     };
@@ -185,15 +188,11 @@ fn load_bg_fade_ms() -> u32 {
 
 fn command_for(game: &Game) -> std::process::Command {
     let mut cmd = std::process::Command::new(&game.exe);
-    let dir: Option<PathBuf> = game
-        .dir
-        .as_deref()
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::path::Path::new(&game.exe)
-                .parent()
-                .map(|p| p.to_path_buf())
-        });
+    let dir: Option<PathBuf> = game.dir.as_deref().map(PathBuf::from).or_else(|| {
+        std::path::Path::new(&game.exe)
+            .parent()
+            .map(|p| p.to_path_buf())
+    });
     if let Some(dir) = dir {
         cmd.current_dir(dir);
     }
@@ -295,9 +294,15 @@ mod tests {
             background: None,
         };
         let cmd = command_for(&g);
-        assert_eq!(cmd.get_current_dir(), Some(std::path::Path::new(r"D:\Games\T")));
+        assert_eq!(
+            cmd.get_current_dir(),
+            Some(std::path::Path::new(r"D:\Games\T"))
+        );
         // get_args(): program + the two split args
-        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
         assert_eq!(args, ["-full", "-windowed"]);
     }
 }
@@ -509,13 +514,13 @@ pub fn Launcher() -> impl IntoElement {
             // started from the root (it retries while the window comes
             // up) — nothing to do here.
             fullscreen(
-            games.clone(),
-            selected.clone(),
-            back_bg.clone(),
-            front_bg.clone(),
-            front_dim,
-            back_dim,
-        )
+                games.clone(),
+                selected.clone(),
+                back_bg.clone(),
+                front_bg.clone(),
+                front_dim,
+                back_dim,
+            )
         })
 }
 
@@ -788,7 +793,10 @@ fn tile(game: &Game, selected: bool) -> impl IntoElement + use<> {
                 .border_color(move || theme().foreground)
                 .border(if selected { px(2.0) } else { px(0.0) })
                 .child(match game.cover.clone() {
-                    Some(cover) => image(cover).size_full().object_fit(ResizeMode::Cover).into_element(),
+                    Some(cover) => image(cover)
+                        .size_full()
+                        .object_fit(ResizeMode::Cover)
+                        .into_element(),
                     None => view()
                         .size_full()
                         .items_center()

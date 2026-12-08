@@ -72,3 +72,8 @@ nsh-engine = { git = "https://github.com/mdrv/nsh", branch = "main" }
 nsh-macros = { git = "https://github.com/mdrv/nsh", branch = "main" }
 nsh-platform-linux = { git = "https://github.com/mdrv/nsh", branch = "main" }
 nsh-platform-windows = { git = "https://github.com/mdrv/nsh", branch = "main" }
+
+# The GUI's bins ride the same archive as the daemon's (binstall).
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/mdrv-ds-windows-x86_64.zip"
+bin-dir = "mdrv-ds-{ version }/{ bin }{ binary-ext }"
