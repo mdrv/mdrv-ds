@@ -626,14 +626,23 @@ fn fullscreen(
                         .justify_center()
                         .gap(px(26.0))
                         .max_w(px(1560.0))
-                        .children(games_list.iter().enumerate().map(|(index, game)| {
-                            tile(
-                                game,
-                                index,
-                                selected.clone(),
-                                std::path::Path::new(&game.exe).exists(),
-                            )
-                        })),
+                        .child(each(
+                            selected.into_reactive().map(move |sel| {
+                                games_list
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(index, game)| Entry {
+                                        game: game.clone(),
+                                        selected: index == sel,
+                                    })
+                                    .collect::<Vec<_>>()
+                            }),
+                            |entry| entry.game.title.clone(),
+                            |entry, _| {
+                                let entry = entry.get();
+                                tile(&entry.game, entry.selected)
+                            },
+                        )),
                 )
                 .child(
                     text(hint)
@@ -643,41 +652,38 @@ fn fullscreen(
         )
 }
 
+/// One shelf slot: the game plus whether it holds the highlight. `each`
+/// diffs on this, so moving the highlight rebuilds exactly the two
+/// affected tiles and re-applies their static filters.
+#[derive(Clone, PartialEq)]
+struct Entry {
+    game: Game,
+    selected: bool,
+}
+
 /// One cover: the image (or the title as a placeholder) with the title
-/// under it, at the standard 2:3 tall game-cover ratio. Unselected
-/// covers sit back; an uninstalled game dims further but stays
-/// navigable (old games.toml's dimmed-card design). The selection reads
-/// the signal reactively: the highlight moves without rebuilding the
-/// shelf (window content is made once per open).
-fn tile(
-    game: &Game,
-    index: usize,
-    selected: Signal<usize>,
-    installed: bool,
-) -> impl IntoElement + use<> {
-    let is_selected = move || index == selected.get();
+/// under it, at the standard 2:3 tall game-cover ratio. The shelf sits
+/// on the highlighted game's art, so tiles stay opaque; unselected ones
+/// step back with saturation/brightness filters instead of opacity (a
+/// translucent tile lets the art bleed through). Filters are build-time
+/// state, which is why the shelf rows are `each()`ed on the flag.
+fn tile(game: &Game, selected: bool) -> impl IntoElement + use<> {
     view()
         .flex_col()
         .items_center()
         .gap(px(8.0))
-        .opacity({
-            let is_selected = is_selected.clone();
-            move || match (is_selected(), installed) {
-                (true, true) => 1.0,
-                (true, false) => 0.55,
-                (false, _) => 0.3,
-            }
-        })
+        .saturate(if selected { 1.0 } else { 0.5 })
+        .brightness(if selected { 1.0 } else { 0.5 })
         .child(
             view()
                 .w(px(300.0))
                 .h(px(450.0))
                 .rounded(px(14.0))
+                // The cover image clips to the rounded box instead of
+                // poking square corners past it.
+                .overflow_hidden()
                 .border_color(move || theme().foreground)
-                .border({
-                    let is_selected = is_selected.clone();
-                    move || if is_selected() { px(2.0) } else { px(0.0) }
-                })
+                .border(if selected { px(2.0) } else { px(0.0) })
                 .child(match game.cover.clone() {
                     Some(cover) => image(cover).size_full().object_fit(ResizeMode::Cover).into_element(),
                     None => view()
