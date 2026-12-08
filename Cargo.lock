@@ -2715,7 +2715,7 @@ dependencies = [
 
 [[package]]
 name = "mdrv-ds-clock"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "mdrv-ds-shell",
  "mdrv-gpui-ce",
@@ -2726,11 +2726,11 @@ dependencies = [
 
 [[package]]
 name = "mdrv-ds-core"
-version = "0.0.1"
+version = "0.2.0"
 
 [[package]]
 name = "mdrv-ds-linux"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "libc",
  "libspa",
@@ -2741,7 +2741,7 @@ dependencies = [
 
 [[package]]
 name = "mdrv-ds-shell"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "evdev",
  "futures",
