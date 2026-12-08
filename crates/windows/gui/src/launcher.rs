@@ -637,7 +637,18 @@ fn fullscreen(
                                     })
                                     .collect::<Vec<_>>()
                             }),
-                            |entry| entry.game.title.clone(),
+                            // The key carries the highlight flag: a row
+                            // that keeps its key keeps its nodes (the
+                            // filters are build-time state), so moving
+                            // the selection swaps two keys and remounts
+                            // exactly the two affected covers.
+                            |entry| {
+                                format!(
+                                    "{}{}",
+                                    entry.game.title,
+                                    if entry.selected { "!" } else { "" }
+                                )
+                            },
                             |entry, _| {
                                 let entry = entry.get();
                                 tile(&entry.game, entry.selected)
