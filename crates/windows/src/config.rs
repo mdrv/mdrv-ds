@@ -285,6 +285,9 @@ pub struct LauncherCfg {
     pub delay_ms: u32,
     /// Nav hold-repeat period in milliseconds.
     pub repeat_ms: u32,
+    /// Left-stick nav: fraction of full deflection that counts as a
+    /// direction (0.0–1.0; the D-pad always navigates).
+    pub stick_threshold: f32,
 }
 
 impl Default for LauncherCfg {
@@ -293,6 +296,7 @@ impl Default for LauncherCfg {
             exe: String::new(),
             delay_ms: 400,
             repeat_ms: 110,
+            stick_threshold: 0.5,
         }
     }
 }
@@ -440,6 +444,8 @@ mode = 'pass'
 exe = ''
 delay_ms = 400
 repeat_ms = 110
+# stick_threshold = 0.5   (left-stick slant counted as a direction,
+#                          0.0–1.0 of full deflection)
 
 [capture]
 # Share-button (PS5-style) screenshots: the daemon captures the whole

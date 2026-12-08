@@ -1297,12 +1297,7 @@ fn daemon() -> i32 {
                         ));
                     }
                     if nav_on {
-                        for vk in nav.step(
-                            &buf[..n],
-                            shape,
-                            cfg.launcher.delay_ms,
-                            cfg.launcher.repeat_ms,
-                        ) {
+                        for vk in nav.step(&buf[..n], shape, &cfg.launcher) {
                             std::thread::spawn(move || mdrv_ds::ffi::send_key(vk));
                         }
                     }

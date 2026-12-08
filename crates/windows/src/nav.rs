@@ -1,14 +1,16 @@
 //! Launcher navigation: while the launcher app holds its guard mutex,
-//! the pad drives the selection grid — D-pad taps the arrow keys
-//! (hold-to-repeat, xset-style like chord repeats), cross taps Enter,
-//! circle taps Escape. When the mutex is gone (launcher quit or launch)
-//! the state resets and the pad goes back to being the game's.
+//! the pad drives the selection grid — D-pad and the left stick (past a
+//! configurable slant threshold) tap the arrow keys (hold-to-repeat,
+//! xset-style like chord repeats), cross taps Enter, circle taps
+//! Escape. When the mutex is gone (launcher quit or launch) the state
+//! resets and the pad goes back to being the game's.
 //!
 //! The probe is a CreateMutexW existence check, so the daemon pays one
 //! syscall per probe window, not per report. Keys go out on side
 //! threads (`ffi::send_key`): a stalled HID read drops pad reports.
 
 use crate::buttons::{self, Shape};
+use crate::config::LauncherCfg;
 use crate::ffi;
 use std::time::{Duration, Instant};
 
@@ -53,6 +55,24 @@ impl Default for Nav {
     }
 }
 
+/// Left-stick directions past `threshold` (a fraction of full
+/// deflection), in DIRS order: up, down, left, right. Per-axis — a
+/// diagonal slant past the threshold counts as both directions.
+fn stick_dirs(buf: &[u8], threshold: f32) -> [bool; 4] {
+    let Some([lx, ly, _, _]) = crate::deadzone::sticks(buf) else {
+        return [false; 4];
+    };
+    // Report bytes center at 128; a larger ly pulls down.
+    let dx = (f32::from(lx) - 128.0) / 127.0;
+    let dy = (f32::from(ly) - 128.0) / 127.0;
+    [
+        -dy >= threshold,
+        dy >= threshold,
+        -dx >= threshold,
+        dx >= threshold,
+    ]
+}
+
 impl Nav {
     /// True when the launcher's guard mutex exists. Re-checked at most
     /// every 250 ms; going false resets the state machine so a direction
@@ -69,15 +89,15 @@ impl Nav {
         self.active
     }
 
-    /// Advance one report; returns the VKs to tap. `delay_ms`/`repeat_ms`
-    /// shape the hold-repeat (first repeat after `delay_ms`, then one
-    /// every `repeat_ms` while the direction stays held).
+    /// Advance one report; returns the VKs to tap. The launcher config
+    /// shapes it all: the stick slant that counts as a direction and
+    /// the hold-repeat (first repeat after `delay_ms`, then one every
+    /// `repeat_ms` while the direction stays held).
     pub fn step(
         &mut self,
         buf: &[u8],
         shape: Shape,
-        delay_ms: u32,
-        repeat_ms: u32,
+        launcher: &LauncherCfg,
     ) -> Vec<u16> {
         let mut taps = Vec::new();
         if !self.active {
@@ -85,19 +105,22 @@ impl Nav {
         }
         let now = Instant::now();
         let hat = buttons::hat(buf, shape);
+        let stick = stick_dirs(buf, launcher.stick_threshold.clamp(0.0, 1.0));
         for (i, d) in DIRS.iter().enumerate() {
-            let down = hat == d.hat;
+            let down = hat == d.hat || stick[i];
             let was = self.held[i];
             self.held[i] = down;
             if down && !was {
-                self.next[i] =
-                    Some(now + Duration::from_millis(delay_ms.max(1) as u64));
+                self.next[i] = Some(
+                    now + Duration::from_millis(launcher.delay_ms.max(1) as u64),
+                );
                 taps.push(d.vk);
             } else if down && was {
                 if let Some(deadline) = self.next[i] {
                     if now >= deadline {
-                        self.next[i] =
-                            Some(now + Duration::from_millis(repeat_ms.max(1) as u64));
+                        self.next[i] = Some(
+                            now + Duration::from_millis(launcher.repeat_ms.max(1) as u64),
+                        );
                         taps.push(d.vk);
                     }
                 }
@@ -136,6 +159,20 @@ mod tests {
     fn usb() -> Vec<u8> {
         let mut v = vec![0u8; 64];
         v[0] = 0x01;
+        // Sticks centered: raw 0 reads as a full deflection.
+        v[1] = 0x80;
+        v[2] = 0x80;
+        v[3] = 0x80;
+        v[4] = 0x80;
+        v
+    }
+
+    /// A report with the left stick slanted to (lx, ly).
+    fn stick(lx: u8, ly: u8) -> Vec<u8> {
+        let mut v = usb();
+        v[1] = lx;
+        v[2] = ly;
+        v[8] = 0x08; // neutral hat (0 would read as hat-North = up)
         v
     }
 
@@ -161,7 +198,7 @@ mod tests {
         let mut buf = usb();
         buf[8] = 0x20; // cross down
         let mut n = Nav::default();
-        assert!(n.step(&buf, Shape::Usb, 400, 110).is_empty());
+        assert!(n.step(&buf, Shape::Usb, &LauncherCfg::default()).is_empty());
     }
 
     #[test]
@@ -170,20 +207,20 @@ mod tests {
         let mut buf = usb();
         buf[8] = 0x04; // hat S
         // First report: press edge fires at once.
-        assert_eq!(n.step(&buf, Shape::Usb, 400, 110), vec![0x28]);
+        assert_eq!(n.step(&buf, Shape::Usb, &LauncherCfg::default()), vec![0x28]);
         // Held: inside the delay, nothing.
-        assert!(n.step(&buf, Shape::Usb, 400, 110).is_empty());
+        assert!(n.step(&buf, Shape::Usb, &LauncherCfg::default()).is_empty());
         // Held past the delay: one repeat, then quiet until the period.
         std::thread::sleep(Duration::from_millis(410));
-        assert_eq!(n.step(&buf, Shape::Usb, 400, 110), vec![0x28]);
-        assert!(n.step(&buf, Shape::Usb, 400, 110).is_empty());
+        assert_eq!(n.step(&buf, Shape::Usb, &LauncherCfg::default()), vec![0x28]);
+        assert!(n.step(&buf, Shape::Usb, &LauncherCfg::default()).is_empty());
         std::thread::sleep(Duration::from_millis(115));
-        assert_eq!(n.step(&buf, Shape::Usb, 400, 110), vec![0x28]);
+        assert_eq!(n.step(&buf, Shape::Usb, &LauncherCfg::default()), vec![0x28]);
         // Released: re-arms.
         buf[8] = 0x08;
-        assert!(n.step(&buf, Shape::Usb, 400, 110).is_empty());
+        assert!(n.step(&buf, Shape::Usb, &LauncherCfg::default()).is_empty());
         buf[8] = 0x04;
-        assert_eq!(n.step(&buf, Shape::Usb, 400, 110), vec![0x28]);
+        assert_eq!(n.step(&buf, Shape::Usb, &LauncherCfg::default()), vec![0x28]);
     }
 
     #[test]
@@ -191,9 +228,9 @@ mod tests {
         let mut n = active_nav();
         let mut buf = usb();
         buf[8] = 0x01; // NE
-        assert!(n.step(&buf, Shape::Usb, 400, 110).is_empty());
+        assert!(n.step(&buf, Shape::Usb, &LauncherCfg::default()).is_empty());
         buf[8] = 0x05; // SW
-        assert!(n.step(&buf, Shape::Usb, 400, 110).is_empty());
+        assert!(n.step(&buf, Shape::Usb, &LauncherCfg::default()).is_empty());
     }
 
     #[test]
@@ -201,18 +238,18 @@ mod tests {
         let mut n = active_nav();
         let mut buf = usb();
         buf[8] = 0x28; // cross + neutral hat (face bits ride the high nibble)
-        assert_eq!(n.step(&buf, Shape::Usb, 400, 110), vec![0x0D]);
+        assert_eq!(n.step(&buf, Shape::Usb, &LauncherCfg::default()), vec![0x0D]);
         // Held cross does not re-fire.
-        assert!(n.step(&buf, Shape::Usb, 400, 110).is_empty());
+        assert!(n.step(&buf, Shape::Usb, &LauncherCfg::default()).is_empty());
         buf[8] = 0x48; // circle (cross released)
-        assert_eq!(n.step(&buf, Shape::Usb, 400, 110), vec![0x1B]);
+        assert_eq!(n.step(&buf, Shape::Usb, &LauncherCfg::default()), vec![0x1B]);
         buf[8] = 0x68; // cross + circle together: only the cross edge
-        assert_eq!(n.step(&buf, Shape::Usb, 400, 110), vec![0x0D]);
+        assert_eq!(n.step(&buf, Shape::Usb, &LauncherCfg::default()), vec![0x0D]);
         buf[8] = 0x08;
-        assert!(n.step(&buf, Shape::Usb, 400, 110).is_empty());
+        assert!(n.step(&buf, Shape::Usb, &LauncherCfg::default()).is_empty());
         // Fresh press after release fires again.
         buf[8] = 0x28;
-        assert_eq!(n.step(&buf, Shape::Usb, 400, 110), vec![0x0D]);
+        assert_eq!(n.step(&buf, Shape::Usb, &LauncherCfg::default()), vec![0x0D]);
     }
 
     #[test]
@@ -220,11 +257,47 @@ mod tests {
         let mut n = active_nav();
         let mut buf = usb();
         buf[8] = 0x04; // hat S held
-        assert_eq!(n.step(&buf, Shape::Usb, 400, 110), vec![0x28]);
+        assert_eq!(n.step(&buf, Shape::Usb, &LauncherCfg::default()), vec![0x28]);
         // The launcher closing resets the state machine (`active()`'s
         // falling edge), so the direction counts as freshly pressed if
         // the launcher comes back while it is still held.
         n.reset();
-        assert_eq!(n.step(&buf, Shape::Usb, 400, 110), vec![0x28]);
+        assert_eq!(n.step(&buf, Shape::Usb, &LauncherCfg::default()), vec![0x28]);
+    }
+
+    #[test]
+    fn the_left_stick_navigates_and_repeats() {
+        let mut n = active_nav();
+        let mut buf = stick(0xFF, 0x80); // full right
+        assert_eq!(n.step(&buf, Shape::Usb, &LauncherCfg::default()), vec![0x27]);
+        // Held past the delay: repeats like the D-pad.
+        assert!(n.step(&buf, Shape::Usb, &LauncherCfg::default()).is_empty());
+        std::thread::sleep(Duration::from_millis(410));
+        assert_eq!(n.step(&buf, Shape::Usb, &LauncherCfg::default()), vec![0x27]);
+        // A diagonal slant counts as both directions at once.
+        let diag = stick(0xFF, 0x30); // right + up
+        let mut n2 = active_nav();
+        let mut taps = n2.step(&diag, Shape::Usb, &LauncherCfg::default());
+        taps.sort_unstable();
+        assert_eq!(taps, vec![0x26, 0x27]); // up + right
+    }
+
+    #[test]
+    fn a_small_stick_slant_navigates_nothing() {
+        let mut n = active_nav();
+        // 0xA0 ≈ a quarter deflection, under the 0.5 default.
+        let buf = stick(0xA0, 0x80);
+        assert!(n.step(&buf, Shape::Usb, &LauncherCfg::default()).is_empty());
+    }
+
+    #[test]
+    fn the_stick_threshold_is_configurable() {
+        let mut n = active_nav();
+        let buf = stick(0xA0, 0x80); // the same quarter deflection
+        let cfg = LauncherCfg {
+            stick_threshold: 0.2,
+            ..Default::default()
+        };
+        assert_eq!(n.step(&buf, Shape::Usb, &cfg), vec![0x27]);
     }
 }
