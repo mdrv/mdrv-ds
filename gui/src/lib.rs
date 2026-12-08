@@ -1841,7 +1841,7 @@ fn log_tab(logtail: Signal<String>) -> impl IntoElement {
                     },
                 )
                 .into_element(),
-                chip("Copy", move || nsh_core::element::set_clipboard(copy.get())).into_element(),
+                chip("Copy", move || { nsh_core::element::set_clipboard(copy.get()); }).into_element(),
                 chip("Save", move || {
                     saved.set(match log_dump_path() {
                         Some(p) => match std::fs::write(&p, save.get()) {
