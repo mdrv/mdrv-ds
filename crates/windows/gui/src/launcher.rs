@@ -17,9 +17,11 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use nsh_base::theme;
+use crate::{icon_svg, svg_data_uri};
 use nsh_core::desktop::{
     WindowAnchor, WindowAttributes, WindowFrame, WindowFrameStyle, WindowKind,
 };
+use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{current_window, displays, quit, set_tray, tray, window, MenuItem};
 use nsh_core::prelude::*;
 use serde::Deserialize;
@@ -265,9 +267,14 @@ pub fn Launcher() -> impl IntoElement {
         // daemon spawns it in the background), so an unambiguous way out
         // matters: the menu's Quit ends the process without any window
         // focus at all.
-        set_tray(tray().tooltip("mdrv-ds launcher").menu([
-            MenuItem::new("Quit").on_select(quit),
-        ]));
+        set_tray(
+            tray()
+                // The DS artwork, inlined as an svg data uri so no file
+                // grant is needed (the dashboard's tray does the same).
+                .icon(ImageSrc::from(svg_data_uri(&icon_svg())))
+                .tooltip("mdrv-ds launcher")
+                .menu([MenuItem::new("Quit").on_select(quit)]),
+        );
         // And take the foreground for the window, retrying while it
         // comes up (the first instant, the hidden host window is still
         // the visible one).
@@ -381,9 +388,7 @@ pub fn Launcher() -> impl IntoElement {
             // the foreground with its spawn context; the focus taker is
             // started from the root (it retries while the window comes
             // up) — nothing to do here.
-            let games = games.get();
-            let selected = selected.get();
-            fullscreen(games, selected)
+            fullscreen(games.clone(), selected.clone())
         })
 }
 
@@ -490,8 +495,11 @@ fn take_foreground() -> bool {
 }
 
 /// The fullscreen view: the cover grid over the theme's background.
-fn fullscreen(games: Vec<Game>, selected: usize) -> impl IntoElement + use<> {
-    let hint = if games.is_empty() {
+/// The selection stays reactive (tiles watch the signal); the game list
+/// itself is a snapshot for the window's lifetime.
+fn fullscreen(games: Signal<Vec<Game>>, selected: Signal<usize>) -> impl IntoElement + use<> {
+    let games_list = games.get();
+    let hint = if games_list.is_empty() {
         match games_path() {
             Some(path) => format!("no games yet — add them to {}", path.display()),
             None => "no games yet — games.toml location unknown".to_owned(),
@@ -548,10 +556,11 @@ fn fullscreen(games: Vec<Game>, selected: usize) -> impl IntoElement + use<> {
                         .justify_center()
                         .gap(px(26.0))
                         .max_w(px(1560.0))
-                        .children(games.iter().enumerate().map(|(index, game)| {
+                        .children(games_list.iter().enumerate().map(|(index, game)| {
                             tile(
                                 game,
-                                index == selected,
+                                index,
+                                selected.clone(),
                                 std::path::Path::new(&game.exe).exists(),
                             )
                         })),
@@ -565,25 +574,40 @@ fn fullscreen(games: Vec<Game>, selected: usize) -> impl IntoElement + use<> {
 }
 
 /// One cover: the image (or the title as a placeholder) with the title
-/// under it. Unselected covers sit back; an uninstalled game dims
-/// further but stays navigable (old games.toml's dimmed-card design).
-fn tile(game: &Game, selected: bool, installed: bool) -> impl IntoElement + use<> {
+/// under it, at the standard 2:3 tall game-cover ratio. Unselected
+/// covers sit back; an uninstalled game dims further but stays
+/// navigable (old games.toml's dimmed-card design). The selection reads
+/// the signal reactively: the highlight moves without rebuilding the
+/// shelf (window content is made once per open).
+fn tile(
+    game: &Game,
+    index: usize,
+    selected: Signal<usize>,
+    installed: bool,
+) -> impl IntoElement + use<> {
+    let is_selected = move || index == selected.get();
     view()
         .flex_col()
         .items_center()
         .gap(px(8.0))
-        .opacity(move || match (selected, installed) {
-            (true, true) => 1.0,
-            (true, false) => 0.55,
-            (false, _) => 0.3,
+        .opacity({
+            let is_selected = is_selected.clone();
+            move || match (is_selected(), installed) {
+                (true, true) => 1.0,
+                (true, false) => 0.55,
+                (false, _) => 0.3,
+            }
         })
         .child(
             view()
-                .w(px(340.0))
-                .h(px(192.0))
+                .w(px(300.0))
+                .h(px(450.0))
                 .rounded(px(14.0))
                 .border_color(move || theme().foreground)
-                .border(if selected { px(2.0) } else { px(0.0) })
+                .border({
+                    let is_selected = is_selected.clone();
+                    move || if is_selected() { px(2.0) } else { px(0.0) }
+                })
                 .child(match game.cover.clone() {
                     Some(cover) => image(cover).size_full().object_fit(ResizeMode::Cover).into_element(),
                     None => view()

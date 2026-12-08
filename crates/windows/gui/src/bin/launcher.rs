@@ -5,6 +5,20 @@
 #[cfg(target_os = "windows")]
 use nsh_platform_windows as platform;
 
+/// Taskbar/window icon: deployed trees keep icon.ico next to the exe;
+/// dev builds fall back to the crate dir (gui/icon.ico). Same rule as
+/// the dashboard bin.
+fn icon_path() -> Option<std::path::PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("icon.ico")))
+        .filter(|p| p.exists())
+        .or_else(|| {
+            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("icon.ico");
+            p.exists().then_some(p)
+        })
+}
+
 #[cfg(target_os = "windows")]
 fn main() -> impl std::process::Termination {
     // Single instance + the daemon's "nav on" signal, before anything
@@ -63,6 +77,7 @@ fn main() -> impl std::process::Termination {
             size: (320, 200),
             transparent: true,
             skip_taskbar: true,
+            icon: icon_path(),
             ..Default::default()
         },
     )
