@@ -11,8 +11,8 @@ publish = false
 [workspace]
 
 [dependencies]
-nsh-core = "0.7.1"
-nsh-base = "0.7.1"
+nsh-core = "0.8.0"
+nsh-base = "0.8.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 env_logger = "0.11"
@@ -26,7 +26,7 @@ resvg = "0.46"
 tiny-skia = "0.11"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "0.7.1", default-features = false, features = [
+nsh-platform-windows = { version = "0.8.0", default-features = false, features = [
     "shader",
     "editor",
     "emoji-picker",
@@ -39,17 +39,16 @@ nsh-platform-windows = { version = "0.7.1", default-features = false, features =
     "net",
 ] }
 
-# Fork branch `windows` (= upstream tip + the shared fork patches: the
-# linux-side colored-SVG tray fix + overlays granted to standalone Rust
-# apps). The windows-side tray fix was absorbed upstream; only the
-# overlay grant and linux tray fix remain fork-only. The whole nsh chain
-# must be patched together — nsh's crates use workspace deps, so patching
-# only the platform crate would create a second, distinct nsh-core and
-# break the Component impl.
+# Fork branch `main` (both fork lines merged, then synced to upstream:
+# upstream tip + the fork-only patches: the linux layer-shell work + the
+# overlay grant for standalone Rust apps, now without breaking
+# `is_unrestricted`). The whole nsh chain must be patched together — nsh's
+# crates use workspace deps, so patching only the platform crate would
+# create a second, distinct nsh-core and break the Component impl.
 [patch.crates-io]
-nsh-core = { git = "https://github.com/mdrv/nsh", branch = "windows" }
-nsh-base = { git = "https://github.com/mdrv/nsh", branch = "windows" }
-nsh-engine = { git = "https://github.com/mdrv/nsh", branch = "windows" }
-nsh-macros = { git = "https://github.com/mdrv/nsh", branch = "windows" }
-nsh-platform-linux = { git = "https://github.com/mdrv/nsh", branch = "windows" }
-nsh-platform-windows = { git = "https://github.com/mdrv/nsh", branch = "windows" }
+nsh-core = { git = "https://github.com/mdrv/nsh", branch = "main" }
+nsh-base = { git = "https://github.com/mdrv/nsh", branch = "main" }
+nsh-engine = { git = "https://github.com/mdrv/nsh", branch = "main" }
+nsh-macros = { git = "https://github.com/mdrv/nsh", branch = "main" }
+nsh-platform-linux = { git = "https://github.com/mdrv/nsh", branch = "main" }
+nsh-platform-windows = { git = "https://github.com/mdrv/nsh", branch = "main" }
