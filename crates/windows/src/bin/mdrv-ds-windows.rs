@@ -568,8 +568,25 @@ fn restore(game_dir: Option<&str>) -> i32 {
     0
 }
 
-fn mouse_state_path() -> PathBuf {
-    let base = std::env::var("LOCALAPPDATA")
+/// Where the launcher exe lives: the `[launcher] exe` override, else
+/// the daemon's own folder, else the installed %LOCALAPPDATA% copy.
+/// Err = nowhere findable (the chord reports it).
+fn launcher_exe(cfg: &config::Settings) -> std::path::PathBuf {
+    if !cfg.launcher.exe.is_empty() {
+        return std::path::PathBuf::from(&cfg.launcher.exe);
+    }
+    let sibling = exe_dir().join("mdrv-ds-launcher.exe");
+    if sibling.exists() {
+        return sibling;
+    }
+    let installed = std::env::var("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .map(|p| p.join("mdrv-ds-windows").join("mdrv-ds-launcher.exe"))
+        .unwrap_or(sibling);
+    installed
+}
+
+fn mouse_state_path() -> PathBuf {    let base = std::env::var("LOCALAPPDATA")
         .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into());
     Path::new(&base).join("mdrv-ds-windows").join("mouse-mode")
 }
@@ -820,6 +837,20 @@ fn run_action(action: &chords::Action, cfg_path: &std::path::Path) {
             let mods = mods.clone();
             let key = *key;
             std::thread::spawn(move || mdrv_ds::ffi::send_combo(&mods, key));
+        }
+        chords::Action::Launcher => {
+            // Off the read loop; resolving touches the disk.
+            let cfg_path = cfg_path.to_owned();
+            std::thread::spawn(move || {
+                let exe = launcher_exe(&mdrv_ds::config::Settings::load_or_default(&cfg_path));
+                match Command::new(&exe).spawn() {
+                    Ok(_) => mdrv_ds::logln(&format!("[daemon] launcher started: {}", exe.display())),
+                    Err(e) => mdrv_ds::logln(&format!(
+                        "[daemon] launcher FAILED ({}): {e}",
+                        exe.display()
+                    )),
+                }
+            });
         }
         chords::Action::Shell(cmd) => {
             let _ = Command::new("powershell")
@@ -1185,6 +1216,8 @@ fn daemon() -> i32 {
     println!("Ctrl+C stops.");
     let mut buf = [0u8; 128];
     let mut mode_check = Instant::now() - Duration::from_secs(1);
+    let mut nav = mdrv_ds::nav::Nav::default();
+    let mut nav_was = false;
     loop {
         let Some(p) = pad::find_pads().into_iter().next() else {
             std::thread::sleep(Duration::from_secs(2));
@@ -1250,6 +1283,28 @@ fn daemon() -> i32 {
                             println!("[daemon] chord PS+{} fired", btn.name());
                         }
                         run_action(&action, &cfg_path);
+                    }
+                    // Launcher nav: while the launcher is open (its guard
+                    // mutex exists) the pad is the grid's controller. The
+                    // probe is cached inside `nav`; taps go out on side
+                    // threads so the read loop never stalls.
+                    let nav_on = nav.active();
+                    if nav_on != nav_was {
+                        nav_was = nav_on;
+                        mdrv_ds::logln(&format!(
+                            "[daemon] launcher nav {}",
+                            if nav_on { "on" } else { "off" }
+                        ));
+                    }
+                    if nav_on {
+                        for vk in nav.step(
+                            &buf[..n],
+                            shape,
+                            cfg.launcher.delay_ms,
+                            cfg.launcher.repeat_ms,
+                        ) {
+                            std::thread::spawn(move || mdrv_ds::ffi::send_key(vk));
+                        }
                     }
                     if mouse_mode_on() {
                         let ps = buttons::down(&buf[..n], shape, buttons::Btn::Ps);

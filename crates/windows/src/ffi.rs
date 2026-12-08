@@ -194,8 +194,15 @@ pub fn local_hms() -> String {
 
 // ---- single-instance guard (Windows flock equivalent) ---------------------
 
-/// Named-mutex namespace + name guarding one daemon per logon session.
+/// Single-instance guard (named mutex = flock equivalent): name-based,
+/// so it catches every daemon regardless of which exe path launched it;
+/// released automatically on exit or crash.
 pub const DAEMON_MUTEX_NAME: &str = "Local\\mdrv-ds-windows-daemon";
+
+/// The launcher app holds this for its lifetime; the daemon reads its
+/// existence as "the launcher is open — drive it with the pad" and a
+/// second launcher exits quietly.
+pub const LAUNCHER_MUTEX_NAME: &str = "Local\\mdrv-ds-launcher";
 
 /// A held named mutex; released on drop or process death (flock parity:
 /// crashes cannot leave the lock stuck).
@@ -337,4 +344,11 @@ pub fn send_combo(mods: &[u16], key: u16) {
         key_up(*m);
     }
     std::thread::sleep(std::time::Duration::from_millis(30));
+}
+
+/// Taps one unmodified key (the launcher nav bridge: arrows, Enter,
+/// Escape). Runs on the caller's thread; the daemon spawns a thread per
+/// tap so the HID read loop never stalls.
+pub fn send_key(vk: u16) {
+    key_tap(vk);
 }

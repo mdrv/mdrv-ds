@@ -7,6 +7,9 @@ use nsh_platform_windows as platform;
 
 #[cfg(target_os = "windows")]
 fn main() -> impl std::process::Termination {
+    // Single instance + the daemon's "nav on" signal, before anything
+    // else opens windows.
+    mdrv_ds_gui::launcher::hold_single_instance();
     // A windows-subsystem exe: stderr goes nowhere, so the platform's
     // warnings land in this file next to the gui's own log.
     let log = std::env::var_os("LOCALAPPDATA").map(|d| {

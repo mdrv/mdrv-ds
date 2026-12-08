@@ -10,6 +10,7 @@ pub mod ffi;
 pub mod ipc;
 pub mod jack;
 pub mod mouse;
+pub mod nav;
 pub mod opusenc;
 pub mod pad;
 pub mod pipe;

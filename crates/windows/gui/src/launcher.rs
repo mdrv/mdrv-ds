@@ -61,10 +61,36 @@ struct GamesFile {
     games: Vec<Game>,
 }
 
+/// Holds the launcher's guard mutex for the process lifetime. Two
+/// readers: the daemon's nav bridge (mutex exists = "the launcher is
+/// open, drive it with the pad") and this process itself (a second
+/// launcher exits quietly instead of stacking a second overlay).
+#[cfg(windows)]
+pub fn hold_single_instance() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateMutexW(attrs: *mut std::ffi::c_void, owner: i32, name: *const u16) -> isize;
+        fn GetLastError() -> u32;
+    }
+    const NAME: &str = "Local\\mdrv-ds-launcher";
+    let w: Vec<u16> = NAME.encode_utf16().chain(std::iter::once(0)).collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 1, w.as_ptr()) };
+    if handle != 0 && unsafe { GetLastError() } == 183 {
+        // ERROR_ALREADY_EXISTS: another launcher owns it.
+        std::process::exit(0);
+    }
+    // The handle is the presence signal: keep it until the process dies.
+    std::mem::forget(handle);
+}
+
+/// No-op off Windows (the nav bridge is Windows-side; the Linux port
+/// will grow its own summon path).
+#[cfg(not(windows))]
+pub fn hold_single_instance() {}
+
 /// Reads `games.toml`; an unreadable or invalid file is an empty list
 /// (the launcher still opens and says so).
-pub fn load_games() -> Vec<Game> {
-    let Some(path) = games_path() else {
+pub fn load_games() -> Vec<Game> {    let Some(path) = games_path() else {
         log::warn!("launcher: no games.toml location known");
         return Vec::new();
     };

@@ -29,6 +29,9 @@ pub enum Action {
     /// capture through the app's local command pipe, no keyboard input.
     DanteOverlay,
     DanteCapture,
+    /// Start the fullscreen game launcher (`mdrv-ds-launcher.exe`); a
+    /// second instance exits quietly, so re-summoning is harmless.
+    Launcher,
 }
 
 /// Per-binding repeat, xset-style: `delay_ms` after the first fire
@@ -157,6 +160,9 @@ impl Action {
             // DanteTL (translation overlay): direct pipe commands.
             "mdrv:dantetl-overlay" | "mdrv:dtl-overlay" => Some(Action::DanteOverlay),
             "mdrv:dantetl-capture" | "mdrv:dtl-capture" => Some(Action::DanteCapture),
+            // The fullscreen game launcher; while it is open the daemon's
+            // nav bridge drives it with the D-pad / cross / circle.
+            "mdrv:launcher" => Some(Action::Launcher),
             _ => None,
         }
     }
@@ -173,6 +179,7 @@ impl Action {
             Action::VolMute => String::from("mdrv:mute"),
             Action::DanteOverlay => String::from("mdrv:dantetl-overlay"),
             Action::DanteCapture => String::from("mdrv:dantetl-capture"),
+            Action::Launcher => String::from("mdrv:launcher"),
             Action::Combo(mods, key) => {
                 for (m, k, name) in COMBO_NAMES {
                     if mods.as_slice() == *m && key == k {

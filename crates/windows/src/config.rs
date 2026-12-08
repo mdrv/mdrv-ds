@@ -268,6 +268,33 @@ pub struct Settings {
     pub bt: BtCfg,
     pub usb: UsbCfg,
     pub capture: CaptureCfg,
+    pub launcher: LauncherCfg,
+}
+
+/// The fullscreen game launcher ([launcher]). Summoned by a chord
+/// (`options = 'mdrv:launcher'` under [chords]); while it is open the
+/// daemon's nav bridge drives it with the pad.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LauncherCfg {
+    /// Full path to the launcher exe. Empty = search: the daemon's
+    /// folder, then %LOCALAPPDATA%\mdrv-ds-windows.
+    pub exe: String,
+    /// Nav hold-repeat: ms a D-pad direction must stay held before
+    /// repeats begin (xset-style, like chord repeats).
+    pub delay_ms: u32,
+    /// Nav hold-repeat period in milliseconds.
+    pub repeat_ms: u32,
+}
+
+impl Default for LauncherCfg {
+    fn default() -> Self {
+        Self {
+            exe: String::new(),
+            delay_ms: 400,
+            repeat_ms: 110,
+        }
+    }
 }
 
 /// Share-button screenshot options ([capture]).
@@ -378,6 +405,16 @@ mode = 'pass'
 # share = 'mdrv:shot'
 # touchpad = 'mdrv:mouse-toggle'
 # r3 = 'mdrv:mouse-toggle'
+# options = 'mdrv:launcher'   (PS+Options opens the game launcher)
+
+[launcher]
+# The fullscreen game launcher. While it is open the daemon drives it
+# with the pad: D-pad = arrows (hold-to-repeat below), cross = Enter,
+# circle = Escape. 'exe' empty = search the daemon's folder, then
+# %LOCALAPPDATA%\mdrv-ds-windows.
+exe = ''
+delay_ms = 400
+repeat_ms = 110
 
 [capture]
 # Share-button (PS5-style) screenshots: the daemon captures the whole

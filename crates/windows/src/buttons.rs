@@ -246,6 +246,19 @@ pub fn trigger(buf: &[u8], shape: Shape, b: Btn) -> u8 {
     buf.get(off).copied().unwrap_or(0)
 }
 
+/// D-pad hat nibble (0 N, 1 NE, 2 E, 3 SE, 4 S, 5 SW, 6 W, 7 NW,
+/// 8 = neutral, 9-0xF = junk/neutral). `nav` matches cardinals exactly.
+pub fn hat(buf: &[u8], shape: Shape) -> u8 {
+    let off = match shape {
+        Shape::Usb => 8,
+        Shape::Bt => 9,
+    };
+    match buf.get(off) {
+        Some(v) if *v & 0x0F < 8 => *v & 0x0F,
+        _ => 8,
+    }
+}
+
 /// mdrv-ds `buttons_live()`: no button held AND both triggers below the
 /// release threshold.
 pub fn buttons_live(buf: &[u8], shape: Shape) -> bool {
