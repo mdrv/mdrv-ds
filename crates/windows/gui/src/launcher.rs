@@ -13,10 +13,14 @@
 //! works (the overlay window takes the pointer).
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::{Duration, Instant};
 
 use nsh_base::theme;
-use nsh_core::desktop::{WindowAnchor, WindowAttributes, WindowFrame, WindowKind, WindowPointerEvents};
-use nsh_core::element::desktop::{current_window, displays, quit, window};
+use nsh_core::desktop::{
+    WindowAnchor, WindowAttributes, WindowFrame, WindowFrameStyle, WindowKind,
+};
+use nsh_core::element::desktop::{current_window, displays, quit, set_tray, tray, window, MenuItem};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 
@@ -257,6 +261,17 @@ pub fn Launcher() -> impl IntoElement {
     // overlay shows, and out of the taskbar and Alt+Tab.
     spawn(async {
         current_window().hide();
+        // The launcher is borderless and may arrive without focus (the
+        // daemon spawns it in the background), so an unambiguous way out
+        // matters: the menu's Quit ends the process without any window
+        // focus at all.
+        set_tray(tray().tooltip("mdrv-ds launcher").menu([
+            MenuItem::new("Quit").on_select(quit),
+        ]));
+        // And take the foreground for the window, retrying while it
+        // comes up (the first instant, the hidden host window is still
+        // the visible one).
+        force_foreground_async();
     });
 
     // App-wide keys: the launcher window is the app's only focusable one.
@@ -265,6 +280,7 @@ pub fn Launcher() -> impl IntoElement {
         let games = games.clone();
         let selected = selected.clone();
         on_key("right", move |_| {
+            log::debug!("launcher: key right");
             let count = games.get().len();
             if count == 0 {
                 return;
@@ -276,6 +292,7 @@ pub fn Launcher() -> impl IntoElement {
     {
         let selected = selected.clone();
         on_key("left", move |_| {
+            log::debug!("launcher: key left");
             let next = selected.get().saturating_sub(1);
             selected.set(next);
         });
@@ -284,6 +301,7 @@ pub fn Launcher() -> impl IntoElement {
         let games = games.clone();
         let selected = selected.clone();
         on_key("down", move |_| {
+            log::debug!("launcher: key down");
             let count = games.get().len();
             if count == 0 {
                 return;
@@ -296,6 +314,7 @@ pub fn Launcher() -> impl IntoElement {
         let games = games.clone();
         let selected = selected.clone();
         on_key("up", move |_| {
+            log::debug!("launcher: key up");
             let count = games.get().len();
             if count == 0 {
                 return;
@@ -308,30 +327,38 @@ pub fn Launcher() -> impl IntoElement {
         let games = games.clone();
         let selected = selected.clone();
         on_key("enter", move |_| {
+            log::debug!("launcher: key enter");
             let index = selected.get();
             if let Some(game) = games.get().get(index) {
                 launch(game);
             }
         });
     }
-    on_key("escape", |_| quit());
+    on_key("escape", |_| {
+        log::debug!("launcher: key escape");
+        quit()
+    });
 
     window()
         .id("launcher")
-        .kind(WindowKind::Overlay)
+        // A NORMAL window, just without its frame: the Overlay kind is
+        // topmost forever (it pinned itself over everything, terminal
+        // included) and Windows does not hand it the keyboard when the
+        // daemon spawns us in the background. Normal gets the ordinary
+        // activation and z-order — taskbar button, Alt+Tab, click to
+        // focus — and the frame is dropped with WindowFrameStyle::None.
+        .kind(WindowKind::Normal)
         .open(open)
-        // The Overlay kind defaults to click-through and never focused;
-        // a launcher is the opposite: it takes the pointer, and it must
-        // have the keyboard for the pad's bridged keys. (The struct is
-        // non-exhaustive: Default plus assignments, the gui's idiom.)
         .attributes({
             let mut attrs = WindowAttributes::default();
             // All four edges: the layer-shell "fullscreen surface" anchor.
-            // Elsewhere it is a hint; the window still covers the screen.
+            // On Wayland this makes the window a layer surface (Level::Top
+            // — the launcher sits under fullscreen games); on Windows it
+            // is a hint and the explicit bounds below do the sizing.
             attrs.screen_anchor = Some(Some(WindowAnchor::All));
-            attrs.pointer_events = Some(WindowPointerEvents::Auto);
-            attrs.focusable = Some(true);
-            attrs.activate = Some(true);
+            // Borderless: no title bar, no resize border (the struct is
+            // non-exhaustive: Default plus assignments, the gui's idiom).
+            attrs.frame = Some(WindowFrameStyle::None);
             attrs
         })
         .content(move || {
@@ -350,10 +377,116 @@ pub fn Launcher() -> impl IntoElement {
                 frame.height = Some(d.bounds.size.height);
                 current_window().set_bounds(frame);
             }
+            // The daemon spawns us in the background, and Windows keeps
+            // the foreground with its spawn context; the focus taker is
+            // started from the root (it retries while the window comes
+            // up) — nothing to do here.
             let games = games.get();
             let selected = selected.get();
             fullscreen(games, selected)
         })
+}
+
+/// The hwnd the foreground taker is working on (the EnumWindows
+/// callback fills it).
+static FOREGROUND_TARGET: AtomicIsize = AtomicIsize::new(0);
+
+/// Tries to put one of our windows in the foreground with the keyboard,
+/// off the UI thread, retrying for up to ~3 s. A plain
+/// `SetForegroundWindow` from a background-spawned process is refused,
+/// so each attempt first attaches this thread to the foreground
+/// window's input queue (the classic dance), takes the foreground and
+/// the caret focus from inside it, and detaches. Returns true once a
+/// check confirms we have it; a user click or Alt+Tab wins whenever it
+/// happens.
+#[cfg(windows)]
+fn force_foreground_async() {
+    std::thread::spawn(|| {
+        let deadline = Instant::now() + Duration::from_millis(3000);
+        while Instant::now() < deadline {
+            if take_foreground() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    });
+}
+
+/// No-op off Windows (the Linux port opens layer surfaces that the
+/// compositor focuses per its own keyboard-interactivity mode).
+#[cfg(not(windows))]
+fn force_foreground_async() {}
+
+/// One attempt; true when one of our visible windows ends up foreground.
+#[cfg(windows)]
+fn take_foreground() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetForegroundWindow() -> isize;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn GetCurrentThreadId() -> u32;
+        fn AttachThreadInput(a: u32, b: u32, attach: i32) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn SetFocus(hwnd: isize) -> isize;
+        fn keybd_event(vk: u8, scan: u8, flags: u32, extra: usize) -> i32;
+        fn EnumWindows(
+            cb: Option<unsafe extern "system" fn(hwnd: isize, lparam: isize) -> i32>,
+            lparam: isize,
+        ) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+    }
+    unsafe extern "system" fn find(hwnd: isize, _lparam: isize) -> i32 {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid == std::process::id() && unsafe { IsWindowVisible(hwnd) } != 0 {
+            FOREGROUND_TARGET.store(hwnd, Ordering::SeqCst);
+            return 0; // found one, stop enumerating
+        }
+        1
+    }
+    unsafe {
+        FOREGROUND_TARGET.store(0, Ordering::SeqCst);
+        EnumWindows(Some(find), 0);
+        let hwnd = FOREGROUND_TARGET.load(Ordering::SeqCst);
+        if hwnd == 0 {
+            log::debug!("foreground: none of our windows is visible yet");
+            return false;
+        }
+        let fg = GetForegroundWindow();
+        if fg == hwnd {
+            return true; // already ours
+        }
+        let fg_thread = if fg != 0 {
+            GetWindowThreadProcessId(fg, std::ptr::null_mut())
+        } else {
+            0
+        };
+        let me = GetCurrentThreadId();
+        let mut attached = false;
+        if fg_thread != 0 && fg_thread != me {
+            attached = AttachThreadInput(me, fg_thread, 1) != 0;
+        }
+        // First try the attach dance, then the synthetic Alt: a process
+        // "pressing" a modifier key gains the right to take the
+        // foreground even from a background spawn.
+        let set = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() != hwnd {
+            keybd_event(0x12, 0, 0, 0); // VK_MENU down
+            let set2 = SetForegroundWindow(hwnd);
+            keybd_event(0x12, 0, 2, 0); // KEYEVENTF_KEYUP
+            log::debug!(
+                "foreground: hwnd {hwnd:#x} attach={attached} set={set} alt-set={set2} ok={}",
+                GetForegroundWindow() == hwnd
+            );
+        } else {
+            log::debug!("foreground: took hwnd {hwnd:#x} with attach={attached}");
+        }
+        if attached {
+            AttachThreadInput(me, fg_thread, 0);
+        }
+        SetFocus(hwnd);
+        GetForegroundWindow() == hwnd
+    }
 }
 
 /// The fullscreen view: the cover grid over the theme's background.
@@ -370,25 +503,64 @@ fn fullscreen(games: Vec<Game>, selected: usize) -> impl IntoElement + use<> {
     view()
         .size_full()
         .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(20.0))
-        .bg(move || theme().background)
+        // The drag handle pins to the true top-left; the shelf centers
+        // in the space under it.
         .child(
             view()
+                .w_full()
                 .flex_row()
-                .flex_wrap()
-                .justify_center()
-                .gap(px(26.0))
-                .max_w(px(1560.0))
-                .children(games.iter().enumerate().map(|(index, game)| {
-                    tile(game, index == selected, std::path::Path::new(&game.exe).exists())
-                })),
+                .justify_start()
+                .px(px(14.0))
+                .pt(px(12.0))
+                .child(
+                    // No title bar means no other way to move the window
+                    // on Windows: three dots that drag the whole window
+                    // (`windowDrag` routes pointer moves to the platform
+                    // as a title-bar drag).
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .p(px(6.0))
+                        .rounded(px(10.0))
+                        .window_drag(true)
+                        .children((0..3).map(|_| {
+                            view()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded(px(3.0))
+                                .bg(move || theme().muted_foreground)
+                        })),
+                ),
         )
         .child(
-            text(hint)
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground),
+            view()
+                .flex_1()
+                .w_full()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(20.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap(px(26.0))
+                        .max_w(px(1560.0))
+                        .children(games.iter().enumerate().map(|(index, game)| {
+                            tile(
+                                game,
+                                index == selected,
+                                std::path::Path::new(&game.exe).exists(),
+                            )
+                        })),
+                )
+                .child(
+                    text(hint)
+                        .text_size(px(12.0))
+                        .text_color(move || theme().muted_foreground),
+                ),
         )
 }
 

@@ -13,9 +13,9 @@ fn main() -> impl std::process::Termination {
     // A windows-subsystem exe: stderr goes nowhere, so the platform's
     // warnings land in this file next to the gui's own log.
     let log = std::env::var_os("LOCALAPPDATA").map(|d| {
-        std::path::PathBuf::from(d)
-            .join("mdrv-ds-windows")
-            .join("launcher-stderr.log")
+        let dir = std::path::PathBuf::from(d).join("mdrv-ds-windows");
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("launcher-stderr.log")
     });
     match log.and_then(|p| {
         std::fs::OpenOptions::new()
@@ -31,13 +31,29 @@ fn main() -> impl std::process::Termination {
         .init(),
         None => env_logger::init(),
     }
+    // What the app declares it may reach, built from the user's own
+    // config: the overlay grant (the layer-shell surface the Linux port
+    // opens), `application` (the tray and its Quit), and read roots for
+    // exactly the folders games.toml names as cover sources — covers
+    // live wherever the user keeps them.
+    let mut caps = nsh_core::access::Capabilities::default();
+    let mut windows = nsh_core::access::WindowsGrant::default();
+    windows.overlay = true;
+    caps.windows = Some(windows);
+    caps.application = true;
+    let mut roots: Vec<String> = Vec::new();
+    for game in mdrv_ds_gui::launcher::load_games() {
+        if let Some(dir) = game.cover.as_deref().and_then(|c| std::path::Path::new(c).parent()) {
+            let dir = dir.to_string_lossy().into_owned();
+            if !roots.contains(&dir) {
+                roots.push(dir);
+            }
+        }
+    }
+    caps.fs.read = roots;
     platform::run_app(
-        // `windows.overlay`: the launcher window is a frameless fullscreen
-        // overlay window (and the layer-shell `layerKeyboard: exclusive`
-        // grant the Linux port will need).
         platform::AppSource::Rust(
-            platform::Root::of::<mdrv_ds_gui::launcher::Launcher>()
-                .capabilities_json(r#"{"windows":{"overlay":true}}"#),
+            platform::Root::of::<mdrv_ds_gui::launcher::Launcher>().capabilities(caps),
         ),
         platform::AppOptions {
             title: "mdrv-ds launcher".to_owned(),
