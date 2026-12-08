@@ -48,19 +48,21 @@ fn main() -> impl std::process::Termination {
     // What the app declares it may reach, built from the user's own
     // config: the overlay grant (the layer-shell surface the Linux port
     // opens), `application` (the tray and its Quit), and read roots for
-    // exactly the folders games.toml names as cover sources — covers
-    // live wherever the user keeps them.
+    // exactly the folders games.toml names as cover and background
+    // sources, plus the processed-background cache.
     let mut caps = nsh_core::access::Capabilities::default();
     let mut windows = nsh_core::access::WindowsGrant::default();
     windows.overlay = true;
     caps.windows = Some(windows);
     caps.application = true;
-    let mut roots: Vec<String> = Vec::new();
+    let mut roots: Vec<String> = vec![mdrv_ds_gui::background::cache_dir().to_string_lossy().into_owned()];
     for game in mdrv_ds_gui::launcher::load_games() {
-        if let Some(dir) = game.cover.as_deref().and_then(|c| std::path::Path::new(c).parent()) {
-            let dir = dir.to_string_lossy().into_owned();
-            if !roots.contains(&dir) {
-                roots.push(dir);
+        for source in [&game.cover, &game.background] {
+            if let Some(dir) = source.as_deref().and_then(|c| std::path::Path::new(c).parent()) {
+                let dir = dir.to_string_lossy().into_owned();
+                if !roots.contains(&dir) {
+                    roots.push(dir);
+                }
             }
         }
     }

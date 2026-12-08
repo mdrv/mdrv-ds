@@ -16,9 +16,10 @@ const TARGET_W: u32 = 1920;
 const TARGET_H: u32 = 1080;
 
 /// Where processed backgrounds are cached
-/// (`%LOCALAPPDATA%\mdrv-ds-windows\bg-cache` on Windows,
-/// `$XDG_CACHE_HOME/mdrv-ds/bg-cache` elsewhere).
-fn cache_dir() -> PathBuf {
+/// (`%LOCALAPPDATA%\mdrv-ds\bg-cache` on Windows,
+/// `$XDG_CACHE_HOME/mdrv-ds/bg-cache` elsewhere). The launcher bin also
+/// grants this folder as a read root.
+pub fn cache_dir() -> PathBuf {
     #[cfg(windows)]
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
