@@ -342,14 +342,39 @@ impl Settings {
     }
 }
 
-/// Primary config root on Windows: %APPDATA%\mdrv-ds\config.toml.
+/// The config directory: `%USERPROFILE%\.config\mdrv-ds` on Windows,
+/// `$XDG_CONFIG_HOME/mdrv-ds` on Linux — the same relative path on both
+/// (synced dotfiles work unchanged). Created on demand.
+pub fn config_dir() -> PathBuf {
+    let root = if cfg!(target_os = "windows") {
+        std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".config"))
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    }
+    .unwrap_or_else(|| PathBuf::from(".config"));
+    let dir = root.join(CONFIG_DIR);
+    std::fs::create_dir_all(&dir).ok();
+    dir
+}
+
+/// Where the daemon reads its `config.toml`: the `.config\mdrv-ds`
+/// directory (`config_dir`), falling back to a config left at
+/// `%APPDATA%\mdrv-ds` — the standalone Windows layout — while the new
+/// file is absent, so an installed tree keeps working across the move.
 pub fn home_config_path() -> PathBuf {
-    let base = std::env::var("APPDATA").unwrap_or_else(|_| {
-        let home =
-            std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\Administrator".into());
-        format!("{home}\\AppData\\Roaming")
-    });
-    Path::new(&base).join(CONFIG_DIR).join(CONFIG_FILE_NAME)
+    let modern = config_dir().join(CONFIG_FILE_NAME);
+    if modern.exists() {
+        return modern;
+    }
+    if let Some(base) = std::env::var_os("APPDATA") {
+        let legacy = PathBuf::from(base).join(CONFIG_DIR).join(CONFIG_FILE_NAME);
+        if legacy.exists() {
+            return legacy;
+        }
+    }
+    modern
 }
 
 /// Resolution order for the in-game shim: game-dir mdrv-ds.toml override,
@@ -366,7 +391,7 @@ pub fn resolve_for_shim(exe_dir: &Path) -> (PathBuf, Settings) {
 }
 
 pub const DEFAULT_CONFIG: &str = r#"# mdrv-ds-windows configuration
-# Copy to %APPDATA%\mdrv-ds\config.toml
+# Copy to %USERPROFILE%\.config\mdrv-ds\config.toml
 #
 # Chords: hold PS, press a bound button -> action. The chord button press
 # (and PS, in swallow mode) is masked from the game's report copy until

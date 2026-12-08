@@ -24,16 +24,31 @@ use serde::Deserialize;
 const COLS: usize = 4;
 
 /// Where `games.toml` lives: next to the daemon's `config.toml`
-/// (`%APPDATA%\mdrv-ds` on Windows, `~/.config/mdrv-ds` elsewhere).
+/// (`%USERPROFILE%\.config\mdrv-ds` on Windows — the same relative
+/// path the Linux daemon reads, so synced dotfiles work unchanged).
+/// A file left at `%APPDATA%\mdrv-ds` (the standalone layout) is still
+/// read while the new one is absent.
 pub fn games_path() -> Option<PathBuf> {
-    let base = if cfg!(target_os = "windows") {
-        std::env::var_os("APPDATA").map(PathBuf::from)?
+    let root = if cfg!(target_os = "windows") {
+        std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".config"))?
     } else {
         std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?
     };
-    Some(base.join("mdrv-ds").join("games.toml"))
+    let modern = root.join("mdrv-ds").join("games.toml");
+    if modern.exists() {
+        return Some(modern);
+    }
+    if cfg!(target_os = "windows") {
+        if let Some(base) = std::env::var_os("APPDATA") {
+            let legacy = PathBuf::from(base).join("mdrv-ds").join("games.toml");
+            if legacy.exists() {
+                return Some(legacy);
+            }
+        }
+    }
+    Some(modern)
 }
 
 /// One entry of `games.toml`'s `[[game]]` tables.
@@ -135,8 +150,14 @@ fn command_for(game: &Game) -> std::process::Command {
 }
 
 /// Starts `game` and ends the launcher. The game outlives us: spawning
-/// detaches, and a console game keeps its own window.
+/// detaches, and a console game keeps its own window. A missing exe is
+/// a warning only: the launcher stays open (uninstalled games dim in
+/// the grid but remain navigable).
 fn launch(game: &Game) {
+    if !std::path::Path::new(&game.exe).exists() {
+        log::warn!("launcher: not installed, staying open: {}", game.exe);
+        return;
+    }
     match command_for(game).spawn() {
         Ok(_) => log::info!("launcher: started {}", game.title),
         Err(e) => log::warn!("launcher: {}: {e}", game.title),
@@ -360,12 +381,9 @@ fn fullscreen(games: Vec<Game>, selected: usize) -> impl IntoElement + use<> {
                 .justify_center()
                 .gap(px(26.0))
                 .max_w(px(1560.0))
-                .children(
-                    games
-                        .iter()
-                        .enumerate()
-                        .map(|(index, game)| tile(game, index == selected)),
-                ),
+                .children(games.iter().enumerate().map(|(index, game)| {
+                    tile(game, index == selected, std::path::Path::new(&game.exe).exists())
+                })),
         )
         .child(
             text(hint)
@@ -375,13 +393,18 @@ fn fullscreen(games: Vec<Game>, selected: usize) -> impl IntoElement + use<> {
 }
 
 /// One cover: the image (or the title as a placeholder) with the title
-/// under it. The unselected covers sit back at half opacity.
-fn tile(game: &Game, selected: bool) -> impl IntoElement + use<> {
+/// under it. Unselected covers sit back; an uninstalled game dims
+/// further but stays navigable (old games.toml's dimmed-card design).
+fn tile(game: &Game, selected: bool, installed: bool) -> impl IntoElement + use<> {
     view()
         .flex_col()
         .items_center()
         .gap(px(8.0))
-        .opacity(move || if selected { 1.0 } else { 0.45 })
+        .opacity(move || match (selected, installed) {
+            (true, true) => 1.0,
+            (true, false) => 0.55,
+            (false, _) => 0.3,
+        })
         .child(
             view()
                 .w(px(340.0))
