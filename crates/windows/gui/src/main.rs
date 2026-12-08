@@ -25,7 +25,7 @@ fn main() -> impl std::process::Termination {
     // platform's warnings (denied windows, failed pipes) land in this
     // file next to the daemon's log instead.
     let log = std::env::var_os("LOCALAPPDATA")
-        .map(|d| std::path::PathBuf::from(d).join("mdrv-ds-windows").join("gui-stderr.log"));
+        .map(|d| std::path::PathBuf::from(d).join("mdrv-ds").join("gui-stderr.log"));
     match log
         .and_then(|p| {
             std::fs::OpenOptions::new()

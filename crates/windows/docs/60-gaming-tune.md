@@ -110,6 +110,6 @@ Widgets (already off), GameBarPresenceWriter (never ran here).
 ## 5. Relation to mdrv-ds
 
 None of this touches the pad path: the daemon, its autostart scheduled
-task (`mdrv-ds-windows daemon`), and HID traffic are independent of the
+task (`mdrv-ds daemon`), and HID traffic are independent of the
 services above. The `timeBeginPeriod(1)` the daemon holds for its
 lifetime is orthogonal to (and safe alongside) this tune.

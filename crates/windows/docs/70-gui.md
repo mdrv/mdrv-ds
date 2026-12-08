@@ -13,12 +13,12 @@ per the mdrv-oq precedent.
   authority. All existing CLI verbs unchanged.
 - Lifecycle: tray icon + window; **shown on launch**, close = hide, quit
   via tray; **no GUI autostart by default** (daemon autostart stays the
-  scheduled task's job) — `mdrv-ds-windows.ps1 gui-autostart on|off|status`
+  scheduled task's job) — `mdrv-ds.ps1 gui-autostart on|off|status`
   registers a second logon task running `open` when wanted. The Start
-  Menu shortcut (`mdrv-ds-windows.ps1 shortcut`) runs `open` too: daemon
+  Menu shortcut (`mdrv-ds.ps1 shortcut`) runs `open` too: daemon
   up if down, then the GUI.
 - Deploys next to the daemon; `.ps1 gui-start` builds nothing, copies
-  `gui\target\release\mdrv-ds-gui.exe` → `%LOCALAPPDATA%\mdrv-ds-windows\`
+  `gui\target\release\mdrv-ds-gui.exe` → `%LOCALAPPDATA%\mdrv-ds\`
   and starts it (no-op when already running).
 - Toolchain: **no pin** (mdrv-oq's rustc 1.99.1 pin is turso-specific;
   this repo builds on current stable).
@@ -111,7 +111,7 @@ needs a decimal point (`1.0`), bools `true`/`false`.
 The log is a ring of the last 200 daemon lines. `Pause` freezes the view
 captured at the press (the ring keeps filling, `Resume` returns to
 live), `Copy` puts the buffer on the clipboard, `Save` writes it to
-`%LOCALAPPDATA%\mdrv-ds-windows\gui-log.txt` and reports the path.
+`%LOCALAPPDATA%\mdrv-ds\gui-log.txt` and reports the path.
 Filtering by substring is deliberately not there yet: 200 lines are
 scannable as-is.
 

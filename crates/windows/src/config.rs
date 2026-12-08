@@ -278,7 +278,7 @@ pub struct Settings {
 #[serde(default)]
 pub struct LauncherCfg {
     /// Full path to the launcher exe. Empty = search: the daemon's
-    /// folder, then %LOCALAPPDATA%\mdrv-ds-windows.
+    /// folder, then %LOCALAPPDATA%\mdrv-ds.
     pub exe: String,
     /// The launcher crossfades game art behind its covers; how long
     /// that fade runs, in milliseconds (0: swap instantly).
@@ -398,7 +398,7 @@ pub fn resolve_for_shim(exe_dir: &Path) -> (PathBuf, Settings) {
     (home, s)
 }
 
-pub const DEFAULT_CONFIG: &str = r#"# mdrv-ds-windows configuration
+pub const DEFAULT_CONFIG: &str = r#"# mdrv-ds configuration
 # Copy to %USERPROFILE%\.config\mdrv-ds\config.toml
 #
 # Chords: hold PS, press a bound button -> action. The chord button press
@@ -444,7 +444,7 @@ mode = 'pass'
 # The fullscreen game launcher. While it is open the daemon drives it
 # with the pad: D-pad = arrows (hold-to-repeat below), cross = Enter,
 # circle = Escape. 'exe' empty = search the daemon's folder, then
-# %LOCALAPPDATA%\mdrv-ds-windows.
+# %LOCALAPPDATA%\mdrv-ds.
 exe = ''
 # How long the launcher crossfades game art behind the covers,
 # in milliseconds (0: swap instantly).
@@ -482,10 +482,10 @@ curve = 1.0
 # Block order: LL LT RL RT LR LB RR RB LX LY RX RY
 #   left stick:  LL(left) LT(top) LR(right) LB(bottom) LX(center) LY(center)
 #   right stick: RL RT RR RB RX RY
-# Dump the live block first:  mdrv-ds-windows calibrate dump
-# Apply this block:           mdrv-ds-windows calibrate apply
-# Restore a dumped backup:    mdrv-ds-windows calibrate restore
-# Native guided recalibration: mdrv-ds-windows calibrate native center|range
+# Dump the live block first:  mdrv-ds calibrate dump
+# Apply this block:           mdrv-ds calibrate apply
+# Restore a dumped backup:    mdrv-ds calibrate restore
+# Native guided recalibration: mdrv-ds calibrate native center|range
 # block = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
 [daemon]

@@ -1,4 +1,4 @@
-# mdrv-ds-windows — DualSense toolkit for FF16
+# mdrv-ds — DualSense toolkit for FF16
 
 Windows sibling of `mdrv-ds` (Linux, `E:\@\x\g\mdrv-ds`). FF16 is the only
 Windows title: the pad must present as a **real DualSense** so its
@@ -52,7 +52,7 @@ DualSense (unmodified, unhidden)
  ffxvi.exe (IAT: CreateFileW/ReadFile/WriteFile/GetOverlappedResult/NtReadFile)
     │                                                            │
     ▼                                                            │
- mdrv-ds.asi shim:                                        mdrv-ds-windows daemon
+ mdrv-ds.asi shim:                                        mdrv-ds daemon
     chord masking (until PS release)                        │ reads same reports (shared HID)
     PS swallow                                              │  - PS+button chords -> actions
     stick dead zone transform                               │  - touchpad -> cursor (SendInput)
@@ -63,7 +63,7 @@ DualSense (unmodified, unhidden)
                                                             │    -> Opus + RL/RR -> haptics TLV
                                                             │    -> 0x36 reports -> pad
                                                             ▼
- mdrv-ds-windows CLI: install/restore/status/monitor/selftest/devices/loopback-probe
+ mdrv-ds CLI: install/restore/status/monitor/selftest/devices/loopback-probe
                       calibrate status|dump|apply|restore|native|reboot
                       bt info|lightbar|rumble|trigger|volume|bench|tone|audio|recover
 ```
@@ -159,13 +159,13 @@ rings-mounted story) and gotchas live in
 [docs/40-calibration.md](docs/40-calibration.md).
 
 ```powershell
-.\mdrv-ds-windows.ps1 calibrate dump      # ALWAYS first: backup -> %APPDATA%\mdrv-ds\calibration-backup.toml
+.\mdrv-ds.ps1 calibrate dump      # ALWAYS first: backup -> %APPDATA%\mdrv-ds\calibration-backup.toml
 # edit block = [...] in config.toml
-.\mdrv-ds-windows.ps1 calibrate apply     # unlock -> write -> commit (prompts; --yes skips)
-.\mdrv-ds-windows.ps1 calibrate restore   # write the dumped backup back
-.\mdrv-ds-windows.ps1 calibrate native range   # guided Sony 0x82 range recalibration
-.\mdrv-ds-windows.ps1 calibrate reboot    # apply pending state / clear pending-reboot
-.\mdrv-ds-windows.ps1 monitor             # verify: symmetric scale, full throw = +-1.00
+.\mdrv-ds.ps1 calibrate apply     # unlock -> write -> commit (prompts; --yes skips)
+.\mdrv-ds.ps1 calibrate restore   # write the dumped backup back
+.\mdrv-ds.ps1 calibrate native range   # guided Sony 0x82 range recalibration
+.\mdrv-ds.ps1 calibrate reboot    # apply pending state / clear pending-reboot
+.\mdrv-ds.ps1 monitor             # verify: symmetric scale, full throw = +-1.00
 ```
 
 Because the mapping is linear (bounds -> 0..255), firmware-side edits
@@ -208,17 +208,17 @@ audible amp — haptics stay at 100% (`haptic_gain` adjusts them
 independently). All hot-reload.
 
 ```powershell
-.\mdrv-ds-windows.ps1 bt info                 # pad + detected transport
-.\mdrv-ds-windows.ps1 bt lightbar 80 40 200    # outputs: state offsets, USB 0x02 / BT 0x31
-.\mdrv-ds-windows.ps1 bt rumble 120 60
-.\mdrv-ds-windows.ps1 bt trigger resistance 3 6
-.\mdrv-ds-windows.ps1 bt volume 0x64           # jack volume unlock
-.\mdrv-ds-windows.ps1 bt bench 30              # 0x36 streaming, write-latency stats
-.\mdrv-ds-windows.ps1 bt tone --jack --seconds 8   # Phase-1 tone (INIT+unlock+0x35)
-.\mdrv-ds-windows.ps1 bt audio --game --seconds 60 # manual sink: process loopback of ffxvi
-.\mdrv-ds-windows.ps1 bt recover               # idle CRC'd 0x31 burst (post-kill first aid)
-.\mdrv-ds-windows.ps1 devices                  # render endpoints + mix channel counts
-.\mdrv-ds-windows.ps1 loopback-probe <pid> --seconds 30 --channels 4
+.\mdrv-ds.ps1 bt info                 # pad + detected transport
+.\mdrv-ds.ps1 bt lightbar 80 40 200    # outputs: state offsets, USB 0x02 / BT 0x31
+.\mdrv-ds.ps1 bt rumble 120 60
+.\mdrv-ds.ps1 bt trigger resistance 3 6
+.\mdrv-ds.ps1 bt volume 0x64           # jack volume unlock
+.\mdrv-ds.ps1 bt bench 30              # 0x36 streaming, write-latency stats
+.\mdrv-ds.ps1 bt tone --jack --seconds 8   # Phase-1 tone (INIT+unlock+0x35)
+.\mdrv-ds.ps1 bt audio --game --seconds 60 # manual sink: process loopback of ffxvi
+.\mdrv-ds.ps1 bt recover               # idle CRC'd 0x31 burst (post-kill first aid)
+.\mdrv-ds.ps1 devices                  # render endpoints + mix channel counts
+.\mdrv-ds.ps1 loopback-probe <pid> --seconds 30 --channels 4
 ```
 
 **Forward to external speakers/DAC** (Linux `speaker_output = "forward"`
@@ -277,10 +277,10 @@ same thing).
 ## Chords + touchpad mouse
 
 ```powershell
-.\mdrv-ds-windows.ps1 daemon-start        # resident; chords + touchpad mouse
-.\mdrv-ds-windows.ps1 mouse toggle        # or bind r3 = 'mdrv:mouse-toggle'
-.\mdrv-ds-windows.ps1 buttons             # verify the button map live
-.\mdrv-ds-windows.ps1 daemon-stop
+.\mdrv-ds.ps1 daemon-start        # resident; chords + touchpad mouse
+.\mdrv-ds.ps1 mouse toggle        # or bind r3 = 'mdrv:mouse-toggle'
+.\mdrv-ds.ps1 buttons             # verify the button map live
+.\mdrv-ds.ps1 daemon-stop
 ```
 
 Touchpad gestures (mouse mode on, `touch_mode = 'relative'` default):
@@ -334,17 +334,17 @@ inert for movement (chords own the pad; no cursor wiggling mid-chord).
 ## Build & run
 
 ```powershell
-.\mdrv-ds-windows.ps1 build      # cargo build --release + install shim
-.\mdrv-ds-windows.ps1 status
-.\mdrv-ds-windows.ps1 autostart on    # daemon at logon (hidden task, no time cap)
-.\mdrv-ds-windows.ps1 restore    # remove shim (config kept)
+.\mdrv-ds.ps1 build      # cargo build --release + install shim
+.\mdrv-ds.ps1 status
+.\mdrv-ds.ps1 autostart on    # daemon at logon (hidden task, no time cap)
+.\mdrv-ds.ps1 restore    # remove shim (config kept)
 ```
 
 ### Start Menu shortcut
 
 ```powershell
-.\mdrv-ds-windows.ps1 shortcut         # Start Menu entry "mdrv-ds-windows"
-.\mdrv-ds-windows.ps1 shortcut-remove  # delete it
+.\mdrv-ds.ps1 shortcut         # Start Menu entry "mdrv-ds"
+.\mdrv-ds.ps1 shortcut-remove  # delete it
 ```
 
 The entry runs this script's `open` verb (daemon up if down, then the tray
@@ -356,12 +356,12 @@ breaks only if the repo moves (re-run `shortcut` after moving it).
 Optional GUI at logon (off by default — the daemon task is independent):
 
 ```powershell
-.\mdrv-ds-windows.ps1 gui-autostart on|off|status
+.\mdrv-ds.ps1 gui-autostart on|off|status
 ```
 
 `autostart on` self-deploys the daemon to
-`%LOCALAPPDATA%\mdrv-ds-windows\` and registers a hidden logon scheduled
-task (`mdrv-ds-windows daemon`, no execution-time cap, duplicates
+`%LOCALAPPDATA%\mdrv-ds\` and registers a hidden logon scheduled
+task (`mdrv-ds daemon`, no execution-time cap, duplicates
 ignored). The task runs `daemon --detach`: the CLI detaches from its
 console and re-spawns itself windowless with output on
 `daemon.log` — no terminal coupling, closing windows never kills it.
@@ -434,8 +434,8 @@ PS swallow; the daemon and `calibrate` work without any game files.
 | `src/pad.rs`                        | SetupDi/HidD pad enumeration (gamepad collection)   |
 | `src/config.rs`                     | TOML schema, Linux-parity config resolution         |
 | `src/ffi.rs`                        | Raw Windows FFI (kernel32/setupapi/hid/user32)      |
-| `src/bin/mdrv-ds-windows.rs`        | CLI (status/install/daemon/devices/calibrate/bt/..) |
-| `mdrv-ds-windows.ps1`               | PowerShell wrapper (build/daemon-start/..)          |
+| `src/bin/mdrv-ds.rs`        | CLI (status/install/daemon/devices/calibrate/bt/..) |
+| `mdrv-ds.ps1`               | PowerShell wrapper (build/daemon-start/..)          |
 
-Daemon log: `%LOCALAPPDATA%\mdrv-ds-windows\daemon.log` (truncated per
+Daemon log: `%LOCALAPPDATA%\mdrv-ds\daemon.log` (truncated per
 start; jack latch edges, route engages, sink source lines, chord fires).

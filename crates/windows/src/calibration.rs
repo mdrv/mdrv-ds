@@ -173,7 +173,7 @@ impl FeaturePad {
 
 pub fn block_to_toml(block: &[u16; 12]) -> String {
     let names = ["LL", "LT", "RL", "RT", "LR", "LB", "RR", "RB", "LX", "LY", "RX", "RY"];
-    let mut s = String::from("# mdrv-ds-windows calibration backup\n[calibration]\nblock = [");
+    let mut s = String::from("# mdrv-ds calibration backup\n[calibration]\nblock = [");
     s.push_str(
         &block
             .iter()

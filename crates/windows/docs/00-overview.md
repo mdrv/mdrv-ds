@@ -1,4 +1,4 @@
-# mdrv-ds-windows — overview
+# mdrv-ds — overview
 
 Companion doc set for the README (quick start lives there). Style follows
 the Linux mdrv-ds docs at `E:\@\x\m\v270\mdrv-ds\`. Date: 2026-11-24.
@@ -27,7 +27,7 @@ Deployed and verified end-to-end:
    in `ffxvi.exe`; stick dead zone (`[input]`), PS-led chord masking
    (`[chords]`, Linux-parity semantics), PS swallow, and BT inter-frame
    neutralization. Selftest-verifiable without launching the game.
-2. **Daemon** (`mdrv-ds-windows daemon`): chords (touchpad-as-mouse with
+2. **Daemon** (`mdrv-ds daemon`): chords (touchpad-as-mouse with
    laptop-style relative movement, tap-to-click, drag and long-press /
    PS+press right click via SendInput), transport-aware keep-alive,
    optional continuous BT audio sink, USB jack routing.

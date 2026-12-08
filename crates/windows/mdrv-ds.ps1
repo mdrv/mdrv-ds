@@ -11,7 +11,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $MyInvocation.MyCommand.Path
-$cli = Join-Path $repo 'target\release\mdrv-ds-windows.exe'
+$cli = Join-Path $repo 'target\release\mdrv-ds.exe'
 
 if ($Action -eq 'build') {
     cargo build --release --manifest-path (Join-Path $repo 'Cargo.toml')
@@ -20,13 +20,13 @@ if ($Action -eq 'build') {
 }
 
 if ($Action -eq 'daemon-start') {
-    if (-not (Test-Path $cli)) { throw "CLI not built: $cli (run: .\mdrv-ds-windows.ps1 build)" }
+    if (-not (Test-Path $cli)) { throw "CLI not built: $cli (run: .\mdrv-ds.ps1 build)" }
     $existing = Get-Process mdrv-ds-daemon -ErrorAction SilentlyContinue
     if ($existing) {
         "daemon already running (pid $($existing.Id)) - use daemon-stop first"
         exit 0
     }
-    $run = "$env:LOCALAPPDATA\mdrv-ds-windows"
+    $run = "$env:LOCALAPPDATA\mdrv-ds"
     New-Item -ItemType Directory -Force -Path $run > $null
     Copy-Item $cli "$run\mdrv-ds-daemon.exe" -Force
     # --detach: the CLI closes its console, re-spawns itself windowless
@@ -44,7 +44,7 @@ if ($Action -eq 'daemon-start') {
 if ($Action -eq 'autostart') {
     # Delegates to the CLI verb (self-deploys the daemon exe + registers
     # the hidden logon task via schtasks XML).
-    if (-not (Test-Path $cli)) { throw "CLI not built: $cli (run: .\mdrv-ds-windows.ps1 build)" }
+    if (-not (Test-Path $cli)) { throw "CLI not built: $cli (run: .\mdrv-ds.ps1 build)" }
     $mode = if ($Rest) { $Rest[0] } else { 'status' }
     & $cli autostart $mode
     exit $LASTEXITCODE
@@ -67,23 +67,23 @@ if ($Action -eq 'shortcut') {
     # Start Menu entry that runs this script's `open` verb, so the repo
     # stays the single source of truth (no installer, no copied launch
     # logic). -File needs an absolute path and quoting.
-    $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'mdrv-ds-windows.lnk'
+    $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'mdrv-ds.lnk'
     $shell = New-Object -ComObject WScript.Shell
     $s = $shell.CreateShortcut($lnk)
     $s.TargetPath = (Get-Command powershell.exe).Source
     $s.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" open"
     $s.WorkingDirectory = $repo
-    $ico = "$env:LOCALAPPDATA\mdrv-ds-windows\icon.ico"
+    $ico = "$env:LOCALAPPDATA\mdrv-ds\icon.ico"
     if (-not (Test-Path $ico)) { $ico = Join-Path $repo 'gui\icon.ico' }
     if (Test-Path $ico) { $s.IconLocation = $ico }
-    $s.Description = 'mdrv-ds-windows - DualSense audio, haptics and input'
+    $s.Description = 'mdrv-ds - DualSense audio, haptics and input'
     $s.Save()
     "shortcut written: $lnk"
     exit 0
 }
 
 if ($Action -eq 'shortcut-remove') {
-    $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'mdrv-ds-windows.lnk'
+    $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'mdrv-ds.lnk'
     if (Test-Path $lnk) { Remove-Item $lnk -Force; "shortcut removed: $lnk" } else { "no shortcut at $lnk" }
     exit 0
 }
@@ -93,7 +93,7 @@ if ($Action -eq 'gui-autostart') {
     # `open` verb as the Start Menu shortcut; the daemon task may already
     # run, `open` no-ops then.
     $mode = if ($Rest) { $Rest[0] } else { 'status' }
-    $task = 'mdrv-ds-windows gui'
+    $task = 'mdrv-ds-gui'
     if ($mode -eq 'status') {
         # schtasks writes its "not found" to stderr, which Stop turns into
         # a terminating error here — so treat any throw as "off".
@@ -122,7 +122,7 @@ if ($Action -eq 'gui-start') {
         "gui already running (tray icon should be visible) - quit via tray to relaunch"
         exit 0
     }
-    $run = "$env:LOCALAPPDATA\mdrv-ds-windows"
+    $run = "$env:LOCALAPPDATA\mdrv-ds"
     New-Item -ItemType Directory -Force -Path $run > $null
     Copy-Item $guiSrc "$run\mdrv-ds-gui.exe" -Force
     # Taskbar/titlebar icon source (LoadImageW); tray glyph is embedded in the exe.
@@ -134,7 +134,7 @@ if ($Action -eq 'gui-start') {
 }
 
 if (-not (Test-Path $cli)) {
-    throw "CLI not built yet: $cli (run: .\mdrv-ds-windows.ps1 build)"
+    throw "CLI not built yet: $cli (run: .\mdrv-ds.ps1 build)"
 }
 
 $cliArgs = @($Action)

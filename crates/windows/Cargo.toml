@@ -8,8 +8,8 @@ name = "mdrv_ds"
 crate-type = ["rlib", "cdylib"]
 
 [[bin]]
-name = "mdrv-ds-windows"
-path = "src/bin/mdrv-ds-windows.rs"
+name = "mdrv-ds"
+path = "src/bin/mdrv-ds.rs"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

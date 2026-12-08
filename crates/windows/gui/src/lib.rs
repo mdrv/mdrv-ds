@@ -1,4 +1,4 @@
-//! mdrv-ds GUI: tray-resident dashboard for the mdrv-ds-windows daemon.
+//! mdrv-ds GUI: tray-resident dashboard for the mdrv-ds daemon.
 //!
 //! The window is the dashboard (hidden at start; opened from the tray),
 //! organized into four tabs: Status, Knobs, Chords, Log. A std::thread
@@ -338,14 +338,14 @@ fn restart_daemon() -> Result<(), String> {
         .or_else(|| {
             std::env::var_os("LOCALAPPDATA").map(|l| {
                 std::path::PathBuf::from(l)
-                    .join("mdrv-ds-windows")
+                    .join("mdrv-ds")
                     .join("mdrv-ds-daemon.exe")
             })
         })
         .filter(|p| p.exists());
     let Some(exe) = exe else {
         return Err(
-            "mdrv-ds-daemon.exe not found next to the GUI or in %LOCALAPPDATA%\\mdrv-ds-windows"
+            "mdrv-ds-daemon.exe not found next to the GUI or in %LOCALAPPDATA%\\mdrv-ds"
                 .to_owned(),
         );
     };
@@ -1878,7 +1878,7 @@ fn log_tab(logtail: Signal<String>) -> impl IntoElement {
 fn log_dump_path() -> Option<PathBuf> {
     std::env::var("LOCALAPPDATA")
         .ok()
-        .map(|d| PathBuf::from(d).join("mdrv-ds-windows").join("gui-log.txt"))
+        .map(|d| PathBuf::from(d).join("mdrv-ds").join("gui-log.txt"))
 }
 
 // ---------------------------------------------------------- app

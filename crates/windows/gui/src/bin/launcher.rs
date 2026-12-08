@@ -27,7 +27,7 @@ fn main() -> impl std::process::Termination {
     // A windows-subsystem exe: stderr goes nowhere, so the platform's
     // warnings land in this file next to the gui's own log.
     let log = std::env::var_os("LOCALAPPDATA").map(|d| {
-        let dir = std::path::PathBuf::from(d).join("mdrv-ds-windows");
+        let dir = std::path::PathBuf::from(d).join("mdrv-ds");
         let _ = std::fs::create_dir_all(&dir);
         dir.join("launcher-stderr.log")
     });

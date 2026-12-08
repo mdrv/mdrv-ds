@@ -28,7 +28,7 @@ fn main() {
             ffi::FreeConsole();
         }
         let run = std::env::var("LOCALAPPDATA").unwrap_or_default();
-        let dir = std::path::Path::new(&run).join("mdrv-ds-windows");
+        let dir = std::path::Path::new(&run).join("mdrv-ds");
         let _ = std::fs::create_dir_all(&dir);
         // TRUNCATE per run: daemon.log always reflects the CURRENT daemon,
         // in a single encoding (UTF-8). Mixed UTF-16 redirects from other
@@ -100,9 +100,9 @@ fn main() {
 
 fn usage() {
     println!(
-        "mdrv-ds-windows — DualSense toolkit for FF16 (dead zone, chords, touchpad mouse, NVS calibration)\n\
+        "mdrv-ds — DualSense toolkit for FF16 (dead zone, chords, touchpad mouse, NVS calibration)\n\
          \n\
-         usage: mdrv-ds-windows <command> [args]\n\
+         usage: mdrv-ds <command> [args]\n\
          \n\
          commands:\n\
            status                     pad, shim and config state\n\
@@ -141,7 +141,7 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
 
 // ---- logon autostart (scheduled task via schtasks XML) ---------------------
 
-const AUTOSTART_TASK: &str = "mdrv-ds-windows daemon";
+const AUTOSTART_TASK: &str = "mdrv-ds-daemon";
 
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -154,7 +154,7 @@ fn autostart_xml(exe: &str) -> String {
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>mdrv-ds-windows daemon (DualSense toolkit for FF16)</Description>
+    <Description>mdrv-ds daemon (DualSense toolkit for FF16)</Description>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
@@ -205,7 +205,7 @@ fn schtasks(args: &[&str]) -> (i32, String) {
 
 fn daemon_deploy_self() -> Result<std::path::PathBuf, String> {
     let run = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let dir = std::path::Path::new(&run).join("mdrv-ds-windows");
+    let dir = std::path::Path::new(&run).join("mdrv-ds");
     let _ = std::fs::create_dir_all(&dir);
     let deployed = dir.join("mdrv-ds-daemon.exe");
     let me = std::env::current_exe().unwrap_or(deployed.clone());
@@ -252,7 +252,7 @@ fn autostart_verb(args: &[String]) -> i32 {
         Err(_) if running.is_some() => {
             // daemon holds the exe lock; registering still works
             std::path::Path::new(&std::env::var("LOCALAPPDATA").unwrap_or_default())
-                .join("mdrv-ds-windows")
+                .join("mdrv-ds")
                 .join("mdrv-ds-daemon.exe")
         }
         Err(e) => {
@@ -581,14 +581,14 @@ fn launcher_exe(cfg: &config::Settings) -> std::path::PathBuf {
     }
     let installed = std::env::var("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
-        .map(|p| p.join("mdrv-ds-windows").join("mdrv-ds-launcher.exe"))
+        .map(|p| p.join("mdrv-ds").join("mdrv-ds-launcher.exe"))
         .unwrap_or(sibling);
     installed
 }
 
 fn mouse_state_path() -> PathBuf {    let base = std::env::var("LOCALAPPDATA")
         .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into());
-    Path::new(&base).join("mdrv-ds-windows").join("mouse-mode")
+    Path::new(&base).join("mdrv-ds").join("mouse-mode")
 }
 
 fn mouse_mode_on() -> bool {
@@ -1092,7 +1092,7 @@ fn daemon() -> i32 {
     let (cfg_path, cfg) = load_settings();
     let engine = std::sync::Arc::new(std::sync::Mutex::new(chords::Engine::new(&cfg.chords)));
     let margin = cfg.daemon.margin;
-    println!("mdrv-ds-windows daemon");
+    println!("mdrv-ds daemon");
     println!("  config: {}", cfg_path.display());
     println!("  chords: {}", engine.lock().unwrap().chords().len());
     for c in engine.lock().unwrap().chords() {
