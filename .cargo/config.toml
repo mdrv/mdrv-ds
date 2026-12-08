@@ -1,0 +1,6 @@
+# The Windows daemon's vendored Opus (audiopus_sys 0.2, static) declares a
+# pre-3.5 cmake_minimum_required, which CMake 4 refuses to configure. Cargo
+# collects .cargo/config.toml by walking up from the invocation directory,
+# so this applies to the excluded crates/windows subtree as well.
+[env]
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"

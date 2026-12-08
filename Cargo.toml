@@ -2,9 +2,10 @@
 resolver = "2"
 members = ["crates/core", "crates/linux", "crates/shell", "examples/clock"]
 default-members = ["crates/core", "crates/linux", "crates/shell", "examples/clock"]
-# crates/windows joins the workspace once the Windows daemon is imported
-# from github.com/mdrv/mdrv-ds-windows (see crates/windows/README.md);
-# it must stay out of default-members so Linux `cargo check` stays green.
+# crates/windows (the subtree-imported Windows daemon) is a nested
+# workspace of its own: wasapi/audiopus must stay out of the Linux
+# default-members build, so the parent excludes the whole subtree.
+exclude = ["crates/windows"]
 
 [workspace.package]
 version = "0.0.1"
