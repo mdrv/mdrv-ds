@@ -1,0 +1,483 @@
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+
+pub const CONFIG_DIR: &str = "mdrv-ds";
+pub const CONFIG_FILE_NAME: &str = "config.toml";
+pub const GAME_CONFIG_FILE_NAME: &str = "mdrv-ds.toml";
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct PsCfg {
+    /// "pass" (games see PS) or "swallow" (only mdrv-ds chords see PS).
+    pub mode: String,
+}
+
+impl Default for PsCfg {
+    fn default() -> Self {
+        Self {
+            mode: "pass".into(),
+        }
+    }
+}
+
+impl PsCfg {
+    pub fn swallow(&self) -> bool {
+        self.mode.eq_ignore_ascii_case("swallow")
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ChordsCfg {
+    /// button name -> action string (`shell:<command>` or `mdrv:mouse-toggle`).
+    /// Flattened: the bindings are INLINE keys of the `[chords]` table
+    /// (`touchpad = 'mdrv:mouse-toggle'`), not a nested `map = { .. }`.
+    #[serde(flatten)]
+    pub map: std::collections::BTreeMap<String, String>,
+    /// Analog pull (percent) L2/R2 chords fire past; everything else
+    /// keeps the same threshold for down vs up.
+    pub trigger_threshold: u8,
+}
+
+impl Default for ChordsCfg {
+    fn default() -> Self {
+        Self {
+            map: Default::default(),
+            trigger_threshold: 25,
+        }
+    }
+}
+
+impl ChordsCfg {
+    /// Accept both `[chords]` inline keys (toml table) and explicit usage.
+    pub fn from_table(t: std::collections::BTreeMap<String, String>) -> Self {
+        Self {
+            map: t,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct InputCfg {
+    pub enabled: bool,
+    pub inner_dz: f64,
+    pub outer_dz: f64,
+    pub curve: f64,
+}
+
+impl Default for InputCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            inner_dz: 0.08,
+            outer_dz: 0.04,
+            curve: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct CalibrationCfg {
+    /// Manual finetune block, 12 u16 ADC values in pad block order:
+    /// LL LT RL RT LR LB RR RB LX LY RX RY
+    /// (left/right stick L(eft)/T(op)/R(ight)/B(ottom) bounds + centers).
+    /// Applied by `calibrate apply`; absent = leave pad untouched.
+    pub block: Option<[u16; 12]>,
+}
+
+/// Touchpad interaction style for touchpad-as-mouse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TouchMode {
+    /// Laptop-style: finger movement moves the cursor relatively;
+    /// surface tap = left click; long physical press = right click;
+    /// press + move = drag.
+    #[default]
+    Relative,
+    /// Legacy: the pad surface maps 1:1 onto the desktop.
+    Absolute,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct DaemonCfg {
+    /// Touchpad-as-mouse active area margin in pad pixels (absolute mode).
+    pub margin: u16,
+    /// Touchpad interaction style (see [TouchMode]).
+    pub touch_mode: TouchMode,
+    /// Relative-mode gain (pad pixels -> cursor pixels).
+    pub touch_sens: f64,
+    /// Surface tap shorter than this (ms) = left click.
+    pub tap_ms: u64,
+    /// Physical touchpad press held this long (ms) = right click.
+    pub long_ms: u64,
+}
+
+impl Default for DaemonCfg {
+    fn default() -> Self {
+        Self {
+            margin: 24,
+            touch_mode: TouchMode::Relative,
+            touch_sens: 1.5,
+            tap_ms: 200,
+            long_ms: 450,
+        }
+    }
+}
+
+/// BT audio output route. "auto" (default) follows the physical 3.5 mm
+/// jack (daemon-fed detect latch): headset plugged -> jack, else the
+/// internal speaker. "jack"/"speaker" force a fixed route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Route {
+    #[default]
+    Auto,
+    Jack,
+    Speaker,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct BtCfg {
+    /// Experimental: stream system audio (CABLE Output capture) to the pad
+    /// over Bluetooth as 0x36 reports. Keep false unless testing.
+    pub audio: bool,
+    /// Output route for the BT audio stream (see [Route]).
+    pub route: Route,
+    /// Headphone/speaker volume percent (mapped through `curve`).
+    pub volume: u8,
+    /// Volume-curve semantics for `volume` (same values as `[usb] curve`;
+    /// default perceptual).
+    pub curve: VolumeCurve,
+    /// Opus CBR bitrate; multiples of 800, max 160000.
+    pub bitrate: i32,
+    /// Use 0xFE in the 0x36 control TLV — suppresses the mic uplink and
+    /// the per-report echo frames that flood HID readers over BTHENUM.
+    pub no_mic: bool,
+    /// Derive REAL haptics from the game's RL/RR channels via process
+    /// loopback of ffxvi.exe (requires the game's quad stream — set the
+    /// 4-channel "CABLE In 16ch" endpoint as the Windows default output
+    /// and launch the game AFTER that). Stereo fallback sends no haptics.
+    pub haptics: bool,
+    /// Haptics PCM gain (1.0 = direct RL/RR average into s8).
+    pub haptic_gain: f32,
+    /// Forward the game's music to an external render endpoint whenever
+    /// the pad's jack is EMPTY (pad speaker would otherwise play it);
+    /// with the jack plugged, music returns to the headset. Haptics
+    /// always stay on the pad. Daemon restart to toggle.
+    pub forward: bool,
+    /// Friendly-name substring of the forward endpoint (e.g. "JA11");
+    /// empty = Windows default render device.
+    pub forward_device: String,
+    /// Forward render endpoint buffer in milliseconds — this IS the fixed
+    /// music delay (the buffer is pre-filled at start). Lower = less
+    /// delay, higher underrun risk under load. 40 default; 20-25 works on
+    /// most USB DACs. Applies at sink (re)start.
+    pub forward_buffer_ms: u32,
+}
+
+impl Default for BtCfg {
+    fn default() -> Self {
+        Self {
+            audio: false,
+            route: Route::Auto,
+            volume: 100,
+            curve: VolumeCurve::Perceptual,
+            bitrate: 160_000,
+            no_mic: true,
+            haptics: true,
+            haptic_gain: 1.0,
+            forward: false,
+            forward_device: String::new(),
+            forward_buffer_ms: 40,
+        }
+    }
+}
+
+/// Volume-curve semantics for the pad's amp bytes: the byte is linear in
+/// attenuation while perceived loudness is roughly a cube law (byte 50/100
+/// sounds like ~10-12%), so "percent" inputs get a cbrt mapping by default.
+/// Note the Windows endpoint (mixer) volume stacks multiplicatively on top
+/// of this byte — keep the mixer at 100% and tune here (or vice versa).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum VolumeCurve {
+    Linear,
+    #[default]
+    Perceptual,
+}
+
+/// Map a user-facing volume percent to the amp byte under a curve.
+/// Perceptual: byte = round(127 * cbrt(pct/100)) — 50 -> 101, 25 -> 80,
+/// 100 -> 127 (the register's true max, matching mixer 100%).
+pub fn vol_byte(pct: u8, curve: VolumeCurve) -> u8 {
+    match curve {
+        VolumeCurve::Linear => pct.min(0x7F),
+        VolumeCurve::Perceptual => {
+            let p = f64::from(pct.min(100)) / 100.0;
+            (127.0 * p.cbrt()).round() as u8
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct UsbCfg {
+    /// Main-audio volume over USB, in percent of perceived loudness
+    /// (mapped through `curve`): scales the audible FL/FR pair via the HID
+    /// headphone/speaker volume bytes. The RL/RR haptic pair is NOT
+    /// affected — separate transducers with their own amp path — so
+    /// haptics always stay at 100%.
+    pub volume: u8,
+    /// How `volume` maps to the amp byte: "perceptual" (default — 50
+    /// really sounds like half) or "linear" (raw byte semantics).
+    pub curve: VolumeCurve,
+    /// Output route over USB (see [Route]); "auto" (default) follows the
+    /// physical 3.5 mm jack. The shim's sticky-path rewrite honors the
+    /// same value (game-dir config wins there).
+    pub route: Route,
+    /// USB-forward render buffer in milliseconds (the fixed music delay
+    /// on the USB path; the BT path uses [bt] forward_buffer_ms). Lower =
+    /// less delay, higher underrun risk.
+    pub forward_buffer_ms: u32,
+}
+
+impl Default for UsbCfg {
+    fn default() -> Self {
+        Self {
+            volume: 100,
+            curve: VolumeCurve::Perceptual,
+            route: Route::Auto,
+            forward_buffer_ms: 25,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct Settings {
+    pub ps: PsCfg,
+    pub chords: ChordsCfg,
+    pub input: InputCfg,
+    pub calibration: CalibrationCfg,
+    pub daemon: DaemonCfg,
+    pub bt: BtCfg,
+    pub usb: UsbCfg,
+    pub capture: CaptureCfg,
+}
+
+/// Share-button screenshot options ([capture]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct CaptureCfg {
+    /// Save folder for Share-button screenshots. Empty = the Windows
+    /// default, %USERPROFILE%\Pictures\Screenshots (created on demand).
+    pub dir: String,
+    /// Play the synthesized camera shutter click after a shot
+    /// (winmm PlaySoundW, default output device).
+    pub sound: bool,
+    /// Override the synthesized click with your own wav (full path).
+    pub sound_file: String,
+    /// Shot toast opacity, percent (the GUI holds the card at this
+    /// opacity, then fades it out; 50 gives the PS5 feel).
+    pub toast_opacity: u8,
+    /// Where the shot toast shows: "top"|"bottom" x "left"|"center"|
+    /// "right", e.g. "top-left", "bottom-center". Junk = "top-left".
+    pub toast_pos: String,
+}
+
+impl Default for CaptureCfg {
+    fn default() -> Self {
+        Self {
+            dir: String::new(),
+            sound: true,
+            sound_file: String::new(),
+            toast_opacity: 50,
+            toast_pos: "top-left".into(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(path: &Path) -> std::io::Result<Settings> {
+        let raw = std::fs::read_to_string(path)?;
+        let s: Settings = toml::from_str(&raw)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        Ok(s)
+    }
+
+    pub fn load_or_default(path: &Path) -> Settings {
+        Self::load(path).unwrap_or_default()
+    }
+}
+
+/// Primary config root on Windows: %APPDATA%\mdrv-ds\config.toml.
+pub fn home_config_path() -> PathBuf {
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| {
+        let home =
+            std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\Administrator".into());
+        format!("{home}\\AppData\\Roaming")
+    });
+    Path::new(&base).join(CONFIG_DIR).join(CONFIG_FILE_NAME)
+}
+
+/// Resolution order for the in-game shim: game-dir mdrv-ds.toml override,
+/// then the home config, then defaults.
+pub fn resolve_for_shim(exe_dir: &Path) -> (PathBuf, Settings) {
+    let game = exe_dir.join(GAME_CONFIG_FILE_NAME);
+    if game.exists() {
+        let s = Settings::load_or_default(&game);
+        return (game, s);
+    }
+    let home = home_config_path();
+    let s = Settings::load_or_default(&home);
+    (home, s)
+}
+
+pub const DEFAULT_CONFIG: &str = r#"# mdrv-ds-windows configuration
+# Copy to %APPDATA%\mdrv-ds\config.toml
+#
+# Chords: hold PS, press a bound button -> action. The chord button press
+# (and PS, in swallow mode) is masked from the game's report copy until
+# PS is released, so FF16 never sees them.
+# Apply changes by restarting the game (shim) / the daemon.
+
+[ps]
+# "pass" (default) = games see PS presses; "swallow" = PS bit stripped —
+# only mdrv-ds chords see the PS button.
+mode = 'pass'
+
+[chords]
+# Button names: south|cross, east|circle, west|square, north|triangle,
+#   l1, r1, l3, r3, l2, r2 (analog), share|create, options|start,
+#   touchpad
+# 'trigger_threshold' = percent of full L2/R2 pull a chord needs
+#   (default 25). Volume actions 'mdrv:vol-up'/'mdrv:vol-down' repeat
+#   while held; any action can carry an explicit '@delay/repeat' (ms),
+#   e.g. 'mdrv:vol-down@300/120'.
+# Actions: 'shell:<command>' runs via powershell; 'mdrv:mouse-toggle'
+#   toggles touchpad-as-mouse; 'mdrv:shot' = daemon captures the whole
+#   screen itself (PNG + shutter + GUI card). Built-in key combos (the
+#   daemon sends them): 'mdrv:snip' = Win+Shift+S snip, 'mdrv:shot-full'
+#   = Win+PrtScn (saved to Pictures\Screenshots), 'mdrv:clip-save' =
+#   Game Bar save last 30 s, 'mdrv:rec' = toggle recording,
+#   'mdrv:gamebar', 'mdrv:vol-up'/'mdrv:vol-down'/'mdrv:mute',
+#   'mdrv:play', 'mdrv:next'/'mdrv:prev', 'mdrv:desktop',
+#   'mdrv:task-view', 'mdrv:vd-left'/'mdrv:vd-right' (virtual desktops).
+#   'mdrv:dantetl-overlay'/'mdrv:dantetl-capture' drive the DanteTL
+#   overlay app directly over its local pipe (no keyboard needed).
+#   Any other combo: 'keys:<mods>+<key>', e.g. 'keys:win+alt+g'. Key
+#   names: win ctrl shift alt tab enter esc space del ins home end pgup
+#   pgdn arrows prtsc volup voldown mute play next prev stop f1..f24,
+#   single letters/digits, or hex 0xNN. Last part = tapped key.
+# Examples:
+# share = 'mdrv:shot'
+# touchpad = 'mdrv:mouse-toggle'
+# r3 = 'mdrv:mouse-toggle'
+
+[capture]
+# Share-button (PS5-style) screenshots: the daemon captures the whole
+# virtual desktop itself and saves a PNG. 'dir' empty = the Windows
+# default %USERPROFILE%\Pictures\Screenshots. 'sound' plays a
+# synthesized camera shutter click on the default output device;
+# 'sound_file' swaps in your own wav (full path). 'toast_opacity' is
+# how opaque the GUI's shot card stays (percent, 0-100; 50 feels like
+# the PS5). 'toast_pos' places the card: top|bottom x left|center|
+# right, e.g. 'top-left', 'bottom-center'.
+dir = ''
+sound = true
+sound_file = ''
+toast_opacity = 50
+toast_pos = 'top-left'
+
+[input]
+# Radial stick dead zone applied by the in-game shim (fractions of throw).
+# Firmware-level alternative: [calibration] block via `calibrate apply`.
+enabled = true
+inner_dz = 0.08
+outer_dz = 0.04
+curve = 1.0
+
+[calibration]
+# Firmware-level stick calibration (DualSense NVS finetune block, 12 u16).
+# Block order: LL LT RL RT LR LB RR RB LX LY RX RY
+#   left stick:  LL(left) LT(top) LR(right) LB(bottom) LX(center) LY(center)
+#   right stick: RL RT RR RB RX RY
+# Dump the live block first:  mdrv-ds-windows calibrate dump
+# Apply this block:           mdrv-ds-windows calibrate apply
+# Restore a dumped backup:    mdrv-ds-windows calibrate restore
+# Native guided recalibration: mdrv-ds-windows calibrate native center|range
+# block = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+[daemon]
+# Touchpad-as-mouse active-area margin (pad pixels, pad is 1920x1080).
+margin = 24
+
+[bt]
+# EXPERIMENTAL (validated once, end-to-end): stream system audio to the
+# pad over Bluetooth (WASAPI CABLE Output capture -> resample 45k ->
+# Opus CBR -> 0x36 reports). Requires VB-CABLE as the default output.
+# Keep audio = false unless testing: killing the daemon mid-stream can
+# wedge the pad until it is power-cycled (PS ~10 s).
+audio = false
+jack = true
+volume = 100
+bitrate = 160000
+"#;
+
+pub fn write_default_config(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, DEFAULT_CONFIG)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vol_byte_perceptual() {
+        assert_eq!(vol_byte(0, VolumeCurve::Perceptual), 0);
+        assert_eq!(vol_byte(100, VolumeCurve::Perceptual), 127);
+        assert_eq!(vol_byte(50, VolumeCurve::Perceptual), 101);
+        assert_eq!(vol_byte(25, VolumeCurve::Perceptual), 80);
+        assert_eq!(vol_byte(75, VolumeCurve::Perceptual), 115);
+        assert_eq!(vol_byte(200, VolumeCurve::Perceptual), 127); // clamped
+    }
+
+    #[test]
+    fn vol_byte_linear() {
+        assert_eq!(vol_byte(50, VolumeCurve::Linear), 50);
+        assert_eq!(vol_byte(100, VolumeCurve::Linear), 100);
+        assert_eq!(vol_byte(200, VolumeCurve::Linear), 0x7F); // clamped
+    }
+
+    #[test]
+    fn config_parses_curve() {
+        let s: Settings = toml::from_str("[usb]\nvolume = 50\ncurve = 'linear'").unwrap();
+        assert_eq!(s.usb.volume, 50);
+        assert_eq!(s.usb.curve, VolumeCurve::Linear);
+        let d: Settings = toml::from_str("").unwrap();
+        assert_eq!(d.usb.curve, VolumeCurve::Perceptual);
+        assert_eq!(d.bt.curve, VolumeCurve::Perceptual);
+    }
+
+    #[test]
+    fn chords_flatten_inline_keys() {
+        // regression: without #[serde(flatten)] the inline bindings were
+        // silently ignored (unknown fields) and the map defaulted EMPTY —
+        // "chords: 0" with valid-looking configs
+        let s: Settings =
+            toml::from_str("[chords]\ntouchpad = 'mdrv:mouse-toggle'\nr3 = 'mdrv:mouse-toggle'\n")
+                .unwrap();
+        assert_eq!(s.chords.map.len(), 2, "inline bindings must be captured");
+        assert_eq!(s.chords.map.get("r3").unwrap(), "mdrv:mouse-toggle");
+        let e: Settings = toml::from_str("").unwrap();
+        assert!(e.chords.map.is_empty());
+    }
+}

@@ -1,0 +1,6 @@
+﻿/target
+/gui/target
+
+# machine-local runtime state (revert snapshots), never commit
+tools/gaming-tune/gaming-tune-state.json
+tools/gaming-tune/gaming-tune-vbs-state.json

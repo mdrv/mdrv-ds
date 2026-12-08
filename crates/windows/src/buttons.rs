@@ -1,0 +1,458 @@
+//! DualSense button maps for the two report shapes we care about,
+//! shared by the daemon (parse/act) and the shim (mask/swallow).
+//!
+//! USB layout (ReadFile buffer includes the 0x01 report id) verified
+//! against dualshock-tools' DS5_BUTTON_MAP (their bytes are id-less, +1):
+//!   [5] L2 analog, [6] R2 analog
+//!   [8] hat (low nibble) + face (high nibble: square 0x10 cross 0x20
+//!       circle 0x40 triangle 0x80)
+//!   [9] L1 0x01 R1 0x02 create 0x10 options 0x20 L3 0x40 R3 0x80
+//!   [10] PS 0x01 touchpad 0x02 mute 0x04
+//!   [16] IMU, [33] touchpad packets
+//! BT layout (78 B 0x31, 0xA1 stripped) per kernel/wiki, +1 vs USB from
+//! byte 8 onward; marked experimental — verify with `buttons --bt`.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Btn {
+    Square,
+    Cross,
+    Circle,
+    Triangle,
+    Create,
+    Options,
+    L3,
+    R3,
+    L1,
+    R1,
+    L2,
+    R2,
+    Ps,
+    Touchpad,
+}
+
+impl Btn {
+    pub fn parse(name: &str) -> Option<Btn> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "south" | "cross" | "x" => Btn::Cross,
+            "east" | "circle" | "o" => Btn::Circle,
+            "west" | "square" | "s" => Btn::Square,
+            "north" | "triangle" | "t" => Btn::Triangle,
+            "share" | "create" => Btn::Create,
+            "options" | "start" | "menu" => Btn::Options,
+            "l3" => Btn::L3,
+            "r3" => Btn::R3,
+            "l1" => Btn::L1,
+            "r1" => Btn::R1,
+            "l2" => Btn::L2,
+            "r2" => Btn::R2,
+            "ps" => Btn::Ps,
+            "touchpad" | "tp" => Btn::Touchpad,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Btn::Square => "square",
+            Btn::Cross => "cross",
+            Btn::Circle => "circle",
+            Btn::Triangle => "triangle",
+            Btn::Create => "create",
+            Btn::Options => "options",
+            Btn::L3 => "L3",
+            Btn::R3 => "R3",
+            Btn::L1 => "L1",
+            Btn::R1 => "R1",
+            Btn::L2 => "L2",
+            Btn::R2 => "R2",
+            Btn::Ps => "PS",
+            Btn::Touchpad => "touchpad",
+        }
+    }
+
+    /// (byte offset, mask) in a USB 64 B 0x01 ReadFile buffer.
+    fn usb_loc(self) -> (usize, u8) {
+        match self {
+            Btn::Square => (8, 0x10),
+            Btn::Cross => (8, 0x20),
+            Btn::Circle => (8, 0x40),
+            Btn::Triangle => (8, 0x80),
+            Btn::Create => (9, 0x10),
+            Btn::Options => (9, 0x20),
+            Btn::L3 => (9, 0x40),
+            Btn::R3 => (9, 0x80),
+            Btn::L1 => (9, 0x01),
+            Btn::R1 => (9, 0x02),
+            Btn::L2 => (9, 0x04),
+            Btn::R2 => (9, 0x08),
+            Btn::Ps => (10, 0x01),
+            Btn::Touchpad => (10, 0x02),
+        }
+    }
+
+    /// (byte offset, mask) in a BT 78 B 0x31 buffer. Experimental.
+    fn bt_loc(self) -> (usize, u8) {
+        match self {
+            Btn::Square => (9, 0x10),
+            Btn::Cross => (9, 0x20),
+            Btn::Circle => (9, 0x40),
+            Btn::Triangle => (9, 0x80),
+            Btn::Create => (10, 0x10),
+            Btn::Options => (10, 0x20),
+            Btn::L3 => (10, 0x40),
+            Btn::R3 => (10, 0x80),
+            Btn::L1 => (10, 0x01),
+            Btn::R1 => (10, 0x02),
+            Btn::L2 => (10, 0x04),
+            Btn::R2 => (10, 0x08),
+            Btn::Ps => (11, 0x01),
+            Btn::Touchpad => (11, 0x02),
+        }
+    }
+}
+
+/// Report shape of a DualSense input frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    /// USB, 64 B, report id 0x01.
+    Usb,
+    /// Bluetooth, 78 B, report id 0x31.
+    Bt,
+}
+
+pub fn shape_of(buf: &[u8]) -> Option<Shape> {
+    match (buf.len(), buf[0]) {
+        (64, 0x01) => Some(Shape::Usb),
+        (78, 0x31) => Some(Shape::Bt),
+        _ => None,
+    }
+}
+
+/// True when the frame is a genuine control/input report. BT pads
+/// interleave ack/uplink/sync frames on the interrupt channel; BTHENUM
+/// surfaces those to readers as if they were input reports — FF16 parses
+/// them as phantom buttons (mdrv-ds filters the same class on Linux:
+/// "[1]&0x0F != 0x01 → drop non-control frames").
+pub fn is_input_frame(buf: &[u8], shape: Shape) -> bool {
+    match shape {
+        Shape::Usb => true,
+        Shape::Bt => buf.get(1).is_some_and(|v| v & 0x0F == 0x01),
+    }
+}
+
+/// Charge state reported alongside the battery level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Charge {
+    Discharging,
+    Charging,
+    Full,
+    NotCharging,
+    Unknown,
+}
+
+impl Charge {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Charge::Discharging => "discharging",
+            Charge::Charging => "charging",
+            Charge::Full => "full",
+            Charge::NotCharging => "not-charging",
+            Charge::Unknown => "unknown",
+        }
+    }
+}
+
+/// Battery level and charge state from a status nibble pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Battery {
+    /// 0-100, rounded to the middle of the reported 10 % bucket
+    pub percent: u8,
+    pub charge: Charge,
+}
+
+/// Byte index of the battery/status block: id-less 52 in the kernel's
+/// `dualsense_input_report` (`status[0]`), which is 53 with the USB
+/// report id and 54 in the BT buffer (+1 shift from byte 8).
+fn status_offset(shape: Shape) -> usize {
+    match shape {
+        Shape::Usb => 53,
+        Shape::Bt => 54,
+    }
+}
+
+/// Decodes the battery/status byte. Low nibble is the level in 10 %
+/// buckets, high nibble the charge state (kernel hid-playstation).
+pub fn battery(buf: &[u8], shape: Shape) -> Option<Battery> {
+    let v = *buf.get(status_offset(shape))?;
+    let level = v & 0x0F;
+    let (percent, charge) = match v >> 4 {
+        0x0 => ((level.min(10) * 10 + 5).min(100), Charge::Discharging),
+        0x1 => ((level.min(10) * 10 + 5).min(100), Charge::Charging),
+        0x2 => (100, Charge::Full),
+        // Voltage/temperature out of range, temperature error.
+        0xA | 0xB => (0, Charge::NotCharging),
+        _ => (0, Charge::Unknown),
+    };
+    Some(Battery { percent, charge })
+}
+
+/// Overwrite a report with a fully neutral state (used to defuse
+/// non-input frames in-place for consumers we cannot drop reads for).
+pub fn neutralize(buf: &mut [u8], shape: Shape) {
+    let (stick_off, btn_start, btn_end, hat, trig_l, trig_r) = match shape {
+        Shape::Usb => (1, 8, 11, 8, 5, 6),
+        Shape::Bt => (2, 9, 12, 9, 6, 7),
+    };
+    if let Some(s) = buf.get_mut(stick_off..stick_off + 4) {
+        s.fill(128);
+    }
+    if buf.len() >= btn_end {
+        buf[btn_start..btn_end].fill(0);
+    }
+    if let Some(h) = buf.get_mut(hat) {
+        *h = (*h & 0xF0) | 0x08; // hat neutral
+    }
+    if let Some(t) = buf.get_mut(trig_l) {
+        *t = 0;
+    }
+    if let Some(t) = buf.get_mut(trig_r) {
+        *t = 0;
+    }
+}
+
+pub fn down(buf: &[u8], shape: Shape, b: Btn) -> bool {
+    // Analog triggers count as "down" past ~25% press, with the same
+    // hysteresis the Linux proxy uses (press 0x40 / release 0x30).
+    if matches!(b, Btn::L2 | Btn::R2) {
+        return trigger(buf, shape, b) > 0x40;
+    }
+    let (off, mask) = match shape {
+        Shape::Usb => b.usb_loc(),
+        Shape::Bt => b.bt_loc(),
+    };
+    buf.get(off).is_some_and(|v| v & mask != 0)
+}
+
+/// Analog trigger value with per-shape offset (BT layout per the Linux
+/// proxy's layout_for: trig0 = 6 -> L2@6, R2@7; USB trig0 = 5).
+pub fn trigger(buf: &[u8], shape: Shape, b: Btn) -> u8 {
+    let off = match (shape, b) {
+        (Shape::Usb, Btn::L2) => 5,
+        (Shape::Usb, Btn::R2) => 6,
+        (Shape::Bt, Btn::L2) => 6,
+        (Shape::Bt, Btn::R2) => 7,
+        _ => return 0,
+    };
+    buf.get(off).copied().unwrap_or(0)
+}
+
+/// mdrv-ds `buttons_live()`: no button held AND both triggers below the
+/// release threshold.
+pub fn buttons_live(buf: &[u8], shape: Shape) -> bool {
+    let (start, end) = match shape {
+        Shape::Usb => (8, 11),
+        Shape::Bt => (9, 12),
+    };
+    if buf[start..end].iter().any(|v| *v != 0) {
+        return false;
+    }
+    trigger(buf, shape, Btn::L2) <= 0x30 && trigger(buf, shape, Btn::R2) <= 0x30
+}
+
+/// Clear the bits of `buttons` in the report (swallow from the consumer).
+pub fn mask(buf: &mut [u8], shape: Shape, buttons: &[Btn]) {
+    for b in buttons {
+        let (off, m) = match shape {
+            Shape::Usb => b.usb_loc(),
+            Shape::Bt => b.bt_loc(),
+        };
+        if let Some(v) = buf.get_mut(off) {
+            *v &= !m;
+        }
+    }
+}
+
+/// Human-readable button state line (daemon/CLI live dump).
+pub fn dump(buf: &[u8], shape: Shape) -> String {
+    const ALL: [Btn; 14] = [
+        Btn::Square,
+        Btn::Cross,
+        Btn::Circle,
+        Btn::Triangle,
+        Btn::Create,
+        Btn::Options,
+        Btn::L1,
+        Btn::R1,
+        Btn::L2,
+        Btn::R2,
+        Btn::L3,
+        Btn::R3,
+        Btn::Ps,
+        Btn::Touchpad,
+    ];
+    let held: Vec<&str> = ALL
+        .iter()
+        .copied()
+        .filter(|b| down(buf, shape, *b))
+        .map(|b| b.name())
+        .collect();
+    let hat = match shape {
+        Shape::Usb => 8,
+        Shape::Bt => 9,
+    };
+    let nib = buf.get(hat).map(|v| v & 0x0F).unwrap_or(8);
+    let dir = match nib {
+        0 => " N",
+        1 => "NE",
+        2 => " E",
+        3 => "SE",
+        4 => " S",
+        5 => "SW",
+        6 => " W",
+        7 => "NW",
+        _ => " -",
+    };
+    let stick_off = match shape {
+        Shape::Usb => 1,
+        Shape::Bt => 2,
+    };
+    // Symmetric scale (0 -> -1.00, 255 -> +1.00); see monitor's note.
+    let norm = |v: u8| (v as f64 - 127.5) / 127.5;
+    let (lx, ly, rx, ry) = (
+        buf.get(stick_off).copied().unwrap_or(128),
+        buf.get(stick_off + 1).copied().unwrap_or(128),
+        buf.get(stick_off + 2).copied().unwrap_or(128),
+        buf.get(stick_off + 3).copied().unwrap_or(128),
+    );
+    format!(
+        "{}{} L2={:3} R2={:3} L=({:+.2},{:+.2}) R=({:+.2},{:+.2})",
+        if held.is_empty() {
+            String::from("-")
+        } else {
+            held.join("+")
+        },
+        dir,
+        trigger(buf, shape, Btn::L2),
+        trigger(buf, shape, Btn::R2),
+        norm(lx),
+        norm(ly),
+        norm(rx),
+        norm(ry)
+    )
+}
+
+/// Touchpad finger 0: (touching, x, y) in pad units (x 0..1919, y 0..1079).
+pub fn touch0(buf: &[u8], shape: Shape) -> Option<(bool, u16, u16)> {
+    // BT common block sits one byte later than USB (no report-id prefix
+    // shift relative to USB here: touch is USB [33], BT [34]).
+    let off = match shape {
+        Shape::Usb => 33,
+        Shape::Bt => 34,
+    };
+    let p = buf.get(off..off + 4)?;
+    let touching = p[0] & 0x80 == 0;
+    let x = p[1] as u16 | (((p[2] & 0x0F) as u16) << 8);
+    let y = ((p[2] >> 4) as u16) | ((p[3] as u16) << 4);
+    Some((touching, x, y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usb() -> Vec<u8> {
+        let mut v = vec![0u8; 64];
+        v[0] = 0x01;
+        v
+    }
+
+    #[test]
+    fn usb_button_bits() {
+        let mut buf = usb();
+        buf[8] = 0x20; // cross
+        buf[9] = 0x80; // R3
+        buf[10] = 0x01; // PS
+        assert!(down(&buf, Shape::Usb, Btn::Cross));
+        assert!(down(&buf, Shape::Usb, Btn::R3));
+        assert!(down(&buf, Shape::Usb, Btn::Ps));
+        assert!(!down(&buf, Shape::Usb, Btn::Square));
+        assert!(!down(&buf, Shape::Usb, Btn::L1));
+    }
+
+    #[test]
+    fn analog_trigger_threshold() {
+        let mut buf = usb();
+        buf[5] = 0x50; // L2 ~31%
+        assert!(down(&buf, Shape::Usb, Btn::L2));
+        buf[5] = 0x20;
+        assert!(!down(&buf, Shape::Usb, Btn::L2));
+    }
+
+    #[test]
+    fn masking_clears_only_requested() {
+        let mut buf = usb();
+        buf[8] = 0x30; // cross + square
+        buf[9] = 0x80;
+        mask(&mut buf, Shape::Usb, &[Btn::Cross]);
+        assert_eq!(buf[8], 0x10);
+        assert_eq!(buf[9], 0x80);
+    }
+
+    #[test]
+    fn touch_decode() {
+        let mut buf = usb();
+        buf[33] = 0x01;
+        buf[34] = 0x80; // x low = 0x080
+        buf[35] = 0x55; // x hi nibble 5 -> x = 0x580 = 1408; y low nibble 5
+        buf[36] = 0x22; // y = 0x225 = 549
+        let (t, x, y) = touch0(&buf, Shape::Usb).unwrap();
+        assert!(t);
+        assert_eq!((x, y), (1408, 549));
+        buf[33] = 0x80;
+        assert!(!touch0(&buf, Shape::Usb).unwrap().0);
+    }
+
+    #[test]
+    fn bt_input_frame_filter() {
+        let mut buf = vec![0u8; 78];
+        buf[0] = 0x31;
+        buf[1] = 0x21; // seq 2, payload type 1 = control/input
+        assert!(is_input_frame(&buf, Shape::Bt));
+        buf[1] = 0x20; // payload type 0 = inter frame
+        assert!(!is_input_frame(&buf, Shape::Bt));
+        buf[1] = 0x2A; // payload type A
+        assert!(!is_input_frame(&buf, Shape::Bt));
+        let usb = vec![0x01u8; 64];
+        assert!(is_input_frame(&usb, Shape::Usb));
+    }
+
+    #[test]
+    fn battery_levels_and_states() {
+        let mut usb = usb();
+        usb[53] = 0x07; // discharging, 70-79 %
+        assert_eq!(
+            battery(&usb, Shape::Usb).unwrap(),
+            Battery { percent: 75, charge: Charge::Discharging }
+        );
+        usb[53] = 0x13; // charging, 30-39 %
+        assert_eq!(battery(&usb, Shape::Usb).unwrap().charge, Charge::Charging);
+        usb[53] = 0x2F;
+        assert_eq!(
+            battery(&usb, Shape::Usb).unwrap(),
+            Battery { percent: 100, charge: Charge::Full }
+        );
+        usb[53] = 0xAC; // voltage/temperature out of range
+        assert_eq!(battery(&usb, Shape::Usb).unwrap().charge, Charge::NotCharging);
+        usb[53] = 0xF2; // charging error
+        assert_eq!(battery(&usb, Shape::Usb).unwrap().charge, Charge::Unknown);
+
+        // BT is the same block shifted one byte up.
+        let mut bt = vec![0u8; 78];
+        bt[0] = 0x31;
+        bt[1] = 0x21;
+        bt[54] = 0x05;
+        assert_eq!(battery(&bt, Shape::Bt).unwrap().percent, 55);
+        // Short buffers do not panic, they just report nothing.
+        assert!(battery(&bt[..40], Shape::Bt).is_none());
+    }
+}

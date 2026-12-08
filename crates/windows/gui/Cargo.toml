@@ -1,0 +1,54 @@
+[package]
+name = "mdrv-ds-gui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Own workspace, on purpose: the nsh chain and the daemon's wasapi
+# chain unify windows-rs versions differently, and one shared workspace
+# breaks wgpu-hal. Two workspaces, two target dirs — daemon builds stay
+# untouched by nsh evolution (same isolation mdrv-oq uses).
+[workspace]
+
+[dependencies]
+nsh-core = "0.8.0"
+nsh-base = "0.8.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+env_logger = "0.11"
+# Format-preserving TOML editing for the config knob writes (keeps
+# comments, inline decor and key order that the old line-splicer could
+# eat: trailing comments, multi-line arrays, dotted keys).
+toml_edit = "0.22"
+# For the icongen helper bin (rasterizes icon.svg -> icon.png/icon.ico
+# sources). Same versions nsh's svg feature already compiles.
+resvg = "0.46"
+tiny-skia = "0.11"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { version = "0.8.0", default-features = false, features = [
+    "shader",
+    "editor",
+    "emoji-picker",
+    "highlight",
+    "math",
+    "plot",
+    "rich-editor",
+    "term",
+    "svg",
+    "net",
+] }
+
+# Fork branch `main` (both fork lines merged, then synced to upstream:
+# upstream tip + the fork-only patches: the linux layer-shell work + the
+# overlay grant for standalone Rust apps, now without breaking
+# `is_unrestricted`). The whole nsh chain must be patched together — nsh's
+# crates use workspace deps, so patching only the platform crate would
+# create a second, distinct nsh-core and break the Component impl.
+[patch.crates-io]
+nsh-core = { git = "https://github.com/mdrv/nsh", branch = "main" }
+nsh-base = { git = "https://github.com/mdrv/nsh", branch = "main" }
+nsh-engine = { git = "https://github.com/mdrv/nsh", branch = "main" }
+nsh-macros = { git = "https://github.com/mdrv/nsh", branch = "main" }
+nsh-platform-linux = { git = "https://github.com/mdrv/nsh", branch = "main" }
+nsh-platform-windows = { git = "https://github.com/mdrv/nsh", branch = "main" }
