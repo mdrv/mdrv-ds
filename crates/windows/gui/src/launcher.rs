@@ -141,6 +141,48 @@ pub fn load_games() -> Vec<Game> {    let Some(path) = games_path() else {
 
 /// Builds the command that starts `game` (its directory: the explicit
 /// `dir`, else the exe's folder; `args` split on whitespace).
+/// A transparent pixel stands in while a background layer has no art
+/// (the layer stays mounted; there is nothing to decode).
+fn buffered(uri: String) -> ImageSrc {
+    if uri.is_empty() {
+        ImageSrc::from(svg_data_uri(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'/>",
+        ))
+    } else {
+        ImageSrc::from(uri)
+    }
+}
+
+/// The configured background crossfade in milliseconds, from
+/// config.toml's `[launcher]` `bg_fade_ms` (0: instant swap). Anything
+/// unreadable keeps the default.
+fn load_bg_fade_ms() -> u32 {
+    const DEFAULT_MS: u32 = 300;
+    #[derive(serde::Deserialize)]
+    struct Config {
+        launcher: Option<LauncherSection>,
+    }
+    #[derive(serde::Deserialize)]
+    struct LauncherSection {
+        #[serde(default)]
+        bg_fade_ms: Option<u32>,
+    }
+    let Some(path) = games_path() else {
+        return DEFAULT_MS;
+    };
+    let Some(dir) = path.parent() else {
+        return DEFAULT_MS;
+    };
+    let Ok(text) = std::fs::read_to_string(dir.join("config.toml")) else {
+        return DEFAULT_MS;
+    };
+    toml::from_str::<Config>(&text)
+        .ok()
+        .and_then(|config| config.launcher)
+        .and_then(|launcher| launcher.bg_fade_ms)
+        .unwrap_or(DEFAULT_MS)
+}
+
 fn command_for(game: &Game) -> std::process::Command {
     let mut cmd = std::process::Command::new(&game.exe);
     let dir: Option<PathBuf> = game
@@ -267,7 +309,13 @@ pub fn Launcher() -> impl IntoElement {
     let games = signal(load_games());
     let selected = signal(0usize);
     let open = signal(true);
-    let shown_bg = signal(String::new());
+    // The background crossfades between games: the outgoing art drops to
+    // a back layer and holds while the incoming one fades in above it.
+    // The duration is config.toml's [launcher] bg_fade_ms (0: instant).
+    let bg_fade_ms = load_bg_fade_ms();
+    let back_bg = signal(String::new());
+    let front_bg = signal(String::new());
+    let front_op = signal(1.0f32);
     let backgrounds = Backgrounds::spawn();
     {
         let backgrounds = backgrounds.clone();
@@ -287,13 +335,34 @@ pub fn Launcher() -> impl IntoElement {
     }
     {
         let backgrounds = backgrounds.clone();
-        let shown_bg = shown_bg.clone();
+        let back_bg = back_bg.clone();
+        let front_bg = front_bg.clone();
+        let front_op = front_op.clone();
         // The encode runs off-thread; hand finished work to the view.
         set_interval(Duration::from_millis(200), move || {
             if let Some(done) = backgrounds.poll() {
-                if shown_bg.get() != done.cached {
+                if front_bg.get() != done.cached {
                     log::debug!("background ready: {}", done.cached);
-                    shown_bg.set(done.cached);
+                    let outgoing = front_bg.get();
+                    if bg_fade_ms > 0 && !outgoing.is_empty() {
+                        back_bg.set(outgoing);
+                        front_bg.set(done.cached);
+                        // The layer's reactive duration reads 0 while
+                        // the target is 0, so this leg lands instantly;
+                        // a frame later the 1 animates over fade_ms.
+                        front_op.set(0.0);
+                        {
+                            let front_op = front_op.clone();
+                            spawn(async move {
+                                timer(Duration::from_millis(30)).await;
+                                front_op.set(1.0);
+                            });
+                        }
+                    } else {
+                        back_bg.set(String::new());
+                        front_bg.set(done.cached);
+                        front_op.set(1.0);
+                    }
                 }
             }
         });
@@ -429,7 +498,14 @@ pub fn Launcher() -> impl IntoElement {
             // the foreground with its spawn context; the focus taker is
             // started from the root (it retries while the window comes
             // up) — nothing to do here.
-            fullscreen(games.clone(), selected.clone(), shown_bg.clone())
+            fullscreen(
+            games.clone(),
+            selected.clone(),
+            back_bg.clone(),
+            front_bg.clone(),
+            front_op.clone(),
+            bg_fade_ms,
+        )
         })
 }
 
@@ -538,12 +614,16 @@ fn take_foreground() -> bool {
 /// The fullscreen view: the highlighted game's art behind the cover
 /// grid. The selection stays reactive (tiles watch the signal); the
 /// game list itself is a snapshot for the window's lifetime, and the
-/// background follows it through `shown_bg` (filled by the encode
-/// worker's poll).
+/// background arrives through the double-buffered layers (filled by
+/// the encode worker's poll). `bg_fade_ms` crossfades between games;
+/// 0 swaps instantly.
 fn fullscreen(
     games: Signal<Vec<Game>>,
     selected: Signal<usize>,
-    shown_bg: Signal<String>,
+    back_bg: Signal<String>,
+    front_bg: Signal<String>,
+    front_op: Signal<f32>,
+    bg_fade_ms: u32,
 ) -> impl IntoElement + use<> {
     let games_list = games.get();
     let hint = if games_list.is_empty() {
@@ -561,26 +641,39 @@ fn fullscreen(
         // The containing block for the absolutely positioned background.
         .relative()
         .bg(move || theme().background)
-        // The highlighted game's art, dimmed for legibility. The uri
-        // and the dim are reactive: the element stays mounted (the
-        // tree is built once per open) and swaps what it shows when
-        // the worker delivers a background. While there is none it
-        // points at a transparent pixel, costing nothing.
+        // The highlighted game's art, dimmed for legibility, double
+        // buffered: while a new game's art fades in on the front
+        // layer, the old one holds underneath at the same dim. An
+        // empty layer points at a transparent pixel, costing nothing.
         .child(
-            image(move || {
-                if shown_bg.get().is_empty() {
-                    ImageSrc::from(svg_data_uri(
-                        "<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'/>",
-                    ))
-                } else {
-                    ImageSrc::from(shown_bg.get())
-                }
-            })
-            .absolute()
-            .size_full()
-            .object_fit(ResizeMode::Cover)
-            .opacity(move || if shown_bg.get().is_empty() { 0.0 } else { 0.35 }),
+            image(move || buffered(back_bg.get()))
+                .absolute()
+                .size_full()
+                .object_fit(ResizeMode::Cover)
+                .opacity(move || if back_bg.get().is_empty() { 0.0 } else { 0.35 }),
         )
+        .child({
+            let mut front = image(move || buffered(front_bg.get()))
+                .absolute()
+                .size_full()
+                .object_fit(ResizeMode::Cover)
+                .opacity(move || {
+                    if front_bg.get().is_empty() {
+                        0.0
+                    } else {
+                        front_op.get() * 0.35
+                    }
+                });
+            if bg_fade_ms > 0 {
+                // The reactive duration keeps the poll's drop to 0
+                // instant and only the rise back to 1 animated.
+                front = front
+                    .transition_opacity()
+                    .duration(move || if front_op.get() < 1.0 { 0.0 } else { bg_fade_ms as f32 })
+                    .ease_in_out();
+            }
+            front
+        })
         // The drag handle pins to the true top-left; the shelf centers
         // in the space under it.
         .child(

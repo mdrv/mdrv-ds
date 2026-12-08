@@ -280,6 +280,9 @@ pub struct LauncherCfg {
     /// Full path to the launcher exe. Empty = search: the daemon's
     /// folder, then %LOCALAPPDATA%\mdrv-ds-windows.
     pub exe: String,
+    /// The launcher crossfades game art behind its covers; how long
+    /// that fade runs, in milliseconds (0: swap instantly).
+    pub bg_fade_ms: u32,
     /// Nav hold-repeat: ms a D-pad direction must stay held before
     /// repeats begin (xset-style, like chord repeats).
     pub delay_ms: u32,
@@ -294,6 +297,7 @@ impl Default for LauncherCfg {
     fn default() -> Self {
         Self {
             exe: String::new(),
+            bg_fade_ms: 300,
             delay_ms: 400,
             repeat_ms: 110,
             stick_threshold: 0.5,
@@ -442,6 +446,9 @@ mode = 'pass'
 # circle = Escape. 'exe' empty = search the daemon's folder, then
 # %LOCALAPPDATA%\mdrv-ds-windows.
 exe = ''
+# How long the launcher crossfades game art behind the covers,
+# in milliseconds (0: swap instantly).
+bg_fade_ms = 300
 delay_ms = 400
 repeat_ms = 110
 # stick_threshold = 0.5   (left-stick slant counted as a direction,
