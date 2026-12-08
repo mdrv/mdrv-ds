@@ -10,11 +10,20 @@ publish = false
 # untouched by nsh evolution (same isolation mdrv-oq uses).
 [workspace]
 
+[[bin]]
+name = "mdrv-ds-launcher"
+path = "src/bin/launcher.rs"
+
 [dependencies]
 nsh-core = "0.8.0"
 nsh-base = "0.8.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Typed reads of the launcher's games.toml (the dashboard edits
+# config.toml with toml_edit to preserve its formatting; the launcher
+# only reads, so the plain deserializer is enough).
+toml = "0.8"
+log = "0.4"
 env_logger = "0.11"
 # Format-preserving TOML editing for the config knob writes (keeps
 # comments, inline decor and key order that the old line-splicer could
