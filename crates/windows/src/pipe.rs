@@ -729,9 +729,21 @@ struct Client {
     /// Status pushes waiting for the session pump to write them. The
     /// session thread is the sole writer, so handle I/O never overlaps.
     out: Mutex<VecDeque<serde_json::Value>>,
+    /// Wakes the pump the moment something lands in `out`: a nav event
+    /// must reach the GUI in the same millisecond as the pad report
+    /// that produced it, not after the 50 ms poll.
+    wake: Condvar,
 }
 
 impl Client {
+    /// Queues a message for the pump and wakes it.
+    fn enqueue(&self, v: serde_json::Value) {
+        let mut q = self.out.lock().unwrap();
+        q.push_back(v);
+        drop(q);
+        self.wake.notify_one();
+    }
+
     /// One JSON message + '\n'; false on write failure (client gone).
     fn write(&self, v: &serde_json::Value) -> bool {
         let mut line = v.to_string();
@@ -744,9 +756,82 @@ impl Client {
     }
 }
 
+/// Every connected GUI: pushes come from any thread (the pad readers'
+/// nav events, the dashboard chord), the session threads own the
+/// handles and write.
+static CLIENTS: Mutex<Vec<Arc<Client>>> = Mutex::new(Vec::new());
+
+/// Whether the dashboard has the focus and takes P1's buttons as nav
+/// (`nav-on` / `nav-off` from the GUI). Cleared with the last client, so
+/// a GUI that dies focused never leaves the pad navigating a ghost.
+static NAV_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether P1's buttons currently drive the dashboard (`dashnav`).
+pub fn nav_on() -> bool {
+    NAV_ON.load(Ordering::Relaxed)
+}
+
+/// Queues one message on every connected GUI; returns how many.
+pub fn push_event(v: serde_json::Value) -> usize {
+    let clients = CLIENTS.lock().unwrap();
+    for c in clients.iter() {
+        c.enqueue(v.clone());
+    }
+    clients.len()
+}
+
+/// One dashboard nav event from P1 (see [`crate::dashnav`]).
+pub fn push_nav(k: crate::dashnav::NavKey) {
+    push_event(serde_json::json!({ "event": "nav", "k": k.code() }));
+}
+
+/// The dashboard chord (`mdrv:dashboard`): toggles the window. The GUI
+/// decides what a toggle means where it is (shown, hidden, minimized);
+/// with none running, one is started.
+pub fn toggle_gui() -> String {
+    let n = push_event(serde_json::json!({ "event": "toggle" }));
+    if n > 0 {
+        return format!("dashboard: toggle sent to {n} gui");
+    }
+    match start_gui() {
+        Ok(()) => "dashboard: gui started".to_string(),
+        Err(e) => format!("dashboard: gui FAILED: {e}"),
+    }
+}
+
+/// Starts a dashboard GUI: next to this executable (where the installer
+/// puts both), then the two install directories a self-deployed daemon
+/// may sit apart from it.
+fn start_gui() -> Result<(), String> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+    {
+        candidates.push(dir.join("mdrv-ds-gui.exe"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let local = std::path::PathBuf::from(local);
+        candidates.push(local.join("mdrv-ds").join("mdrv-ds-gui.exe"));
+        candidates.push(local.join("Programs").join("mdrv-ds").join("mdrv-ds-gui.exe"));
+    }
+    let exe = candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or("mdrv-ds-gui.exe not found")?;
+    let dir = exe
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| ".".into());
+    std::process::Command::new(&exe)
+        .current_dir(dir)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 struct Srv {
     shared: Arc<Shared>,
-    clients: Mutex<Vec<Arc<Client>>>,
     reload: Mutex<Box<dyn Fn() -> ReloadReport + Send>>,
     shot: Mutex<Box<dyn Fn() + Send>>,
 }
@@ -759,7 +844,6 @@ pub fn spawn(
 ) {
     let srv = Arc::new(Srv {
         shared,
-        clients: Mutex::new(Vec::new()),
         reload: Mutex::new(reload),
         shot: Mutex::new(shot),
     });
@@ -797,8 +881,9 @@ fn accept_loop(srv: Arc<Srv>) -> impl FnOnce() {
         let c = Arc::new(Client {
             h,
             out: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
         });
-        srv.clients.lock().unwrap().push(c.clone());
+        CLIENTS.lock().unwrap().push(c.clone());
         crate::logln("[pipe] client connected");
         std::thread::spawn(session_loop(srv.clone(), c));
     }
@@ -827,7 +912,7 @@ fn session_loop(srv: Arc<Srv>, c: Arc<Client>) -> impl FnOnce() {
                 for m in msgs {
                     if !c.write(&m) {
                         crate::logln("[pipe] pump write failed");
-                        return cleanup(&srv, &c);
+                        return cleanup(&c);
                     }
                 }
             }
@@ -851,7 +936,14 @@ fn session_loop(srv: Arc<Srv>, c: Arc<Client>) -> impl FnOnce() {
                 break; // client gone / broken pipe
             }
             if avail == 0 {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                // Nothing to read: wait for a push instead of a blind
+                // sleep, so a nav event reaches the GUI within a
+                // millisecond of the pad report that produced it. The
+                // timeout keeps the poll alive for the read side.
+                let q = c.out.lock().unwrap();
+                if q.is_empty() {
+                    let _ = c.wake.wait_timeout(q, std::time::Duration::from_millis(50));
+                }
                 continue;
             }
             let want = avail.min(buf.len() as u32);
@@ -877,14 +969,14 @@ fn session_loop(srv: Arc<Srv>, c: Arc<Client>) -> impl FnOnce() {
                     Err(e) => out_error(&format!("bad json: {e}")),
                 };
                 if !c.write(&reply) {
-                    return cleanup(&srv, &c);
+                    return cleanup(&c);
                 }
             }
             if acc.len() > 64 * 1024 {
-                return cleanup(&srv, &c); // runaway line, drop the client
+                return cleanup(&c); // runaway line, drop the client
             }
         }
-        cleanup(&srv, &c);
+        cleanup(&c);
     }
 }
 
@@ -899,15 +991,26 @@ fn dispatch(srv: &Srv, cmd: &str) -> serde_json::Value {
             serde_json::json!({ "event": "shot" })
         }
         "ping" => serde_json::json!({ "event": "pong" }),
+        "nav-on" | "nav-off" => {
+            // The dashboard took or lost the focus (see `dashnav`).
+            let on = cmd == "nav-on";
+            NAV_ON.store(on, Ordering::Relaxed);
+            serde_json::json!({ "event": "nav-state", "on": on })
+        }
         other => out_error(&format!("unknown cmd: {other}")),
     }
 }
 
-fn cleanup(srv: &Srv, c: &Arc<Client>) {
-    srv.clients
-        .lock()
-        .unwrap()
-        .retain(|x| Arc::ptr_eq(x, c) == false);
+fn cleanup(c: &Arc<Client>) {
+    let last = {
+        let mut clients = CLIENTS.lock().unwrap();
+        clients.retain(|x| !Arc::ptr_eq(x, c));
+        clients.is_empty()
+    };
+    if last {
+        // No GUI left to navigate.
+        NAV_ON.store(false, Ordering::Relaxed);
+    }
     crate::logln("[pipe] client disconnected");
     unsafe {
         DisconnectNamedPipe(c.h);
@@ -927,9 +1030,9 @@ fn pusher_loop(srv: Arc<Srv>) -> impl FnOnce() {
             last = v;
             let msg = out_status(&s);
             // Enqueue only: the session pump is the sole handle writer.
-            let n = srv.clients.lock().unwrap().len();
-            for c in srv.clients.lock().unwrap().iter() {
-                c.out.lock().unwrap().push_back(msg.clone());
+            let n = CLIENTS.lock().unwrap().len();
+            for c in CLIENTS.lock().unwrap().iter() {
+                c.enqueue(msg.clone());
             }
             crate::logln(&format!("[pipe] push v{v} enqueued for {n} client(s)"));
         }

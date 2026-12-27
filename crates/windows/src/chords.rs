@@ -35,6 +35,9 @@ pub enum Action {
     /// Pin the foreground window (the game) on top of pop-ups; a
     /// second fire unpins it.
     Pin,
+    /// Toggle the dashboard window (shown to hidden and back); with no
+    /// GUI running, start one.
+    Dashboard,
 }
 
 /// Per-binding repeat, xset-style: `delay_ms` after the first fire
@@ -166,7 +169,10 @@ impl Action {
             // The fullscreen game launcher; while it is open the daemon's
             // nav bridge drives it with the D-pad / cross / circle.
             "mdrv:launcher" => Some(Action::Launcher),
-        "mdrv:pin" | "mdrv:always-on-top" => Some(Action::Pin),
+            "mdrv:pin" | "mdrv:always-on-top" => Some(Action::Pin),
+            // The dashboard; while it has the focus the daemon's nav
+            // bridge drives it with the D-pad / cross / circle.
+            "mdrv:dashboard" | "mdrv:toggle-gui" => Some(Action::Dashboard),
             _ => None,
         }
     }
@@ -184,6 +190,7 @@ impl Action {
             Action::DanteOverlay => String::from("mdrv:dantetl-overlay"),
             Action::DanteCapture => String::from("mdrv:dantetl-capture"),
             Action::Pin => String::from("mdrv:pin"),
+            Action::Dashboard => String::from("mdrv:dashboard"),
             Action::Launcher => String::from("mdrv:launcher"),
             Action::Combo(mods, key) => {
                 for (m, k, name) in COMBO_NAMES {
@@ -465,6 +472,18 @@ mod tests {
         let fired = e.step(&usb_with(true, true), Shape::Usb);
         assert_eq!(fired.len(), 1);
         assert_eq!(fired[0].1.spec(), "mdrv:pin");
+    }
+
+    #[test]
+    fn dashboard_spec_round_trips() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("triangle".into(), "mdrv:toggle-gui".into());
+        let mut e = Engine::new(&ChordsCfg::from_table(map));
+        let mut b = usb_with(true, false);
+        b[8] |= 0x80; // triangle
+        let fired = e.step(&b, Shape::Usb);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].1.spec(), "mdrv:dashboard");
     }
 
     #[test]

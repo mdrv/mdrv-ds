@@ -5,6 +5,7 @@ pub mod calibration;
 pub mod capture;
 pub mod chords;
 pub mod config;
+pub mod dashnav;
 pub mod deadzone;
 pub mod ffi;
 pub mod ipc;

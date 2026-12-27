@@ -807,6 +807,10 @@ fn run_action(action: &chords::Action, cfg_path: &std::path::Path) {
             let msg = mdrv_ds::pin::toggle();
             mdrv_ds::logln(&msg);
         }
+        chords::Action::Dashboard => {
+            let msg = mdrv_ds::pipe::toggle_gui();
+            mdrv_ds::logln(&msg);
+        }
         chords::Action::Capture => {
             // Capture, encode and sound run on a side thread: BitBlt can
             // block for a frame or two and the HID read loop must never
@@ -1278,9 +1282,9 @@ fn daemon() -> i32 {
     // Multi-pad (plan Phase 2): one reader thread per connected pad,
     // keyed by the stable pad identity. The cursor owner (P1) comes
     // from [pads].p1 and is re-evaluated per tick, so a Make-P1 flip
-    // lands without reconnecting anything. Chords and launcher nav
-    // stay shared: config is global (the plan's non-goals keep it that
-    // way), and the engines interleave behind their mutexes.
+    // lands without reconnecting anything. Chord and nav state are per
+    // pad (see `pad_reader`); config stays global (the plan's non-goals
+    // keep it that way).
     let serviced: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     loop {
@@ -1395,6 +1399,8 @@ fn pad_reader(
     };
     let mut mode_check = Instant::now() - Duration::from_secs(1);
     let mut nav_was = false;
+    let mut dash = mdrv_ds::dashnav::DashNav::default();
+    let mut dash_was = false;
     loop {
         match file.read(&mut buf) {
             Ok(n) if n > 0 => {
@@ -1474,6 +1480,31 @@ fn pad_reader(
                 if nav_on {
                     for vk in nav.lock().unwrap().step(&buf[..n], shape, &cfg.launcher) {
                         std::thread::spawn(move || mdrv_ds::ffi::send_key(vk));
+                    }
+                }
+                // Dashboard nav: while the dashboard window has the
+                // focus (the GUI said so over the pipe) P1's plain
+                // buttons drive it instead of the game. Events reach
+                // the GUI as data over the pipe, never as synthesized
+                // keys, so nothing leaks into another window.
+                let dash_on = cursor && !nav_on && mdrv_ds::pipe::nav_on();
+                if dash_on != dash_was {
+                    dash_was = dash_on;
+                    if dash_on {
+                        // The button that opened the dashboard may still
+                        // be down: take it as held, not as a fresh press.
+                        dash.prime(&buf[..n], shape);
+                    } else {
+                        dash.reset();
+                    }
+                    mdrv_ds::logln(&format!(
+                        "[daemon] dashboard nav {}",
+                        if dash_on { "on" } else { "off" }
+                    ));
+                }
+                if dash_on {
+                    for k in dash.step(&buf[..n], shape) {
+                        mdrv_ds::pipe::push_nav(k);
                     }
                 }
                 // Cursor: only P1 drives the mouse; other pads' touch
