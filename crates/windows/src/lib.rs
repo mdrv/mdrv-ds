@@ -13,6 +13,7 @@ pub mod mouse;
 pub mod nav;
 pub mod opusenc;
 pub mod pad;
+pub mod pin;
 pub mod pipe;
 pub mod resample;
 pub mod sink;

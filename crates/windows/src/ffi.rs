@@ -101,6 +101,7 @@ extern "system" {
         template_file: *mut c_void,
     ) -> isize;
     pub fn CloseHandle(handle: isize) -> i32;
+    pub fn GetCurrentThreadId() -> u32;
 }
 
 #[link(name = "setupapi")]
@@ -306,6 +307,24 @@ pub fn proc_addr(module: isize, name: &[u8]) -> usize {
 #[link(name = "user32")]
 extern "system" {
     pub fn keybd_event(vk: u8, scan: u8, flags: u32, extra: usize);
+    pub fn GetForegroundWindow() -> isize;
+    pub fn SetForegroundWindow(hwnd: isize) -> i32;
+    pub fn SetWindowPos(
+        hwnd: isize,
+        after: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> i32;
+    pub fn IsWindow(hwnd: isize) -> i32;
+    pub fn IsWindowVisible(hwnd: isize) -> i32;
+    pub fn IsIconic(hwnd: isize) -> i32;
+    pub fn GetWindowTextW(hwnd: isize, buf: *mut u16, max: i32) -> i32;
+    pub fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+    pub fn AttachThreadInput(id_attach: u32, id_to: u32, attach: i32) -> i32;
+    pub fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
 }
 
 const KEYEVENTF_KEYUP: u32 = 0x0002;

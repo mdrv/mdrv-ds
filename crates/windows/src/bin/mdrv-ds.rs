@@ -794,6 +794,10 @@ fn run_action(action: &chords::Action, cfg_path: &std::path::Path) {
                 if now { "on" } else { "off" }
             );
         }
+        chords::Action::Pin => {
+            let msg = mdrv_ds::pin::toggle();
+            mdrv_ds::logln(&msg);
+        }
         chords::Action::Capture => {
             // Capture, encode and sound run on a side thread: BitBlt can
             // block for a frame or two and the HID read loop must never
@@ -1140,6 +1144,9 @@ fn daemon() -> i32 {
             }
         });
     }
+    // The pin watcher enforces `mdrv:pin` between chord fires: top-most
+    // reassert + focus guard once a second, knob read live from disk.
+    mdrv_ds::pin::spawn_watcher(&cfg_path);
     {
         let shared = shared.clone();
         let reload_path = cfg_path.clone();

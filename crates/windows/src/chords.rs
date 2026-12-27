@@ -32,6 +32,9 @@ pub enum Action {
     /// Start the fullscreen game launcher (`mdrv-ds-launcher.exe`); a
     /// second instance exits quietly, so re-summoning is harmless.
     Launcher,
+    /// Pin the foreground window (the game) on top of pop-ups; a
+    /// second fire unpins it.
+    Pin,
 }
 
 /// Per-binding repeat, xset-style: `delay_ms` after the first fire
@@ -163,6 +166,7 @@ impl Action {
             // The fullscreen game launcher; while it is open the daemon's
             // nav bridge drives it with the D-pad / cross / circle.
             "mdrv:launcher" => Some(Action::Launcher),
+        "mdrv:pin" | "mdrv:always-on-top" => Some(Action::Pin),
             _ => None,
         }
     }
@@ -179,6 +183,7 @@ impl Action {
             Action::VolMute => String::from("mdrv:mute"),
             Action::DanteOverlay => String::from("mdrv:dantetl-overlay"),
             Action::DanteCapture => String::from("mdrv:dantetl-capture"),
+            Action::Pin => String::from("mdrv:pin"),
             Action::Launcher => String::from("mdrv:launcher"),
             Action::Combo(mods, key) => {
                 for (m, k, name) in COMBO_NAMES {
@@ -450,6 +455,16 @@ mod tests {
             buf[9] |= 0x80;
         }
         buf
+    }
+
+    #[test]
+    fn pin_spec_round_trips() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("r3".into(), "mdrv:always-on-top".into());
+        let mut e = Engine::new(&ChordsCfg::from_table(map));
+        let fired = e.step(&usb_with(true, true), Shape::Usb);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].1.spec(), "mdrv:pin");
     }
 
     #[test]

@@ -114,6 +114,9 @@ pub struct DaemonCfg {
     pub tap_ms: u64,
     /// Physical touchpad press held this long (ms) = right click.
     pub long_ms: u64,
+    /// While a window is pinned (`mdrv:pin`), take the foreground back
+    /// from pop-ups. Off = only the top-most style is enforced.
+    pub focus_guard: bool,
 }
 
 impl Default for DaemonCfg {
@@ -124,6 +127,7 @@ impl Default for DaemonCfg {
             touch_sens: 1.5,
             tap_ms: 200,
             long_ms: 450,
+            focus_guard: true,
         }
     }
 }
