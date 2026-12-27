@@ -14,7 +14,7 @@ use crate::nav::{CellSpec, Sheet, Tab};
 use crate::sheets;
 use crate::ui::Ui;
 use crate::widgets::{
-    Bands, Ctx, ERROR, OK, action, banner, colored, cycle, item, keycap, label, meter, stepper,
+    Bands, Ctx, ERROR, OK, WARN, action, banner, colored, cycle, item, keycap, label, meter, stepper,
     swatch, themed, tile, title_button, toggle, unavailable,
 };
 use crate::{CHORD_BUTTONS, Cmd, PadSnapshot, Status, restart_daemon, toast_set_and_reload};
@@ -494,6 +494,33 @@ fn now(ui: &Ui, page: usize) -> View {
         tile("Daemon", daemon, daemon_state),
         tile("Config", config, config_state),
     ]);
+    // P1's lightbar color as a compact accent strip under the tiles.
+    let accent = ui.pads().into_iter().find(|p| p.p1).map(|p| {
+        let c = pad_color_rgb(&p);
+        let title = pad_color_title(&p);
+        view()
+            .flex_row()
+            .items_center()
+            .flex_shrink(0.0)
+            .gap(px(8.0))
+            .h(px(26.0))
+            .px(px(10.0))
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(themed(|t| t.border))
+            .bg(themed(|t| t.card))
+            .child(
+                view()
+                    .flex_none()
+                    .w(px(12.0))
+                    .h(px(12.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(themed(|t| t.border))
+                    .bg(AdaptiveColor::rgb(c, c)),
+            )
+            .child(label(format!("Player 1 light: {title}"), 12.0, false))
+    });
 
     let band = b.band();
     let mouse = cycle(
@@ -584,9 +611,11 @@ fn now(ui: &Ui, page: usize) -> View {
         |ui, v| ui.edit("usb", "volume", &v.to_string()),
     );
     ui.nav.set_screen_bands(page, b.take(), 1);
-    column()
-        .child(top)
-        .child(mouse)
+    let mut col = column().child(top);
+    if let Some(a) = accent {
+        col = col.child(a);
+    }
+    col.child(mouse)
         .child(haptics)
         .child(gain)
         .child(headset)
@@ -1129,6 +1158,50 @@ const SWATCHES: [(&str, &str, u32); 8] = [
 
 /// The dot on a pad card: its resolved lightbar color (auto follows the
 /// player slot, off is dark grey).
+const TAG_NEUTRAL: AdaptiveColor = AdaptiveColor::rgb(0x52525b, 0xa1a1aa);
+
+/// A small non-focusable status pill on a pad card.
+fn tag(text: impl Into<SharedString>, tone: AdaptiveColor) -> View {
+    let t: SharedString = text.into();
+    view()
+        .flex_none()
+        .h(px(20.0))
+        .px(px(7.0))
+        .flex_row()
+        .items_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(tone.opacity(0.5))
+        .bg(tone.opacity(0.14))
+        .child(label(t, 10.0, false))
+}
+
+/// A small muted section heading (not part of the focus ring).
+fn section_label(text: &'static str) -> View {
+    view()
+        .flex_none()
+        .h(px(18.0))
+        .px(px(2.0))
+        .flex_row()
+        .items_center()
+        .child(label(text, 11.0, true))
+}
+
+fn pad_color_title(pad: &PadSnapshot) -> String {
+    let raw = pad.color.trim();
+    if raw.is_empty() {
+        "Auto".to_owned()
+    } else if raw.starts_with('#') {
+        raw.to_ascii_uppercase()
+    } else {
+        let mut c = raw.chars();
+        match c.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + c.as_str(),
+            None => "Auto".to_owned(),
+        }
+    }
+}
+
 fn pad_color_rgb(pad: &PadSnapshot) -> u32 {
     let raw = pad.color.trim();
     if let Some(h) = raw.strip_prefix('#') {
@@ -1221,6 +1294,33 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
             let share = pad.battery.unwrap_or(0) as f32 / 100.0;
             let state = charge(pad.battery.unwrap_or(0));
             let dot = pad_color_rgb(pad);
+            let mut trailing: Vec<AnyElement> = Vec::new();
+            match pad.transport.as_str() {
+                "bt" => trailing.push(tag("BT", TAG_NEUTRAL).into_element()),
+                "usb" => trailing.push(tag("USB", TAG_NEUTRAL).into_element()),
+                _ => {}
+            }
+            match pad.charging.as_deref() {
+                Some("charging") => trailing.push(tag("Charging", OK).into_element()),
+                Some("full") => trailing.push(tag("Full", OK).into_element()),
+                Some("not-charging") => trailing.push(tag("Not charging", WARN).into_element()),
+                _ => {}
+            }
+            if pad.identifying {
+                trailing.push(tag("Blinking", OK).into_element());
+            }
+            trailing.push(
+                view()
+                    .flex_none()
+                    .w(px(12.0))
+                    .h(px(12.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(themed(|t| t.border))
+                    .bg(AdaptiveColor::rgb(dot, dot))
+                    .into_element(),
+            );
+            trailing.push(meter(move || share, move || state).into_element());
             col = col.child(item(
                 ui,
                 &mut b,
@@ -1229,18 +1329,7 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
                 sub,
                 "This pad: player 1, its light, its name, its link.",
                 56.0,
-                vec![
-                    view()
-                        .flex_none()
-                        .w(px(12.0))
-                        .h(px(12.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(themed(|t| t.border))
-                        .bg(AdaptiveColor::rgb(dot, dot))
-                        .into_element(),
-                    meter(move || share, move || state).into_element(),
-                ],
+                trailing,
                 {
                     let ui = ui.clone();
                     let id = pad.identity.clone();
@@ -1248,19 +1337,23 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
                 },
             ));
         }
-        // Ignored (soft-disconnected USB) pads: re-enable without
-        // replugging.
-        for id in ignored.iter().take(4usize.saturating_sub(shown)) {
+        // Ignored (soft-disconnected USB) pads: a separate section below
+        // the connected cards; selecting one enables it again.
+        let ignored_shown = ignored.len().min(4usize.saturating_sub(shown));
+        if ignored_shown > 0 {
+            col = col.child(section_label("Ignored pads"));
+        }
+        for id in ignored.iter().take(ignored_shown) {
             let band = b.band();
             col = col.child(item(
                 ui,
                 &mut b,
                 band,
-                SharedString::from("Ignored"),
+                SharedString::from("Ignored pad"),
                 SharedString::from(id.clone()),
                 "This pad was disconnected in software. Enable it to use it again.",
                 48.0,
-                Vec::new(),
+                vec![tag("Ignored", WARN).into_element()],
                 {
                     let ui = ui.clone();
                     let id = id.clone();
@@ -1269,18 +1362,23 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
             ));
         }
         ui.nav.set_screen_bands(page, b.take(), 1);
-        let extra = pads.len().saturating_sub(shown) + ignored.len().saturating_sub(4usize.saturating_sub(shown));
+        let extra = pads.len().saturating_sub(shown)
+            + ignored.len().saturating_sub(ignored_shown);
         if extra > 0 {
             col = col.child(banner(
                 format!("{extra} more pad(s) are connected or ignored."),
                 false,
             ));
         }
-        if !pads.is_empty() {
-            col = col.child(banner(
-                "Select a pad to rename it, change its light, test rumble or disconnect it.",
-                false,
-            ));
+        if !pads.is_empty() || !ignored.is_empty() {
+            let hint = if ignored.is_empty() {
+                "Select a pad to rename it, change its light, test rumble or disconnect it."
+            } else if pads.is_empty() {
+                "Select an ignored pad to enable it again."
+            } else {
+                "Select a pad to manage it, or an ignored pad to enable it again."
+            };
+            col = col.child(banner(hint, false));
         }
         return col;
     };
@@ -1649,6 +1747,8 @@ fn system(ui: &Ui, page: usize) -> View {
     match page {
         1 => log_page(ui, &mut b, page),
         2 => toast_page(ui, &mut b, page),
+        3 => notices_page(ui, &mut b, page, 0),
+        4 => notices_page(ui, &mut b, page, 1),
         _ => main_page(ui, &mut b, page),
     }
 }
@@ -1807,7 +1907,7 @@ fn main_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
         let ui = ui.clone();
         move || banner(move || ui.reload_msg.get(), false)
     };
-    ui.nav.set_screen_bands(page, b.take(), 3);
+    ui.nav.set_screen_bands(page, b.take(), 5);
     col.child(when(notice, notice_line))
         .child(when(reloaded, reloaded_line))
 }
@@ -1908,7 +2008,7 @@ fn log_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
         .flex_1()
         .justify_center()
         .child(label("Save", 12.0, false));
-    ui.nav.set_screen_bands(page, b.take(), 3);
+    ui.nav.set_screen_bands(page, b.take(), 5);
     column()
         .child(
             view()
@@ -1987,10 +2087,138 @@ fn toast_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
             }
         },
     );
-    ui.nav.set_screen_bands(page, b.take(), 3);
+    ui.nav.set_screen_bands(page, b.take(), 5);
     column().child(opacity).child(position).child(banner(
         "The toast is the small window that confirms a screenshot \
              (PS + Share). It shows from the next shot.",
+        false,
+    ))
+}
+
+/// A `[notify]` toggle; `key` is its config key.
+fn notify_toggle(
+    ui: &Ui,
+    b: &mut Bands,
+    band: usize,
+    text: &'static str,
+    help: &str,
+    key: &'static str,
+    get: fn(&crate::ui::Knobs) -> bool,
+) -> View {
+    let k1 = ui.knobs.clone();
+    let k2 = ui.knobs.clone();
+    let ui_t = ui.clone();
+    toggle(
+        ui,
+        b,
+        band,
+        text,
+        help.to_owned(),
+        move || get(&k1.get()),
+        move || {
+            let on = get(&k2.get());
+            ui_t.edit("notify", key, if on { "false" } else { "true" });
+        },
+    )
+}
+
+/// `[notify]` preferences: one switch per event, then the battery
+/// threshold and how long a card holds. Position and opacity share the
+/// shot toast's `[capture]` settings.
+fn notices_page(ui: &Ui, b: &mut Bands, page: usize, part: usize) -> View {
+    if part == 0 {
+        let mut col = column();
+        let items: [(&'static str, &'static str, &'static str, fn(&crate::ui::Knobs) -> bool); 7] = [
+            (
+                "Notices",
+                "Master switch for every state-change popup. Off silences them all.",
+                "enabled",
+                |k| k.notify_enabled,
+            ),
+            (
+                "Touchpad mouse",
+                "Shows a notice when PS + R3 turns touchpad-as-mouse on or off.",
+                "mouse",
+                |k| k.notify_mouse,
+            ),
+            (
+                "Always on top",
+                "Shows a notice when the pin chord pins or unpins a window.",
+                "pin",
+                |k| k.notify_pin,
+            ),
+            (
+                "Launcher",
+                "Shows a notice when the launcher opens or fails to start.",
+                "launcher",
+                |k| k.notify_launcher,
+            ),
+            (
+                "DanteTL",
+                "Shows a notice when a DanteTL overlay/capture command is sent or unreachable.",
+                "dante",
+                |k| k.notify_dante,
+            ),
+            (
+                "Pad connected",
+                "Shows a notice when a pad connects or is re-enabled.",
+                "pad_connect",
+                |k| k.notify_pad_connect,
+            ),
+            (
+                "Pad disconnected",
+                "Shows a notice when a pad disconnects or is ignored.",
+                "pad_disconnect",
+                |k| k.notify_pad_disconnect,
+            ),
+        ];
+        for (text, help, key, get) in items {
+            let band = b.band();
+            col = col.child(notify_toggle(ui, b, band, text, help, key, get));
+        }
+        ui.nav.set_screen_bands(page, b.take(), 5);
+        return col;
+    }
+    let band = b.band();
+    let battery = notify_toggle(
+        ui,
+        b,
+        band,
+        "Pad battery low",
+        "Shows one notice when a pad drops to the low-battery threshold while not charging.",
+        "pad_battery",
+        |k| k.notify_pad_battery,
+    );
+    let band = b.band();
+    let threshold = count(
+        ui,
+        b,
+        band,
+        "Low battery at",
+        "Battery percent that triggers the low-battery notice (1 to 100).",
+        |k| k.notify_battery_low as u64,
+        "%",
+        (1, 100),
+        5,
+        |ui, v| ui.edit("notify", "battery_low", &v.to_string()),
+    );
+    let band = b.band();
+    let hold = count(
+        ui,
+        b,
+        band,
+        "Notice hold",
+        "How long a state-change notice stays fully visible before fading, in milliseconds.",
+        |k| k.notify_hold_ms,
+        " ms",
+        (600, 10000),
+        200,
+        |ui, v| ui.edit("notify", "hold_ms", &v.to_string()),
+    );
+    ui.nav.set_screen_bands(page, b.take(), 5);
+    column().child(battery).child(threshold).child(hold).child(banner(
+        "Notices use the shot toast's corner and opacity (System, Toast). \
+         The switches live in [notify] in the config file.",
         false,
     ))
 }

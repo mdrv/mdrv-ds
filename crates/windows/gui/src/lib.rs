@@ -188,6 +188,9 @@ struct Pushed {
     detail: Option<String>,
     #[serde(default)]
     kind: Option<String>,
+    /// How long a notice stays visible (`[notify].hold_ms`).
+    #[serde(default)]
+    hold_ms: Option<u32>,
 }
 
 /// Everything the tick syncs. The pipe thread produces, the engine's
@@ -815,6 +818,7 @@ fn pipe_loop(cell: CellRef, cmds: CmdQ) {
                         p.kind.unwrap_or_else(|| "info".to_owned()),
                         alpha0,
                         pos,
+                        p.hold_ms.unwrap_or(2400),
                     );
                 }
                 // The `mdrv:dashboard` chord: show the window, or hide it.

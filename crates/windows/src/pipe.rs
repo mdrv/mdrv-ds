@@ -217,6 +217,8 @@ pub struct PadLive {
     pub model: &'static str,
     pub transport: &'static str,
     pub battery: Option<(u8, crate::buttons::Charge)>,
+    /// Low-battery warning already shown for the current dip.
+    pub low_warned: bool,
 }
 
 /// Live pads in connection order. The readers register on connect and
@@ -419,34 +421,114 @@ pub fn run_pad_verb(ctl: Arc<PadCtl>, verb: PdVerb) {
     }
 }
 
+fn model_title(model: &str) -> &'static str {
+    match model {
+        "dualsense" => "DualSense",
+        "dualshock4" => "DualShock 4",
+        _ => "Pad",
+    }
+}
+
+fn transport_title(transport: &str) -> &'static str {
+    match transport {
+        "usb" => "USB",
+        "bt" => "Bluetooth",
+        _ => "",
+    }
+}
+
 /// Registers a connected pad (no-op when already present).
 pub fn pad_connected(identity: &str, model: &'static str, transport: &'static str) {
-    let mut r = PADS.lock().unwrap();
-    if !r.iter().any(|p| p.identity == identity) {
-        r.push(PadLive {
-            identity: identity.to_owned(),
-            model,
-            transport,
-            battery: None,
-        });
+    let added = {
+        let mut r = PADS.lock().unwrap();
+        if r.iter().any(|p| p.identity == identity) {
+            false
+        } else {
+            r.push(PadLive {
+                identity: identity.to_owned(),
+                model,
+                transport,
+                battery: None,
+                low_warned: false,
+            });
+            true
+        }
+    };
+    if added {
+        let detail = match transport_title(transport) {
+            "" => format!("{} connected", model_title(model)),
+            t => format!("{} over {t}", model_title(model)),
+        };
+        notify(NotifyTopic::PadConnect, "Pad connected", &detail, "ok");
     }
 }
 
 /// Removes a lost pad from the registry.
 pub fn pad_disconnected(identity: &str) {
-    PADS.lock().unwrap().retain(|p| p.identity != identity);
+    let removed = {
+        let mut r = PADS.lock().unwrap();
+        let found = r.iter().find(|p| p.identity == identity).cloned();
+        r.retain(|p| p.identity != identity);
+        found
+    };
+    let ignored = is_ignored(identity);
+    let detail = match (removed, ignored) {
+        (Some(p), true) => {
+            let base = match transport_title(p.transport) {
+                "" => model_title(p.model).to_owned(),
+                t => format!("{} over {t}", model_title(p.model)),
+            };
+            format!("{base} ignored until enabled")
+        }
+        (Some(p), false) => match transport_title(p.transport) {
+            "" => format!("{} disconnected", model_title(p.model)),
+            t => format!("{} over {t} disconnected", model_title(p.model)),
+        },
+        (None, true) => "Ignored until enabled".to_owned(),
+        (None, false) => format!("{identity} disconnected"),
+    };
+    let kind = if ignored { "warn" } else { "info" };
+    notify(NotifyTopic::PadDisconnect, "Pad disconnected", &detail, kind);
 }
 
 /// Records a pad's newest battery reading (cheap mutex on purpose -
 /// called from the read loop many times per second). Also refreshes the
 /// legacy [`BATTERY`] sample so the no-registry fallback stays fresh.
+/// Crossing below `[notify].battery_low` (while not charging) pushes one
+/// low-battery notice; it re-arms after charging or a 5 % recovery.
 pub fn pad_battery(identity: &str, b: crate::buttons::Battery) {
-    let mut r = PADS.lock().unwrap();
-    if let Some(p) = r.iter_mut().find(|p| p.identity == identity) {
-        p.battery = Some((b.percent, b.charge));
+    let cfg = RUNNING_CFG
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|c| c.notify.clone())
+        .unwrap_or_default();
+    let threshold = cfg.battery_low.clamp(1, 100);
+    let mut warn: Option<(u8, &'static str, &'static str)> = None;
+    {
+        let mut r = PADS.lock().unwrap();
+        if let Some(p) = r.iter_mut().find(|p| p.identity == identity) {
+            p.battery = Some((b.percent, b.charge));
+            let charging = matches!(
+                b.charge,
+                crate::buttons::Charge::Charging | crate::buttons::Charge::Full
+            );
+            if charging || b.percent > threshold.saturating_add(5) {
+                p.low_warned = false;
+            } else if b.percent <= threshold && !p.low_warned {
+                p.low_warned = true;
+                warn = Some((b.percent, p.model, p.transport));
+            }
+        }
     }
-    drop(r);
     *BATTERY.lock().unwrap() = Some((b.percent, b.charge));
+    if let Some((pct, model, transport)) = warn {
+        let detail = match transport_title(transport) {
+            "" => format!("{} at {pct}%: charge it soon", model_title(model)),
+            t => format!("{} over {t} at {pct}%: charge it soon", model_title(model)),
+        };
+        notify(NotifyTopic::PadBattery, "Pad battery low", &detail, "warn");
+    }
 }
 
 /// The configured P1 identity ([pads].p1 from the running config).
@@ -881,6 +963,9 @@ pub fn do_reload(
     if fresh.pads.style != base.pads.style {
         applied.push("pads.style");
     }
+    if fresh.notify != base.notify {
+        applied.push("notify");
+    }
     if fresh.ps.mode != base.ps.mode {
         pending.push("ps.mode");
     }
@@ -1057,14 +1142,53 @@ pub fn push_nav(k: crate::dashnav::NavKey) {
     push_event(serde_json::json!({ "event": "nav", "k": k.code() }));
 }
 
+/// The event a notice belongs to; `[notify]` has one switch per topic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyTopic {
+    Mouse,
+    Pin,
+    Launcher,
+    Dante,
+    PadConnect,
+    PadDisconnect,
+    PadBattery,
+}
+
+impl NotifyTopic {
+    fn enabled(self, n: &crate::config::NotifyCfg) -> bool {
+        n.enabled
+            && match self {
+                NotifyTopic::Mouse => n.mouse,
+                NotifyTopic::Pin => n.pin,
+                NotifyTopic::Launcher => n.launcher,
+                NotifyTopic::Dante => n.dante,
+                NotifyTopic::PadConnect => n.pad_connect,
+                NotifyTopic::PadDisconnect => n.pad_disconnect,
+                NotifyTopic::PadBattery => n.pad_battery,
+            }
+    }
+}
+
 /// A state-change popup for every connected GUI ("ok", "warn" or
-/// "info"). Chords whose effect is otherwise invisible use it.
-pub fn notify(title: &str, detail: &str, kind: &str) -> usize {
+/// "info"), filtered by `[notify]` preferences. Returns how many GUIs
+/// received it (0 when disabled or none connected).
+pub fn notify(topic: NotifyTopic, title: &str, detail: &str, kind: &str) -> usize {
+    let cfg = RUNNING_CFG
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|c| c.notify.clone())
+        .unwrap_or_default();
+    if !topic.enabled(&cfg) {
+        return 0;
+    }
+    let hold_ms = cfg.hold_ms.clamp(600, 10_000);
     push_event(serde_json::json!({
         "event": "notify",
         "title": title,
         "detail": detail,
         "kind": kind,
+        "hold_ms": hold_ms,
     }))
 }
 
@@ -1308,7 +1432,15 @@ fn dispatch(srv: &Srv, m: &In) -> serde_json::Value {
             pad_reply(cmd, &m.pad)
         }
         "pad-enable" => {
-            remove_ignored(&m.pad);
+            let was_ignored = remove_ignored(&m.pad);
+            if was_ignored {
+                notify(
+                    NotifyTopic::PadConnect,
+                    "Pad enabled",
+                    "The pad is no longer ignored; it will reconnect",
+                    "ok",
+                );
+            }
             poke_status();
             pad_reply(cmd, &m.pad)
         }
@@ -1450,6 +1582,31 @@ fn pusher_loop(srv: Arc<Srv>) -> impl FnOnce() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn notify_topics_follow_the_switches() {
+        let mut n = crate::config::NotifyCfg::default();
+        let topics = [
+            super::NotifyTopic::Mouse,
+            super::NotifyTopic::Pin,
+            super::NotifyTopic::Launcher,
+            super::NotifyTopic::Dante,
+            super::NotifyTopic::PadConnect,
+            super::NotifyTopic::PadDisconnect,
+            super::NotifyTopic::PadBattery,
+        ];
+        for t in topics {
+            assert!(t.enabled(&n), "{t:?}");
+        }
+        n.enabled = false;
+        for t in topics {
+            assert!(!t.enabled(&n), "master switch off: {t:?}");
+        }
+        n.enabled = true;
+        n.mouse = false;
+        assert!(!super::NotifyTopic::Mouse.enabled(&n));
+        assert!(super::NotifyTopic::Pin.enabled(&n));
+    }
+
     use super::*;
 
     /// Serializes tests that touch the process-global RUNNING_CFG

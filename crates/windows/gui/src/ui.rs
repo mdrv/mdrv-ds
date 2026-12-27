@@ -52,6 +52,17 @@ pub struct Knobs {
     pub toast_pos: String,
     /// Circle selects and Cross goes back (PlayStation style, the default).
     pub circle_confirm: bool,
+    /// State-change popup preferences (`[notify]`).
+    pub notify_enabled: bool,
+    pub notify_mouse: bool,
+    pub notify_pin: bool,
+    pub notify_launcher: bool,
+    pub notify_dante: bool,
+    pub notify_pad_connect: bool,
+    pub notify_pad_disconnect: bool,
+    pub notify_pad_battery: bool,
+    pub notify_battery_low: u8,
+    pub notify_hold_ms: u64,
 }
 
 impl Default for Knobs {
@@ -79,6 +90,16 @@ impl Default for Knobs {
             toast_opacity: 50,
             toast_pos: "top-left".to_owned(),
             circle_confirm: true,
+            notify_enabled: true,
+            notify_mouse: true,
+            notify_pin: true,
+            notify_launcher: true,
+            notify_dante: true,
+            notify_pad_connect: true,
+            notify_pad_disconnect: true,
+            notify_pad_battery: true,
+            notify_battery_low: 20,
+            notify_hold_ms: 2400,
         }
     }
 }
@@ -131,6 +152,20 @@ pub fn read_knobs(src: Option<&str>) -> Knobs {
     k.toast_opacity = read_capture_toast_opacity(src);
     k.toast_pos = read_capture_toast_pos(src);
     k.circle_confirm = flag("gui", "circle_confirm").unwrap_or(k.circle_confirm);
+    k.notify_enabled = flag("notify", "enabled").unwrap_or(k.notify_enabled);
+    k.notify_mouse = flag("notify", "mouse").unwrap_or(k.notify_mouse);
+    k.notify_pin = flag("notify", "pin").unwrap_or(k.notify_pin);
+    k.notify_launcher = flag("notify", "launcher").unwrap_or(k.notify_launcher);
+    k.notify_dante = flag("notify", "dante").unwrap_or(k.notify_dante);
+    k.notify_pad_connect = flag("notify", "pad_connect").unwrap_or(k.notify_pad_connect);
+    k.notify_pad_disconnect = flag("notify", "pad_disconnect").unwrap_or(k.notify_pad_disconnect);
+    k.notify_pad_battery = flag("notify", "pad_battery").unwrap_or(k.notify_pad_battery);
+    k.notify_battery_low = num("notify", "battery_low")
+        .map(|v| (v as i64).clamp(1, 100) as u8)
+        .unwrap_or(k.notify_battery_low);
+    k.notify_hold_ms = num("notify", "hold_ms")
+        .map(|v| (v as i64).clamp(600, 10_000) as u64)
+        .unwrap_or(k.notify_hold_ms);
     k
 }
 
@@ -549,6 +584,27 @@ mod tests {
         assert_eq!(read_knobs(Some("not toml")), Knobs::default());
         assert!(!read_knobs(Some("[gui]\ncircle_confirm = false\n")).circle_confirm);
         assert!(read_knobs(Some("[gui]\ncircle_confirm = true\n")).circle_confirm);
+    }
+
+    #[test]
+    fn notify_knobs_default_and_read_the_notify_section() {
+        let d = read_knobs(None);
+        assert!(d.notify_enabled && d.notify_mouse && d.notify_pad_battery);
+        assert_eq!(d.notify_battery_low, 20);
+        assert_eq!(d.notify_hold_ms, 2400);
+        let k = read_knobs(Some(
+            "[notify]\nenabled = false\nmouse = false\nbattery_low = 15\nhold_ms = 3000\n",
+        ));
+        assert!(!k.notify_enabled);
+        assert!(!k.notify_mouse);
+        assert!(k.notify_pin);
+        assert_eq!(k.notify_battery_low, 15);
+        assert_eq!(k.notify_hold_ms, 3000);
+        let clamped = read_knobs(Some(
+            "[notify]\nbattery_low = 500\nhold_ms = 50\n",
+        ));
+        assert_eq!(clamped.notify_battery_low, 100);
+        assert_eq!(clamped.notify_hold_ms, 600);
     }
 
     #[test]

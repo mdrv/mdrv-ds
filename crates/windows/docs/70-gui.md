@@ -151,18 +151,29 @@ signals — no IPC between dashboard and toast.
 
 ## State-change notices
 
-Chord actions whose effect is otherwise invisible (touchpad mouse toggle,
-always-on-top pin, launcher start, DanteTL commands) push a `notify` event
-from the daemon (`pipe::notify(title, detail, kind)`, kinds `ok`/`warn`/
-`info`). The GUI's pipe thread calls `notice::show`, a persistent Win32
-layered popup (`mdrvDsNotice`, topmost, click-through, no-activate) at the
-same configured `[capture] toast_pos` corner and `toast_opacity` alpha as
-the shot toast. A new notice replaces the card and resets the timer
-(2.4 s hold, 0.4 s fade), so rapid chords update one popup instead of
-stacking cards. The popup is independent of the dashboard window: it
-shows while the dashboard is hidden. The Pads detail adds lightbar swatches
-(including White and Custom hex entry), a Rename value sheet and an
-in-place two-step Disconnect that reverts after 5 s.
+State changes whose effect is otherwise invisible push a `notify` event
+from the daemon (`pipe::notify(topic, title, detail, kind)`, kinds
+`ok`/`warn`/`info`). Topics: touchpad mouse toggle, always-on-top pin,
+launcher start/failure, DanteTL commands, pad connected/re-enabled, pad
+disconnected/ignored, and one low-battery warning per dip below the
+threshold. The `[notify]` section has a master `enabled` switch, one
+boolean per topic, `battery_low` (1-100, default 20) and `hold_ms`
+(600-10000, default 2400); the System tab's two Notifications pages
+mirror these and write the config through the usual reload path. The
+popup shares `[capture] toast_pos` and `toast_opacity` with the shot
+toast. The GUI's pipe thread calls `notice::show`, a persistent Win32
+layered popup (`mdrvDsNotice`, topmost, click-through, no-activate); a
+new notice replaces the card and resets the timer (hold_ms, then 0.4 s
+fade), so rapid events update one popup instead of stacking cards. The
+popup is independent of the dashboard window: it shows while the
+dashboard is hidden.
+
+The Pads list separates connected cards (with transport, charge and
+blinking badges plus the lightbar color dot) from an "Ignored pads"
+section for soft-disconnected USB pads; the Now screen shows P1's
+lightbar color as an accent strip under the tiles. The Pads detail adds
+lightbar swatches (including White and Custom hex entry), a Rename value
+sheet and an in-place two-step Disconnect that reverts after 5 s.
 
 ## Icon pipeline
 

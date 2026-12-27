@@ -803,6 +803,7 @@ fn run_action(action: &chords::Action, cfg_path: &std::path::Path) {
                 if now { "on" } else { "off" }
             );
             mdrv_ds::pipe::notify(
+                mdrv_ds::pipe::NotifyTopic::Mouse,
                 "Touchpad mouse",
                 if now {
                     "On: the touchpad moves the pointer"
@@ -823,7 +824,7 @@ fn run_action(action: &chords::Action, cfg_path: &std::path::Path) {
             } else {
                 "info"
             };
-            mdrv_ds::pipe::notify("Always on top", detail, kind);
+            mdrv_ds::pipe::notify(mdrv_ds::pipe::NotifyTopic::Pin, "Always on top", detail, kind);
         }
         chords::Action::Dashboard => {
             let msg = mdrv_ds::pipe::toggle_gui();
@@ -894,14 +895,24 @@ fn run_action(action: &chords::Action, cfg_path: &std::path::Path) {
                 match Command::new(&exe).spawn() {
                     Ok(_) => {
                         mdrv_ds::logln(&format!("[daemon] launcher started: {}", exe.display()));
-                        mdrv_ds::pipe::notify("Launcher", "Opening the shelf", "ok");
+                        mdrv_ds::pipe::notify(
+                            mdrv_ds::pipe::NotifyTopic::Launcher,
+                            "Launcher",
+                            "Opening the shelf",
+                            "ok",
+                        );
                     }
                     Err(e) => {
                         mdrv_ds::logln(&format!(
                             "[daemon] launcher FAILED ({}): {e}",
                             exe.display()
                         ));
-                        mdrv_ds::pipe::notify("Launcher unavailable", &e.to_string(), "warn");
+                        mdrv_ds::pipe::notify(
+                            mdrv_ds::pipe::NotifyTopic::Launcher,
+                            "Launcher unavailable",
+                            &e.to_string(),
+                            "warn",
+                        );
                     }
                 }
             });
@@ -922,13 +933,19 @@ fn dantetl_command(command: &'static str, title: &'static str) {
         move || match mdrv_ds::ipc::send_command("dantetl-commands", command) {
             Ok(()) => {
                 mdrv_ds::logln(&format!("[daemon] dantetl: {command}"));
-                mdrv_ds::pipe::notify(title, "Sent to DanteTL", "ok");
+                mdrv_ds::pipe::notify(
+                    mdrv_ds::pipe::NotifyTopic::Dante,
+                    title,
+                    "Sent to DanteTL",
+                    "ok",
+                );
             }
             Err(code) => {
                 mdrv_ds::logln(&format!(
                     "[daemon] dantetl unreachable for '{command}' (win32 error {code})"
                 ));
                 mdrv_ds::pipe::notify(
+                    mdrv_ds::pipe::NotifyTopic::Dante,
                     title,
                     &format!("DanteTL is not reachable (error {code})"),
                     "warn",

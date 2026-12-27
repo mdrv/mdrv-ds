@@ -179,6 +179,7 @@ struct Notice {
     kind: String,
     alpha0: u8,
     pos: String,
+    hold_ms: u32,
 }
 
 static STATE: Mutex<Notice> = Mutex::new(Notice {
@@ -187,13 +188,21 @@ static STATE: Mutex<Notice> = Mutex::new(Notice {
     kind: String::new(),
     alpha0: 200,
     pos: String::new(),
+    hold_ms: 2400,
 });
 static TICK: AtomicU64 = AtomicU64::new(0);
 
 /// Shows or replaces the notice card. `kind` is "ok", "warn" or anything
 /// else for the neutral accent. `pos` uses the toast corner grammar
 /// ("top|bottom left|center|right").
-pub fn show(title: String, detail: String, kind: String, alpha0: u8, pos: String) {
+pub fn show(
+    title: String,
+    detail: String,
+    kind: String,
+    alpha0: u8,
+    pos: String,
+    hold_ms: u32,
+) {
     init();
     *STATE.lock().unwrap() = Notice {
         title,
@@ -201,6 +210,7 @@ pub fn show(title: String, detail: String, kind: String, alpha0: u8, pos: String
         kind,
         alpha0: alpha0.max(24),
         pos,
+        hold_ms: hold_ms.clamp(600, 10_000),
     };
     TICK.fetch_add(1, Ordering::Relaxed);
 }
@@ -394,12 +404,13 @@ fn worker() {
         let mut last_change = Instant::now();
         let mut alpha: i32 = 0;
         let mut alpha0: i32 = 200;
+        let mut hold: u64 = 2400;
         loop {
             let tick = TICK.load(Ordering::Relaxed);
             if tick != last_tick {
                 last_tick = tick;
                 last_change = Instant::now();
-                let (title, detail, kind, a0, pos) = {
+                let (title, detail, kind, a0, pos, hold_ms) = {
                     let s = STATE.lock().unwrap();
                     (
                         s.title.clone(),
@@ -407,8 +418,10 @@ fn worker() {
                         s.kind.clone(),
                         s.alpha0,
                         s.pos.clone(),
+                        s.hold_ms,
                     )
                 };
+                hold = hold_ms as u64;
                 if hwnd != 0 && pos != cur_pos {
                     DestroyWindow(hwnd);
                     hwnd = 0;
@@ -483,17 +496,17 @@ fn worker() {
 
             if hwnd != 0 {
                 let quiet = last_change.elapsed().as_millis() as u64;
-                let want: i32 = if quiet < 2400 {
+                let want: i32 = if quiet < hold {
                     alpha0
                 } else {
-                    let t = (quiet - 2400).min(400);
+                    let t = (quiet - hold).min(400);
                     (alpha0 * (400 - t) as i32 / 400).max(0)
                 };
                 if want != alpha {
                     alpha = want;
                     SetLayeredWindowAttributes(hwnd, 0, alpha.max(0) as u8, LWA_ALPHA);
                 }
-                if quiet >= 2800 {
+                if quiet >= hold + 400 {
                     DestroyWindow(hwnd);
                     hwnd = 0;
                 }

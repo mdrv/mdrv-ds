@@ -408,6 +408,52 @@ pub struct Settings {
     pub launcher: LauncherCfg,
     pub pads: PadsCfg,
     pub gui: GuiCfg,
+    pub notify: NotifyCfg,
+}
+
+/// Which state-change popups the daemon pushes to the dashboard
+/// ([notify]). Position and opacity come from [capture].toast_pos /
+/// toast_opacity (the popup shares the shot toast's corner).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct NotifyCfg {
+    /// Master switch for every notice below.
+    pub enabled: bool,
+    /// PS + R3 touchpad-as-mouse on/off.
+    pub mouse: bool,
+    /// Always-on-top pin/unpin (Square chord).
+    pub pin: bool,
+    /// Launcher started / failed.
+    pub launcher: bool,
+    /// DanteTL overlay/capture commands sent or unreachable.
+    pub dante: bool,
+    /// A pad connected.
+    pub pad_connect: bool,
+    /// A pad disconnected or was ignored.
+    pub pad_disconnect: bool,
+    /// Low-battery warning (once per dip below `battery_low`).
+    pub pad_battery: bool,
+    /// Low-battery warning threshold, percent (1-100).
+    pub battery_low: u8,
+    /// How long a notice stays fully visible, milliseconds (600-10000).
+    pub hold_ms: u32,
+}
+
+impl Default for NotifyCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mouse: true,
+            pin: true,
+            launcher: true,
+            dante: true,
+            pad_connect: true,
+            pad_disconnect: true,
+            pad_battery: true,
+            battery_low: 20,
+            hold_ms: 2400,
+        }
+    }
 }
 
 /// The fullscreen game launcher ([launcher]). Summoned by a chord
@@ -648,6 +694,23 @@ style = 'auto'
 # dashboard's System screen.
 circle_confirm = true
 
+[notify]
+# State-change popups (a small card at the [capture].toast_pos corner,
+# with the [capture].toast_opacity opacity). 'enabled' is the master
+# switch; each event below can be turned off on its own. Position and
+# opacity are shared with the shot toast. Every toggle is also on the
+# dashboard's System -> Notifications pages.
+enabled = true
+mouse = true            # PS + R3 touchpad mouse on/off
+pin = true              # always-on-top pin / unpin
+launcher = true         # launcher opened or failed
+dante = true            # DanteTL overlay / capture commands
+pad_connect = true      # a pad connected
+pad_disconnect = true   # a pad disconnected or was ignored
+pad_battery = true      # low battery warning
+battery_low = 20        # low battery threshold, percent (1-100)
+hold_ms = 2400          # how long the card stays visible (600-10000)
+
 [input]
 # Radial stick dead zone applied by the in-game shim (fractions of throw).
 # Firmware-level alternative: [calibration] block via `calibrate apply`.
@@ -762,5 +825,29 @@ mod tests {
         assert!(valid_pad_color("auto"));
         assert!(valid_pad_color("#00ffAA"));
         assert!(!valid_pad_color("purple"));
+    }
+
+    #[test]
+    fn notify_cfg_defaults_and_overrides() {
+        let d: Settings = toml::from_str("").unwrap();
+        assert!(d.notify.enabled);
+        assert!(d.notify.mouse);
+        assert!(d.notify.pin);
+        assert!(d.notify.launcher);
+        assert!(d.notify.dante);
+        assert!(d.notify.pad_connect);
+        assert!(d.notify.pad_disconnect);
+        assert!(d.notify.pad_battery);
+        assert_eq!(d.notify.battery_low, 20);
+        assert_eq!(d.notify.hold_ms, 2400);
+        let s: Settings = toml::from_str(
+            "[notify]\nenabled = false\nmouse = false\nbattery_low = 15\nhold_ms = 3000\n",
+        )
+        .unwrap();
+        assert!(!s.notify.enabled);
+        assert!(!s.notify.mouse);
+        assert!(s.notify.pin);
+        assert_eq!(s.notify.battery_low, 15);
+        assert_eq!(s.notify.hold_ms, 3000);
     }
 }
