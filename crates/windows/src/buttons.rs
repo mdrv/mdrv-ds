@@ -177,12 +177,16 @@ pub fn shape_for(model: crate::pad::PadModel, buf: &[u8]) -> Option<Shape> {
         (crate::pad::PadModel::DualSense, 64, Some(0x01)) => Some(Shape::Usb),
         (crate::pad::PadModel::DualSense, 78, Some(0x31)) => Some(Shape::Bt),
         (crate::pad::PadModel::DualShock4, 64, Some(0x01)) => Some(Shape::Ds4Usb),
-        (crate::pad::PadModel::DualShock4, 78, Some(0x11)) => {
+        (crate::pad::PadModel::DualShock4, l, Some(0x11)) if l >= 78 => {
             // DS4 BT frames carry a CRC-32 (HIDP seed 0xA1) over the
             // first 74 bytes; BTHENUM strips the 0xA1 transport byte,
             // so the seed is added here. A bad CRC drops the frame, so
             // feature replies and corrupted reads never masquerade as
             // input (DS4Windows policy, minus the disconnect counter).
+            // hidclass pads reads up to the collection's
+            // InputReportByteLength (547 over BTHENUM), so accept any
+            // buffer at report length and validate the real 74-byte
+            // payload — an exact-length gate would drop every frame.
             let crc = u32::from_le_bytes([buf[74], buf[75], buf[76], buf[77]]);
             if crate::bt::crc32_seed(0xA1, &buf[..74]) == crc {
                 Some(Shape::Ds4Bt)
@@ -643,6 +647,22 @@ mod tests {
         // The DualSense never parses it, and the DS4 USB arm never
         // claims a 0x11 frame.
         assert_eq!(shape_for(crate::pad::PadModel::DualSense, &buf), None);
+    }
+
+    /// hidclass delivers reads padded to the collection's
+    /// InputReportByteLength (547 over BTHENUM): the report is the
+    /// first 78 bytes, zero-filled after. Parsing must accept that.
+    #[test]
+    fn ds4_bt_frames_may_be_padded_by_hidclass() {
+        let mut padded = vec![0u8; 547];
+        padded[..78].copy_from_slice(&ds4bt());
+        assert_eq!(
+            shape_for(crate::pad::PadModel::DualShock4, &padded),
+            Some(Shape::Ds4Bt)
+        );
+        // The state block still reads from the head of the frame.
+        padded[7] = 0x40 | 0x08; // circle + hat neutral
+        assert!(down(&padded, Shape::Ds4Bt, Btn::Circle));
     }
 
     #[test]
