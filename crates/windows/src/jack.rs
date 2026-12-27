@@ -165,7 +165,7 @@ pub fn usb_reassert_report(jack: bool) -> [u8; 48] {
 }
 
 /// Force the sticky path bits in a game-written USB `0x02` output report
-/// (48 B classic, 63 B Edge-shaped — the common block starts at `[1..]` in
+/// (48 B classic, 63 B Edge-shaped - the common block starts at `[1..]` in
 /// both, so the path byte is always `[8]`). Returns true when changed.
 pub fn sticky_path(report: &mut [u8], jack: bool) -> bool {
     if report.first() != Some(&0x02) || report.len() < 9 {
@@ -176,6 +176,28 @@ pub fn sticky_path(report: &mut [u8], jack: bool) -> bool {
         return false;
     }
     report[8] = want;
+    true
+}
+
+/// Strip the volume register authority from a game-written USB `0x02`
+/// output report: the headphone (0x10), speaker (0x20) and mic (0x40)
+/// volume-enable bits of the audio-control byte. Games initialize the
+/// pad with an early state report, which pins the AUX amp to the game's
+/// own choice (max, in practice) until the user re-adjusts - the amp
+/// register is shared with the Windows mixer, and runtime loudness
+/// belongs to the daemon's engage reports and the user's mixer, never
+/// the game. Rumble/trigger bytes are untouched (game authority), and
+/// the audio-control enable (0x80) stays so the sticky path rewrite
+/// keeps working. Returns true when a bit was cleared.
+pub fn strip_volume_authority(report: &mut [u8]) -> bool {
+    if report.first() != Some(&0x02) || report.len() < 2 {
+        return false;
+    }
+    let stripped = report[1] & !(0x10 | 0x20 | 0x40);
+    if report[1] == stripped {
+        return false;
+    }
+    report[1] = stripped;
     true
 }
 
@@ -196,6 +218,25 @@ pub fn feed_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_volume_authority_spares_haptics_writes() {
+        let mut r = [0u8; 48];
+        r[0] = 0x02;
+        // A game's init report claims headphone + mic volume authority.
+        r[1] = 0x80 | 0x10 | 0x40;
+        assert!(strip_volume_authority(&mut r));
+        assert_eq!(r[1], 0x80);
+        // Already clean: no change, no claim.
+        assert!(!strip_volume_authority(&mut r));
+        // Effect-only write without enables passes through untouched.
+        r[1] = 0x00;
+        assert!(!strip_volume_authority(&mut r));
+        // Non-state reports (rumble 0x05) are not audio authority.
+        let mut rumble = [0u8; 32];
+        rumble[0] = 0x05;
+        assert!(!strip_volume_authority(&mut rumble));
+    }
 
     #[test]
     fn engage_flags() {

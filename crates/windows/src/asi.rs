@@ -461,6 +461,12 @@ unsafe extern "system" fn hook_write_file(
             diag_set(6);
             TRANSFORM_COUNT.fetch_add(1, Ordering::Relaxed);
         }
+        // Same authority rule for loudness: the game's early init report
+        // would pin the AUX amp to max until the user re-adjusts.
+        if jack::strip_volume_authority(data) {
+            diag_set(7);
+            TRANSFORM_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
     }
     ((*ORIG.get().unwrap()).WriteFile)(handle, buffer, bytes_to_write, bytes_written, overlapped)
 }
