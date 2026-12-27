@@ -279,17 +279,21 @@ unsafe fn probe_caps(path: &str) -> Option<(HidpCaps, String)> {
 /// Transport-aware: USB writes a 48 B 0x02; BT writes a 78 B 0x31 with a
 /// cycling sequence nibble. Buffers are zero-padded to the collection's
 /// OutputReportByteLength (547 over BT — hidclass requires it).
-pub fn spawn_keepalive(device_path: &str) {
-    spawn_keepalive_opt(device_path, true);
-}
-
-pub fn spawn_keepalive_opt(device_path: &str, _enable: bool) {
+///
+/// Periodic output traffic so a pad over Bluetooth does not power down
+/// and a USB DualSense keeps its audio config (the pad drops it when
+/// the UAC stream re-opens — game launches). DualShock4 over USB needs
+/// nothing: no audio config to hold and no reliance on output traffic.
+pub fn spawn_keepalive(model: crate::pad::PadModel, device_path: &str) {
     let path = device_path.to_string();
     std::thread::spawn(move || {
         let is_usb = path.to_ascii_lowercase().contains("&mi_");
+        if model == crate::pad::PadModel::DualShock4 && is_usb {
+            return;
+        }
         let mut seq: u8 = 0;
         // One persistent handle; reopen only when a write fails. Reports
-        // are valid shapes with correct CRC (BT) — a CRC-less 0x31 upsets
+        // are valid shapes with correct CRC (BT) — a CRC-less write upsets
         // the pad and disrupts its input stream.
         loop {
             if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -305,6 +309,8 @@ pub fn spawn_keepalive_opt(device_path: &str, _enable: bool) {
                         let mut r = vec![0u8; 48];
                         r[0] = 0x02;
                         r
+                    } else if model == crate::pad::PadModel::DualShock4 {
+                        crate::bt::ds4_keepalive_report()
                     } else {
                         let mut r = vec![0u8; 78];
                         r[0] = 0x31;

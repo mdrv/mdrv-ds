@@ -130,7 +130,25 @@ Additions over the plan text:
 - Exit criteria: DS4-USB + DualSense-BT connected simultaneously on this desk —
   input, touch, chords, battery correct per pad; audio and jack untouched.
 
-### Phase 3 — DS4 over Bluetooth (hardware-gated: no DS4 BT device on the desk)
+### Phase 3 - DS4 over Bluetooth (implemented)
+
+Additions over the plan text:
+
+- `Shape::Ds4Bt`: 78 B 0x11, admitted by CRC-32 (seed 0xA1 over
+  [0..74], LE at the tail) inside `shape_for` — a bad CRC drops the
+  frame, so feature replies and corrupted reads never masquerade as
+  input. The unverified EnableHID gate bit is NOT checked; the CRC is
+  the authority. (No disconnect counter — cut per review.)
+- The state block sits 2 bytes after USB: face/shoulders/PS at
+  7/8/9, triggers 10/11, sticks 3..7, battery 33, touch count 35,
+  packets from 36 (4 max, last wins), extents 1920×942.
+- Keep-alive: `bt::ds4_keepalive_report()` — 78 B 0x11, [1] = 0xC0,
+  CRC-32 seed 0xA2 — every 2 s (`pad::spawn_keepalive` is model-aware;
+  DS4 USB still gets no writes).
+- jack-detect stays DualSense-only (`Shape::Ds4Bt => None`); audio
+  policy unchanged (DualSense USB first).
+- Live-verification pending on hardware: battery packing and touch
+  extents against `buttons --bt` dumps; keep-alive cadence.
 
 - Input: 78-byte `0x11`, state block = USB +2. Gate `[1] & 0x80` is **unverified**
   (ebiten checks it, the kernel does not) — verify by live dump. CRC:

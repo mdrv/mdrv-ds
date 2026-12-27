@@ -47,6 +47,24 @@ pub fn put_crc(report: &mut [u8]) {
     report[n - 4..n].copy_from_slice(&crc.to_le_bytes());
 }
 
+// ---- DualShock4 output (0x11) --------------------------------------------
+
+/// Output report length of the DualShock4 over Bluetooth (0x11 with
+/// the CRC-32 tail).
+pub const DS4_REPORT_0X11: usize = 78;
+
+/// Zero-effect DualShock4 BT output report: [1] = 0xC0, the flag byte
+/// every BT write carries, with the CRC-32 (seed 0xA2) at the tail.
+/// Doubles as the BT keep-alive: a DS4 powers down without periodic
+/// output traffic.
+pub fn ds4_keepalive_report() -> Vec<u8> {
+    let mut r = vec![0u8; DS4_REPORT_0X11];
+    r[0] = 0x11;
+    r[1] = 0xC0;
+    put_crc(&mut r);
+    r
+}
+
 // ---- Transport -----------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

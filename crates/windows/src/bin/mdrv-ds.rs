@@ -651,10 +651,10 @@ fn buttons_verb(bt_only: bool, keepalive: bool, raw: bool) -> i32 {
     let p = &pads[0];
     println!("dumping {} [{}]", p.path, p.model.name());
     println!("press buttons - sticks L/R and triggers are shown too; Ctrl+C stops");
-    // Only the DualSense wants periodic writes (routing / keep-alive);
-    // a USB DS4 must get none.
-    if keepalive && p.model == pad::PadModel::DualSense {
-        pad::spawn_keepalive(&p.path);
+    // Only pads that want periodic writes get them (routing / BT
+    // keep-alive); a USB DS4 must get none.
+    if keepalive {
+        pad::spawn_keepalive(p.model, &p.path);
     }
     let mut file = match std::fs::File::open(&p.path) {
         Ok(f) => f,
@@ -663,7 +663,10 @@ fn buttons_verb(bt_only: bool, keepalive: bool, raw: bool) -> i32 {
             return 1;
         }
     };
-    let mut buf = [0u8; 128];
+    // Read buffers follow the pad's caps: hidclass rejects a buffer
+    // smaller than InputReportByteLength (DS4 BT collections need
+    // more than the old fixed 128 — os error 1784).
+    let mut buf = vec![0u8; p.input_report_len.max(128) as usize];
     let mut last = Instant::now() - Duration::from_secs(1);
     let mut last_inter = last;
     let mut inter_frames: u64 = 0;
@@ -723,12 +726,15 @@ fn monitor() -> i32 {
     let p = &pads[0];
     println!("monitoring {} [{}]", p.path, p.model.name());
     // Stick display runs through the DualSense-shaped deadzone view; a
-    // DS4 gets neither the keep-alive nor reshaped sticks.
+    // DS4 gets no reshaped sticks, but over BT still gets its keep-alive.
     if p.model == pad::PadModel::DualSense {
         println!("move the sticks; Ctrl+C stops (keep-alive writer is running)");
-        pad::spawn_keepalive(&p.path);
+        pad::spawn_keepalive(p.model, &p.path);
     } else {
         println!("move the sticks; Ctrl+C stops");
+        if !p.path.to_ascii_lowercase().contains("&mi_") {
+            pad::spawn_keepalive(p.model, &p.path);
+        }
     }
     let (_, cfg) = load_settings();
     let dz = deadzone::DzCfg::from(&cfg.input);
@@ -743,7 +749,10 @@ fn monitor() -> i32 {
             return 1;
         }
     };
-    let mut buf = [0u8; 128];
+    // Read buffers follow the pad's caps: hidclass rejects a buffer
+    // smaller than InputReportByteLength (DS4 BT collections need
+    // more than the old fixed 128 — os error 1784).
+    let mut buf = vec![0u8; p.input_report_len.max(128) as usize];
     let mut last = Instant::now() - Duration::from_secs(1);
     // Symmetric scale: byte 0 -> -1.00 and 255 -> +1.00 (the asymmetric
     // (v-128)/128 can only ever show +0.99 on positive extremes).
@@ -975,7 +984,17 @@ fn usb_routing_loop(
                 let vol = if mute {
                     0
                 } else {
-                    mdrv_ds::config::vol_byte(s.usb.volume, s.usb.curve)
+                    // The Windows mixer owns runtime loudness: the amp
+                    // register is the UAC feature unit the mixer writes,
+                    // so engaging with the config byte would stomp the
+                    // user's system volume on every daemon start (the
+                    // restart-spike). Mirror the live system volume
+                    // instead, with [usb] volume as the cap; when the
+                    // system read fails fall back to the config value.
+                    let sys = mdrv_ds::volume::read()
+                        .map(|v| v.percent)
+                        .unwrap_or(s.usb.volume);
+                    mdrv_ds::config::vol_byte(sys.min(s.usb.volume), s.usb.curve)
                 };
                 if engaged != Some(jack) || muted != Some(mute) {
                     let first = engaged.is_none();
@@ -1297,7 +1316,10 @@ fn pad_reader(
     serviced: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 ) {
     let margin = cfg.daemon.margin;
-    let mut buf = [0u8; 128];
+    // Read buffers follow the pad's caps: hidclass rejects a buffer
+    // smaller than InputReportByteLength (DS4 BT collections need
+    // more than the old fixed 128 — os error 1784).
+    let mut buf = vec![0u8; p.input_report_len.max(128) as usize];
     let usb = mdrv_ds::bt::Transport::from_path(&p.path) == mdrv_ds::bt::Transport::Usb;
     mdrv_ds::pipe::pad_connected(&p.identity, p.model.name(), if usb { "usb" } else { "bt" });
     mdrv_ds::logln(&format!(
@@ -1307,29 +1329,13 @@ fn pad_reader(
         p.identity,
         p.path
     ));
-    // Phase-1 scope: the DS4 ships USB-only. Over Bluetooth its 0x11
-    // frames are neither parsed nor answered (CRC'd writes to an
-    // unverified layout are exactly what this crate must not do);
-    // support lands with docs/pad-profiles-plan.md Phase 3.
-    if p.model == pad::PadModel::DualShock4 && !usb {
-        static DS4BT_WARNED: std::sync::atomic::AtomicBool =
-            std::sync::atomic::AtomicBool::new(false);
-        if !DS4BT_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            mdrv_ds::logln(
-                "[daemon] dualshock4 over bluetooth arrives in a later update (USB works today)",
-            );
-        }
-        mdrv_ds::pipe::pad_disconnected(&p.identity);
-        serviced.lock().unwrap().retain(|id| id != &p.identity);
-        return;
-    }
     // USB DualSense: the routing thread doubles as the keep-alive (its
     // 2 s re-asserts are output traffic). The pad drops its audio
     // config when the UAC stream re-opens (game launch), so the
     // heartbeat is mandatory, not an optimization. Writes gate on
     // audio ownership: with several DualSenses only the USB audio pad
-    // (first live) routes. BT DualSense: plain keep-alive. DS4: no
-    // periodic writes at all.
+    // (first live) routes. BT pads get the plain keep-alive in their
+    // own dialect; DS4 USB needs no periodic writes at all.
     let routing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let jack_tx = match (p.model, usb) {
         (pad::PadModel::DualSense, true) => {
@@ -1340,11 +1346,12 @@ fn pad_reader(
             std::thread::spawn(move || usb_routing_loop(&path, rx, cp, Some(run)));
             Some(tx)
         }
-        (pad::PadModel::DualSense, false) => {
-            pad::spawn_keepalive(&p.path);
+        (model, usb) => {
+            if !usb || model == pad::PadModel::DualSense {
+                pad::spawn_keepalive(model, &p.path);
+            }
             None
         }
-        _ => None,
     };
     let mut latch = mdrv_ds::jack::JackLatch::default();
     let mut touch_engine = mdrv_ds::mouse::TouchState::default();
@@ -1495,7 +1502,10 @@ fn pad_reader(
                 }
             }
             Ok(_) => {}
-            Err(_) => break,
+            Err(e) => {
+                mdrv_ds::logln(&format!("[daemon] pad read error: {e}"));
+                break;
+            }
         }
     }
     mdrv_ds::logln(&format!(
@@ -2186,9 +2196,7 @@ fn selftest_child() {
         return;
     };
     println!("child: pad opened");
-    if p.model == pad::PadModel::DualSense {
-        pad::spawn_keepalive(&p.path);
-    }
+    pad::spawn_keepalive(p.model, &p.path);
     let deadline = Instant::now() + Duration::from_secs(8);
     let dz = deadzone::DzCfg {
         enabled: true,
@@ -2199,7 +2207,10 @@ fn selftest_child() {
     let mut reads = 0u64;
     let mut mismatch = 0u64;
     let mut diag = 0u64;
-    let mut buf = [0u8; 128];
+    // Read buffers follow the pad's caps: hidclass rejects a buffer
+    // smaller than InputReportByteLength (DS4 BT collections need
+    // more than the old fixed 128 — os error 1784).
+    let mut buf = vec![0u8; p.input_report_len.max(128) as usize];
     while reads < 300 {
         if Instant::now() > deadline {
             println!(
@@ -2223,7 +2234,7 @@ fn selftest_child() {
                     }
                     continue;
                 };
-                let mut work = buf;
+                let mut work = buf.clone();
                 deadzone::transform_report(&mut work[..n], &dz);
                 let out = deadzone::sticks(&work[..n]).unwrap_or(raw);
                 if raw != out {

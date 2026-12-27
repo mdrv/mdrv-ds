@@ -1,9 +1,11 @@
 //! DualSense button maps for the two report shapes we care about,
 //! shared by the daemon (parse/act) and the shim (mask/swallow).
-//! DualShock 4 USB lives in the `Shape::Ds4Usb` arms: it shares the
-//! DualSense's 64 B 0x01 envelope but has different offsets, so only
-//! the pad model — decided from the device path, never from the bytes
-//! — can pick the parse (`shape_for`).
+//! DualShock 4 arms: USB (`Shape::Ds4Usb`) and Bluetooth
+//! (`Shape::Ds4Bt`). The DS4 shares the DualSense's 64 B 0x01 USB
+//! envelope but has different offsets, so only the pad model — decided
+//! from the device path, never from the bytes — can pick the parse
+//! (`shape_for`); over BT the model picks 0x11 and the frame's CRC-32
+//! is the authority.
 //!
 //! USB layout (ReadFile buffer includes the 0x01 report id) verified
 //! against dualshock-tools' DS5_BUTTON_MAP (their bytes are id-less, +1):
@@ -114,27 +116,29 @@ impl Btn {
         }
     }
 
-    /// (byte offset, mask) in a DS4 USB 64 B 0x01 buffer (kernel
-    /// hid-playstation `dualshock4_input_report_common`): byte 5 face
-    /// (hat low nibble, square 0x10 cross 0x20 circle 0x40 triangle
-    /// 0x80), byte 6 L1 0x01 R1 0x02 L2 0x04 R2 0x08 share 0x10
-    /// options 0x20 L3 0x40 R3 0x80, byte 7 PS 0x01 touchpad 0x02.
-    fn ds4_loc(self) -> (usize, u8) {
+    /// (byte offset, mask) in a DS4 input buffer (kernel hid-playstation
+    /// `dualshock4_input_report_common`): face byte (hat low nibble,
+    /// square 0x10 cross 0x20 circle 0x40 triangle 0x80), then L1 0x01
+    /// R1 0x02 L2 0x04 R2 0x08 share 0x10 options 0x20 L3 0x40 R3 0x80,
+    /// then PS 0x01 touchpad 0x02. USB puts that block at 5; BT (0x11)
+    /// carries it two bytes later, at 7.
+    fn ds4_loc(self, shape: Shape) -> (usize, u8) {
+        let shift = if shape == Shape::Ds4Bt { 2 } else { 0 };
         match self {
-            Btn::Square => (5, 0x10),
-            Btn::Cross => (5, 0x20),
-            Btn::Circle => (5, 0x40),
-            Btn::Triangle => (5, 0x80),
-            Btn::Create => (6, 0x10),
-            Btn::Options => (6, 0x20),
-            Btn::L3 => (6, 0x40),
-            Btn::R3 => (6, 0x80),
-            Btn::L1 => (6, 0x01),
-            Btn::R1 => (6, 0x02),
-            Btn::L2 => (6, 0x04),
-            Btn::R2 => (6, 0x08),
-            Btn::Ps => (7, 0x01),
-            Btn::Touchpad => (7, 0x02),
+            Btn::Square => (5 + shift, 0x10),
+            Btn::Cross => (5 + shift, 0x20),
+            Btn::Circle => (5 + shift, 0x40),
+            Btn::Triangle => (5 + shift, 0x80),
+            Btn::Create => (6 + shift, 0x10),
+            Btn::Options => (6 + shift, 0x20),
+            Btn::L3 => (6 + shift, 0x40),
+            Btn::R3 => (6 + shift, 0x80),
+            Btn::L1 => (6 + shift, 0x01),
+            Btn::R1 => (6 + shift, 0x02),
+            Btn::L2 => (6 + shift, 0x04),
+            Btn::R2 => (6 + shift, 0x08),
+            Btn::Ps => (7 + shift, 0x01),
+            Btn::Touchpad => (7 + shift, 0x02),
         }
     }
 }
@@ -148,9 +152,11 @@ pub enum Shape {
     Bt,
     /// DualShock 4 USB, 64 B, report id 0x01 — same envelope as the
     /// DualSense's, different offsets. Only the pad model (from the
-    /// device path) can tell the two apart; DS4 Bluetooth (0x11) is a
-    /// later, hardware-verified phase (docs/pad-profiles-plan.md).
+    /// device path) can tell the two apart.
     Ds4Usb,
+    /// DualShock 4 Bluetooth, 78 B, report id 0x11 with a CRC-32 tail.
+    /// `shape_for` only returns it for CRC-valid frames.
+    Ds4Bt,
 }
 
 /// DualSense shapes only. A 64 B 0x01 frame is ambiguous — the DS4 USB
@@ -171,6 +177,19 @@ pub fn shape_for(model: crate::pad::PadModel, buf: &[u8]) -> Option<Shape> {
         (crate::pad::PadModel::DualSense, 64, Some(0x01)) => Some(Shape::Usb),
         (crate::pad::PadModel::DualSense, 78, Some(0x31)) => Some(Shape::Bt),
         (crate::pad::PadModel::DualShock4, 64, Some(0x01)) => Some(Shape::Ds4Usb),
+        (crate::pad::PadModel::DualShock4, 78, Some(0x11)) => {
+            // DS4 BT frames carry a CRC-32 (HIDP seed 0xA1) over the
+            // first 74 bytes; BTHENUM strips the 0xA1 transport byte,
+            // so the seed is added here. A bad CRC drops the frame, so
+            // feature replies and corrupted reads never masquerade as
+            // input (DS4Windows policy, minus the disconnect counter).
+            let crc = u32::from_le_bytes([buf[74], buf[75], buf[76], buf[77]]);
+            if crate::bt::crc32_seed(0xA1, &buf[..74]) == crc {
+                Some(Shape::Ds4Bt)
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -182,7 +201,8 @@ pub fn shape_for(model: crate::pad::PadModel, buf: &[u8]) -> Option<Shape> {
 /// "[1]&0x0F != 0x01 → drop non-control frames").
 pub fn is_input_frame(buf: &[u8], shape: Shape) -> bool {
     match shape {
-        Shape::Usb | Shape::Ds4Usb => true,
+        // Ds4Bt frames were CRC-checked in `shape_for` already.
+        Shape::Usb | Shape::Ds4Usb | Shape::Ds4Bt => true,
         Shape::Bt => buf.get(1).is_some_and(|v| v & 0x0F == 0x01),
     }
 }
@@ -220,12 +240,14 @@ pub struct Battery {
 /// Byte index of the battery/status block: id-less 52 in the kernel's
 /// `dualsense_input_report` (`status[0]`), which is 53 with the USB
 /// report id and 54 in the BT buffer (+1 shift from byte 8). DS4: the
-/// common block sits at 1, so `status[0]` is 30 id-less, 31 absolute.
+/// common block sits at 1, so `status[0]` is 30 id-less — 31 absolute
+/// over USB, 33 over BT.
 fn status_offset(shape: Shape) -> usize {
     match shape {
         Shape::Usb => 53,
         Shape::Bt => 54,
         Shape::Ds4Usb => 31,
+        Shape::Ds4Bt => 33,
     }
 }
 
@@ -236,7 +258,7 @@ fn status_offset(shape: Shape) -> usize {
 /// Phase 1 exit).
 pub fn battery(buf: &[u8], shape: Shape) -> Option<Battery> {
     let v = *buf.get(status_offset(shape))?;
-    if shape == Shape::Ds4Usb {
+    if matches!(shape, Shape::Ds4Usb | Shape::Ds4Bt) {
         let level = v & 0x0F;
         let plugged = v & 0x10 != 0;
         let (percent, charge) = match level {
@@ -273,6 +295,7 @@ pub fn neutralize(buf: &mut [u8], shape: Shape) {
         Shape::Usb => (1, 8, 11, 8, 5, 6),
         Shape::Bt => (2, 9, 12, 9, 6, 7),
         Shape::Ds4Usb => (1, 5, 8, 5, 8, 9),
+        Shape::Ds4Bt => (3, 7, 10, 7, 10, 11),
     };
     if let Some(s) = buf.get_mut(stick_off..stick_off + 4) {
         s.fill(128);
@@ -300,7 +323,7 @@ pub fn down(buf: &[u8], shape: Shape, b: Btn) -> bool {
     let (off, mask) = match shape {
         Shape::Usb => b.usb_loc(),
         Shape::Bt => b.bt_loc(),
-        Shape::Ds4Usb => b.ds4_loc(),
+        Shape::Ds4Usb | Shape::Ds4Bt => b.ds4_loc(shape),
     };
     buf.get(off).is_some_and(|v| v & mask != 0)
 }
@@ -315,6 +338,8 @@ pub fn trigger(buf: &[u8], shape: Shape, b: Btn) -> u8 {
         (Shape::Bt, Btn::R2) => 7,
         (Shape::Ds4Usb, Btn::L2) => 8,
         (Shape::Ds4Usb, Btn::R2) => 9,
+        (Shape::Ds4Bt, Btn::L2) => 10,
+        (Shape::Ds4Bt, Btn::R2) => 11,
         _ => return 0,
     };
     buf.get(off).copied().unwrap_or(0)
@@ -327,6 +352,7 @@ pub fn hat(buf: &[u8], shape: Shape) -> u8 {
         Shape::Usb => 8,
         Shape::Bt => 9,
         Shape::Ds4Usb => 5,
+        Shape::Ds4Bt => 7,
     };
     match buf.get(off) {
         Some(v) if *v & 0x0F < 8 => *v & 0x0F,
@@ -341,6 +367,7 @@ pub fn buttons_live(buf: &[u8], shape: Shape) -> bool {
         Shape::Usb => (8, 11),
         Shape::Bt => (9, 12),
         Shape::Ds4Usb => (5, 8),
+        Shape::Ds4Bt => (7, 10),
     };
     if buf[start..end].iter().any(|v| *v != 0) {
         return false;
@@ -354,7 +381,7 @@ pub fn mask(buf: &mut [u8], shape: Shape, buttons: &[Btn]) {
         let (off, m) = match shape {
             Shape::Usb => b.usb_loc(),
             Shape::Bt => b.bt_loc(),
-            Shape::Ds4Usb => b.ds4_loc(),
+            Shape::Ds4Usb | Shape::Ds4Bt => b.ds4_loc(shape),
         };
         if let Some(v) = buf.get_mut(off) {
             *v &= !m;
@@ -390,6 +417,7 @@ pub fn dump(buf: &[u8], shape: Shape) -> String {
         Shape::Usb => 8,
         Shape::Bt => 9,
         Shape::Ds4Usb => 5,
+        Shape::Ds4Bt => 7,
     };
     let nib = buf.get(hat).map(|v| v & 0x0F).unwrap_or(8);
     let dir = match nib {
@@ -407,6 +435,7 @@ pub fn dump(buf: &[u8], shape: Shape) -> String {
         Shape::Usb => 1,
         Shape::Bt => 2,
         Shape::Ds4Usb => 1,
+        Shape::Ds4Bt => 3,
     };
     // Symmetric scale (0 -> -1.00, 255 -> +1.00); see monitor's note.
     let norm = |v: u8| (v as f64 - 127.5) / 127.5;
@@ -444,16 +473,19 @@ pub fn touch0(buf: &[u8], shape: Shape) -> Option<(bool, u16, u16)> {
             let off = if shape == Shape::Usb { 33 } else { 34 };
             buf.get(off..off + 4)?
         }
-        // DS4: a packet count at [33], then 9 B packets (timestamp +
-        // two 4 B fingers) from [34]. Packets arrive oldest-first, so
-        // the LAST one carries the freshest finger state (kernel /
-        // ebiten read the last slot).
-        Shape::Ds4Usb => {
-            let count = (*buf.get(33)? as usize).min(3);
+        // DS4: a packet count at [33] (USB) / [35] (BT), then 9 B
+        // packets (timestamp + two 4 B fingers) after it. Packets
+        // arrive oldest-first, so the LAST one carries the freshest
+        // finger state (kernel / ebiten read the last slot); BT
+        // carries 4 packets, USB 3.
+        Shape::Ds4Usb | Shape::Ds4Bt => {
+            let (count_off, max) = if shape == Shape::Ds4Bt { (35, 4) } else { (33, 3) };
+            let count = (*buf.get(count_off)? as usize).min(max);
             if count == 0 {
                 return Some((false, 0, 0));
             }
-            let base = 34 + 9 * (count - 1);
+            let first = if shape == Shape::Ds4Bt { 36 } else { 34 };
+            let base = first + 9 * (count - 1);
             buf.get(base + 1..base + 5)?
         }
     };
@@ -468,7 +500,7 @@ pub fn touch0(buf: &[u8], shape: Shape) -> Option<(bool, u16, u16)> {
 /// gets re-checked against the live dump (plan Phase 1 exit).
 pub fn touch_extents(shape: Shape) -> (u16, u16) {
     match shape {
-        Shape::Ds4Usb => (1920, 942),
+        Shape::Ds4Usb | Shape::Ds4Bt => (1920, 942),
         _ => (1920, 1080),
     }
 }
@@ -586,6 +618,73 @@ mod tests {
         let mut v = vec![0u8; 64];
         v[0] = 0x01;
         v
+    }
+
+    fn ds4bt() -> Vec<u8> {
+        let mut v = vec![0u8; 78];
+        v[0] = 0x11;
+        v[1] = 0x80;
+        let crc = crate::bt::crc32_seed(0xA1, &v[..74]);
+        v[74..78].copy_from_slice(&crc.to_le_bytes());
+        v
+    }
+
+    #[test]
+    fn ds4_bt_shape_needs_a_valid_crc() {
+        let buf = ds4bt();
+        assert_eq!(
+            shape_for(crate::pad::PadModel::DualShock4, &buf),
+            Some(Shape::Ds4Bt)
+        );
+        assert!(is_input_frame(&buf, Shape::Ds4Bt));
+        let mut bad = buf.clone();
+        bad[20] ^= 0xFF;
+        assert_eq!(shape_for(crate::pad::PadModel::DualShock4, &bad), None);
+        // The DualSense never parses it, and the DS4 USB arm never
+        // claims a 0x11 frame.
+        assert_eq!(shape_for(crate::pad::PadModel::DualSense, &buf), None);
+    }
+
+    #[test]
+    fn ds4_bt_state_block_sits_two_bytes_after_usb() {
+        let mut buf = ds4bt();
+        buf[7] = 0x20 | 0x08; // cross + hat neutral (low nibble)
+        buf[8] = 0x80; // R3
+        buf[9] = 0x01; // PS
+        buf[10] = 0x50; // L2 analog
+        assert!(down(&buf, Shape::Ds4Bt, Btn::Cross));
+        assert!(down(&buf, Shape::Ds4Bt, Btn::R3));
+        assert!(down(&buf, Shape::Ds4Bt, Btn::Ps));
+        assert!(down(&buf, Shape::Ds4Bt, Btn::L2));
+        assert_eq!(hat(&buf, Shape::Ds4Bt), 8);
+        // Battery at the BT offset (33), same nibble packing as USB.
+        buf[33] = 0x05 | 0x10;
+        let b = battery(&buf, Shape::Ds4Bt).unwrap();
+        assert_eq!(b.percent, 55);
+        assert_eq!(b.charge, Charge::Charging);
+        // Touch: count at 35, packets from 36, last packet wins.
+        buf[35] = 2;
+        buf[36] = 0;
+        buf[37] = 0x80; // packet 1: finger absent
+        buf[45] = 5;
+        buf[46] = 0x00; // packet 2: finger present (absent bit clear)
+        buf[47] = 0x80;
+        buf[48] = 0x55;
+        buf[49] = 0x22;
+        assert_eq!(touch0(&buf, Shape::Ds4Bt), Some((true, 1408, 549)));
+        assert_eq!(touch_extents(Shape::Ds4Bt), (1920, 942));
+    }
+
+    #[test]
+    fn ds4_keepalive_report_is_a_well_formed_0x11() {
+        let r = crate::bt::ds4_keepalive_report();
+        assert_eq!(r.len(), 78);
+        assert_eq!(r[0], 0x11);
+        assert_eq!(r[1], 0xC0);
+        assert_eq!(
+            crate::bt::crc32_seed(0xA2, &r[..74]),
+            u32::from_le_bytes([r[74], r[75], r[76], r[77]])
+        );
     }
 
     /// DS4 USB shares the DualSense envelope (64 B 0x01): only the
