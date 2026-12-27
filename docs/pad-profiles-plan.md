@@ -88,8 +88,21 @@ BT audio sink, `pipe::BATTERY`, `jack::JACK_STATE`. The in-game shim (`asi.rs`) 
   in the same commit** (lockstep is structural: one repo, one release). Pre-bump
   check: confirm the GUI surfaces the existing version-mismatch error instead of
   silently retrying.
-- Cursor arbitration: first-connected pad drives the mouse; non-primary pads'
-  `TouchState` output is **suppressed**, not merely spawned.
+- Cursor arbitration: the **P1 pad** drives the mouse; non-primary pads'
+  `TouchState` output is **suppressed**, not merely spawned. Default P1 =
+  first-connected.
+- **Player order** (user-facing P1/P2 selection): a stable per-pad identity (HID
+  serial number via `HidD_GetSerialNumberString`, falling back to the transport-
+  derived stable part of the path — the BTHENUM instance carries the controller's BT
+  MAC, the USB instance its physical port) selects which pad is P1 from config:
+  `[pads] p1 = "<serial>"`; pads not listed keep discovery order (P2, P3…).
+  Re-ordering is a config write + hot reload (`edit_and_reload` path) — assignment
+  is evaluated per tick, so swapping P1/P2 takes effect instantly, **without
+  powering off or reconnecting anything**. What P1 controls: cursor ownership,
+  audio/jack ownership when two DualSenses are present, GUI/tray/`status` listing
+  order, and (backfill) shim hook order. UI: a "Make P1" control per pad on the
+  dashboard (tray submenu later). This is the one deliberate config addition in
+  Phase 2 — a single scalar key, not a per-pad config system (see non-goals).
 - Interim DualSense-preferred ordering removed.
 - GUI dashboard can list pads in a trailing GUI PR; don't couple it to the daemon
   gate.
