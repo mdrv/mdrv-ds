@@ -1229,6 +1229,12 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
                 false,
             ));
         }
+        if !pads.is_empty() {
+            col = col.child(banner(
+                "Select a pad to rename it, change its light, test rumble or disconnect it.",
+                false,
+            ));
+        }
         return col;
     };
     let Some(pad) = ui.pads().into_iter().find(|p| p.identity == id) else {
