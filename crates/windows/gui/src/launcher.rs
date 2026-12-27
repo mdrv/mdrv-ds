@@ -19,15 +19,13 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::background::Backgrounds;
-use crate::{icon_svg, svg_data_uri};
+use crate::svg_data_uri;
 use nsh_base::theme;
 use nsh_core::desktop::{
     WindowAnchor, WindowAttributes, WindowFrame, WindowFrameStyle, WindowKind,
 };
 use nsh_core::element::ImageSrc;
-use nsh_core::element::desktop::{
-    MenuItem, current_window, displays, quit, set_tray, tray, window,
-};
+use nsh_core::element::desktop::{current_window, displays, quit, window};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 
@@ -385,22 +383,11 @@ pub fn Launcher() -> impl IntoElement {
 
     // The host window only exists to run the app; the launcher window is
     // the surface the user sees. Hiding it keeps the app alive while the
-    // overlay shows, and out of the taskbar and Alt+Tab.
+    // overlay shows, and out of the taskbar and Alt+Tab. No tray: the
+    // launcher is no background app (escape or the corner X end it).
     spawn(async {
         current_window().hide();
-        // The launcher is borderless and may arrive without focus (the
-        // daemon spawns it in the background), so an unambiguous way out
-        // matters: the menu's Quit ends the process without any window
-        // focus at all.
-        set_tray(
-            tray()
-                // The DS artwork, inlined as an svg data uri so no file
-                // grant is needed (the dashboard's tray does the same).
-                .icon(ImageSrc::from(svg_data_uri(&icon_svg())))
-                .tooltip("mdrv-ds launcher")
-                .menu([MenuItem::new("Quit").on_select(quit)]),
-        );
-        // And take the foreground for the window, retrying while it
+        // Take the foreground for the window, retrying while it
         // comes up (the first instant, the hidden host window is still
         // the visible one).
         force_foreground_async();
@@ -689,23 +676,50 @@ fn fullscreen(
                 .pt(px(12.0))
                 .child(
                     // No title bar means no other way to move the window
-                    // on Windows: three dots that drag the whole window
-                    // (`windowDrag` routes pointer moves to the platform
-                    // as a title-bar drag).
+                    // on Windows: six dots (2x3, too many to read as an
+                    // ellipsis) that drag the whole window (`windowDrag`
+                    // routes pointer moves to the platform as a title-bar
+                    // drag). The row stacks above the shelf, whose covers
+                    // can overflow over it while the window is small.
                     view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
+                        .flex_col()
+                        .gap(px(3.0))
                         .p(px(6.0))
                         .rounded(px(10.0))
+                        .z_index(1)
+                        .cursor(Cursor::Grab)
                         .window_drag(true)
-                        .children((0..3).map(|_| {
-                            view()
-                                .w(px(6.0))
-                                .h(px(6.0))
-                                .rounded(px(3.0))
-                                .bg(move || theme().muted_foreground)
+                        .children((0..2).map(|_| {
+                            view().flex_row().gap(px(3.0)).children((0..3).map(|_| {
+                                view()
+                                    .w(px(4.0))
+                                    .h(px(4.0))
+                                    .rounded(px(2.0))
+                                    .bg(move || theme().muted_foreground)
+                            }))
                         })),
+                )
+                // Same corner strip as the drag handle, the opposite
+                // side: the X the missing title bar would have had. The
+                // launcher is no background app, so this (like escape)
+                // ends it.
+                .child(view().flex_1())
+                .child(
+                    view()
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(10.0))
+                        .z_index(1)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(move || theme().secondary))
+                        .on_press(quit)
+                        .child(
+                            text("✕")
+                                .text_size(px(13.0))
+                                .text_color(move || theme().muted_foreground),
+                        ),
                 ),
         )
         .child(
@@ -769,8 +783,22 @@ struct Entry {
     selected: bool,
 }
 
+/// The cover box for the window's size now: about a fifth of the width
+/// across, capped by the height so the shelf plus its titles fit, and
+/// clamped to sane bounds — the 2:3 cover ratio holds throughout. The
+/// style closures call this, so the grid re-lays-out live as the
+/// window resizes.
+fn cover_size() -> (f32, f32) {
+    let win = nsh_core::element::window();
+    let w = (win.width.0 * 0.18)
+        .min(win.height.0 * 0.30)
+        .clamp(140.0, 300.0);
+    (w, w * 1.5)
+}
+
 /// One cover: the image (or the title as a placeholder) with the title
-/// under it, at the standard 2:3 tall game-cover ratio. The shelf sits
+/// under it, at the standard 2:3 tall game-cover ratio (the box tracks
+/// the window size; see [`cover_size`]). The shelf sits
 /// on the highlighted game's art, so tiles stay opaque; unselected ones
 /// step back with saturation/brightness filters instead of opacity (a
 /// translucent tile lets the art bleed through). Filters are build-time
@@ -784,8 +812,8 @@ fn tile(game: &Game, selected: bool) -> impl IntoElement + use<> {
         .brightness(if selected { 1.0 } else { 0.5 })
         .child(
             view()
-                .w(px(300.0))
-                .h(px(450.0))
+                .w(move || px(cover_size().0))
+                .h(move || px(cover_size().1))
                 .rounded(px(14.0))
                 // The cover image clips to the rounded box instead of
                 // poking square corners past it.

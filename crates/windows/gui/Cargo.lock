@@ -1946,7 +1946,7 @@ dependencies = [
 [[package]]
 name = "nsh-base"
 version = "0.8.0"
-source = "git+https://github.com/mdrv/nsh?branch=main#608c045defd2e86a582eda95bed6c41e5db1b13a"
+source = "git+https://github.com/mdrv/nsh?branch=main#e9bcf8a3f0814a233af4a77fdb9237ffb9ee7513"
 dependencies = [
  "chrono",
  "html5ever",
@@ -1977,7 +1977,7 @@ dependencies = [
 [[package]]
 name = "nsh-core"
 version = "0.8.0"
-source = "git+https://github.com/mdrv/nsh?branch=main#608c045defd2e86a582eda95bed6c41e5db1b13a"
+source = "git+https://github.com/mdrv/nsh?branch=main#e9bcf8a3f0814a233af4a77fdb9237ffb9ee7513"
 dependencies = [
  "cap-std",
  "crc32fast",
@@ -2013,7 +2013,7 @@ dependencies = [
 [[package]]
 name = "nsh-engine"
 version = "0.8.0"
-source = "git+https://github.com/mdrv/nsh?branch=main#608c045defd2e86a582eda95bed6c41e5db1b13a"
+source = "git+https://github.com/mdrv/nsh?branch=main#e9bcf8a3f0814a233af4a77fdb9237ffb9ee7513"
 dependencies = [
  "block2",
  "crossbeam-channel",
@@ -2039,7 +2039,7 @@ dependencies = [
 [[package]]
 name = "nsh-gpu"
 version = "0.8.0"
-source = "git+https://github.com/mdrv/nsh?branch=main#608c045defd2e86a582eda95bed6c41e5db1b13a"
+source = "git+https://github.com/mdrv/nsh?branch=main#e9bcf8a3f0814a233af4a77fdb9237ffb9ee7513"
 dependencies = [
  "nsh-core",
  "serde_json",
@@ -2049,7 +2049,7 @@ dependencies = [
 [[package]]
 name = "nsh-macros"
 version = "0.8.0"
-source = "git+https://github.com/mdrv/nsh?branch=main#608c045defd2e86a582eda95bed6c41e5db1b13a"
+source = "git+https://github.com/mdrv/nsh?branch=main#e9bcf8a3f0814a233af4a77fdb9237ffb9ee7513"
 dependencies = [
  "imagesize 0.15.0",
  "proc-macro2",
@@ -2062,7 +2062,7 @@ dependencies = [
 [[package]]
 name = "nsh-platform-windows"
 version = "0.8.0"
-source = "git+https://github.com/mdrv/nsh?branch=main#608c045defd2e86a582eda95bed6c41e5db1b13a"
+source = "git+https://github.com/mdrv/nsh?branch=main#e9bcf8a3f0814a233af4a77fdb9237ffb9ee7513"
 dependencies = [
  "crossbeam-channel",
  "image",
@@ -4640,4 +4640,4 @@ dependencies = [
 [[patch.unused]]
 name = "nsh-platform-linux"
 version = "0.8.0"
-source = "git+https://github.com/mdrv/nsh?branch=main#608c045defd2e86a582eda95bed6c41e5db1b13a"
+source = "git+https://github.com/mdrv/nsh?branch=main#e9bcf8a3f0814a233af4a77fdb9237ffb9ee7513"

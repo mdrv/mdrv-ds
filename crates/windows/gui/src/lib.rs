@@ -11,22 +11,25 @@
 //! Knobs marked LIVE are applied by the daemon within ~2 s of the
 //! reload command (the routing loop / BT sink re-read config.toml per
 //! cycle, and a chord edit rebuilds the chord engine in place).
-//! Structural knobs (forward_device, buffer_ms, bitrate, touch) need a
+//! Structural knobs (forward_device, buffer_ms, bitrate) need a
 //! daemon restart - this UI never pretends otherwise: the daemon's
 //! reload reply lists them under `pending`, and the feedback line says
 //! "restart the daemon for: ...".
 
 use nsh_base::theme;
 use nsh_base::{ScrollbarLook, ScrollbarMode, ScrollbarMotion, ScrollbarTheme};
-use nsh_core::desktop::{TrayTitleRun, WindowAttributes};
-use nsh_core::element::desktop::{MenuItem, current_window, quit, set_tray, tray};
+use nsh_core::desktop::{TrayTitleRun, WindowAttributes, WindowKind};
+use nsh_core::element::desktop::{
+    MenuItem, WindowRef, current_window, quit, set_tray, tray, window,
+};
 use nsh_core::element::{ImageSrc, input};
+use nsh_core::geometry::{Points, Size};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use toml_edit::DocumentMut;
 
@@ -192,8 +195,8 @@ fn set_toml_key(src: &str, section: &str, key: &str, value: &str) -> Option<Stri
 }
 
 /// Like `set_toml_key`, but appends the key at the end of `[section]`
-/// when it is missing (chord bindings may be absent entirely). `None`
-/// if the section itself is missing.
+/// when it is missing (knobs and chord bindings may be absent
+/// entirely). `None` if the section itself is missing.
 fn upsert_toml_key(src: &str, section: &str, key: &str, value: &str) -> Option<String> {
     if let Some(out) = set_toml_key(src, section, key, value) {
         return Some(out);
@@ -243,9 +246,28 @@ fn read_chords(src: &str) -> Vec<(String, String)> {
 }
 
 fn config_path() -> Option<PathBuf> {
-    std::env::var("APPDATA")
-        .ok()
-        .map(|a| PathBuf::from(a).join("mdrv-ds").join("config.toml"))
+    // The daemon's config home (~/.config/mdrv-ds, the XDG spot);
+    // %APPDATA%\mdrv-ds is the legacy location, kept for reads only.
+    let root = if cfg!(target_os = "windows") {
+        std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".config"))?
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?
+    };
+    let modern = root.join("mdrv-ds").join("config.toml");
+    if modern.exists() {
+        return Some(modern);
+    }
+    if cfg!(target_os = "windows") {
+        if let Some(base) = std::env::var_os("APPDATA") {
+            let legacy = PathBuf::from(base).join("mdrv-ds").join("config.toml");
+            if legacy.exists() {
+                return Some(legacy);
+            }
+        }
+    }
+    Some(modern)
 }
 
 /// Path of the daily backup `edit_and_reload` keeps before overwriting.
@@ -264,9 +286,10 @@ fn write_config_atomic(p: &std::path::Path, next: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, p)
 }
 
-/// Writes the edit, then queues a `reload` so the daemon applies the
-/// live subset within ~2 s. Returns an error string for the feedback
-/// line ("" on success).
+/// Writes the edit (a key absent from the file is inserted at its
+/// value — absent means "at the default"), then queues a `reload` so
+/// the daemon applies the live subset within ~2 s. Returns an error
+/// string for the feedback line ("" on success).
 fn edit_and_reload(section: &str, key: &str, value: &str, cmds: &CmdQ) -> String {
     let Some(p) = config_path() else {
         return "config: APPDATA unknown".into();
@@ -274,8 +297,8 @@ fn edit_and_reload(section: &str, key: &str, value: &str, cmds: &CmdQ) -> String
     let Ok(src) = std::fs::read_to_string(&p) else {
         return "config: cannot read".into();
     };
-    let Some(next) = set_toml_key(&src, section, key, value) else {
-        return "config: no [section] key (file format changed?)".into();
+    let Some(next) = upsert_toml_key(&src, section, key, value) else {
+        return "config: no [section] (file format changed?)".into();
     };
     if write_config_atomic(&p, &next).is_err() {
         return "config: cannot write".into();
@@ -652,15 +675,11 @@ fn pipe_loop(cell: CellRef, cmds: CmdQ) {
 
 // -------------------------------------------------- window + tray
 
-/// Close must hide (the tray keeps running); the title bar never quits.
-/// The window is shown on launch â€” the app is only started by hand (or the
-/// Start Menu shortcut), and closing it is how you get back to the tray.
+/// Scrollbar theme + first-run config backup seed. The window itself is
+/// a declared `window()` in `App` (model v2): a plain root's host window
+/// never shows again once hidden (`WindowRef::show` no-ops on the host),
+/// so the tray's Open must target the declared window's ref instead.
 fn prepare_window() {
-    let w = current_window();
-    let mut attrs = WindowAttributes::default();
-    attrs.close_on_press = Some(false);
-    attrs.closable = Some(false);
-    w.set(attrs);
     // Draw every scroll view's bar with our own minimal one in place of the
     // platform's: the platform indicator is invisible until scrolled and
     // cannot be grabbed. Hover mode keeps ours out of the way until the
@@ -674,7 +693,6 @@ fn prepare_window() {
             let _ = std::fs::copy(&p, &bak);
         }
     }
-    w.show();
 }
 
 /// The DS artwork (gui/icon.svg): pink-to-purple gradient square with
@@ -742,13 +760,25 @@ fn tray_tooltip(label: &str, s: &Status) -> String {
     }
 }
 
-fn apply_tray(status: &Signal<Status>, connected: &Signal<bool>, cmds: &CmdQ, cell: &CellRef) {
+/// A window ref filled in when the dashboard window's content first
+/// builds; the tray's Open and click handlers show and focus it.
+type WinSlot = Arc<OnceLock<WindowRef>>;
+
+fn apply_tray(
+    win: &WinSlot,
+    status: &Signal<Status>,
+    connected: &Signal<bool>,
+    cmds: &CmdQ,
+    cell: &CellRef,
+) {
+    log::warn!("tray: rebuilding the menu");
     let s = status.get();
     let conn = connected.get();
     let label = tray_label(conn, &s);
     let run = TrayTitleRun::new(label.clone());
     // Quick actions write the same config keys the window edits and queue
-    // a reload; both knobs are restart-only, hence the hint.
+    // a reload; touch mode lands live (the daemon's pad loop re-reads it
+    // every 500 ms), the haptics toggle when the sink respawns.
     let hapt_status = status.clone();
     let hapt_cmds = cmds.clone();
     let mode_status = status.clone();
@@ -756,15 +786,55 @@ fn apply_tray(status: &Signal<Status>, connected: &Signal<bool>, cmds: &CmdQ, ce
     let restore_cmds = cmds.clone();
     let restore_cell = cell.clone();
     let menu: Vec<MenuItem> = vec![
-        MenuItem::new("Open").on_select(|| {
-            let w = current_window();
-            w.show();
-            w.focus();
+        MenuItem::new("Show dashboard").on_select({
+            let win = win.clone();
+            move || {
+                log::warn!("tray: action open");
+                match win.get() {
+                    Some(w) => {
+                        w.show();
+                        w.focus();
+                    }
+                    None => log::warn!("tray: open: the window has not built yet"),
+                }
+            }
+        }),
+        MenuItem::new("Open launcher").on_select(|| {
+            log::warn!("tray: action open-launcher");
+            // Same resolution order as the daemon: next to the exe, then
+            // the per-user install dirs.
+            let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+            let exe = std::env::current_exe()
+                .ok()
+                .and_then(|e| e.parent().map(|d| d.join("mdrv-ds-launcher.exe")))
+                .filter(|p| p.exists())
+                .or_else(|| {
+                    base.as_ref()
+                        .map(|b| b.join("mdrv-ds").join("mdrv-ds-launcher.exe"))
+                        .filter(|p| p.exists())
+                })
+                .or_else(|| {
+                    base.map(|b| {
+                        b.join("Programs")
+                            .join("mdrv-ds")
+                            .join("mdrv-ds-launcher.exe")
+                    })
+                    .filter(|p| p.exists())
+                });
+            match exe {
+                Some(exe) => {
+                    if let Err(e) = std::process::Command::new(&exe).spawn() {
+                        log::warn!("tray: launcher FAILED ({}): {e}", exe.display());
+                    }
+                }
+                None => log::warn!("tray: launcher exe not found"),
+            }
         }),
         MenuItem::separator(),
         MenuItem::new("Haptics")
             .checked(s.haptics)
             .on_select(move || {
+                log::warn!("tray: action haptics");
                 let now = hapt_status.get().haptics;
                 edit_and_reload(
                     "bt",
@@ -773,20 +843,25 @@ fn apply_tray(status: &Signal<Status>, connected: &Signal<bool>, cmds: &CmdQ, ce
                     &hapt_cmds,
                 );
             }),
-        MenuItem::new(format!("Mouse mode: {}", s.touch_mode)).on_select(move || {
-            let next = if mode_status.get().touch_mode == "relative" {
-                "absolute"
-            } else {
-                "relative"
-            };
-            edit_and_reload("daemon", "touch_mode", next, &mode_cmds);
-        }),
-        MenuItem::new("Open config").on_select(|| {
+        MenuItem::new("Absolute mouse")
+            .checked(s.touch_mode == "absolute")
+            .on_select(move || {
+                log::warn!("tray: action mouse-mode");
+                let next = if mode_status.get().touch_mode == "absolute" {
+                    "'relative'"
+                } else {
+                    "'absolute'"
+                };
+                edit_and_reload("daemon", "touch_mode", next, &mode_cmds);
+            }),
+        MenuItem::new("Open config file").on_select(|| {
+            log::warn!("tray: action open-config");
             if let Some(p) = config_path() {
                 let _ = nsh_core::element::open_path(p);
             }
         }),
         MenuItem::new("Restore config backup").on_select(move || {
+            log::warn!("tray: action restore");
             let Some(p) = config_path() else { return };
             let bak = p.with_extension("toml.bak");
             let msg = match std::fs::read_to_string(&bak) {
@@ -802,7 +877,10 @@ fn apply_tray(status: &Signal<Status>, connected: &Signal<bool>, cmds: &CmdQ, ce
             restore_cell.lock().unwrap().cfg_msg = msg;
         }),
         MenuItem::separator(),
-        MenuItem::new("Quit").on_select(quit),
+        MenuItem::new("Quit").on_select(|| {
+            log::warn!("tray: action quit");
+            quit()
+        }),
     ];
     set_tray(
         tray()
@@ -810,10 +888,14 @@ fn apply_tray(status: &Signal<Status>, connected: &Signal<bool>, cmds: &CmdQ, ce
             .tooltip(tray_tooltip(&label, &s))
             .title([run])
             .menu(menu)
-            .on_click(|_| {
-                let w = current_window();
-                w.show();
-                w.focus();
+            .on_click({
+                let win = win.clone();
+                move |_| {
+                    if let Some(w) = win.get() {
+                        w.show();
+                        w.focus();
+                    }
+                }
             }),
     );
 }
@@ -1217,10 +1299,7 @@ fn status_tab(
             [
                 row("Pad", move || pad_label(&status.get())).into_element(),
                 row("Battery", move || battery_label(&status.get())).into_element(),
-                row("Touch mode", move || {
-                    format!("{} (restart)", status.get().touch_mode)
-                })
-                .into_element(),
+                row("Touch mode", move || status.get().touch_mode).into_element(),
                 row("Jack", move || {
                     if status.get().jack {
                         "plugged".to_owned()
@@ -1910,6 +1989,9 @@ pub fn App() -> impl IntoElement {
     let chords = signal(Vec::<(String, String)>::new());
     let cmds: CmdQ = Arc::new(Mutex::new(VecDeque::new()));
     let cell: CellRef = Arc::new(Mutex::new(Cell::default()));
+    // The dashboard window's ref, filled when its content first builds;
+    // the tray's Open and click handlers show and focus it.
+    let win_slot: WinSlot = Arc::new(OnceLock::new());
 
     {
         let cell = cell.clone();
@@ -1919,13 +2001,14 @@ pub fn App() -> impl IntoElement {
 
     // Window setup + first tray paint on the runtime thread.
     {
+        let win_slot = win_slot.clone();
         let status = status.clone();
         let connected = connected.clone();
         let cmds = cmds.clone();
         let cell = cell.clone();
         spawn(async move {
             prepare_window();
-            apply_tray(&status, &connected, &cmds, &cell);
+            apply_tray(&win_slot, &status, &connected, &cmds, &cell);
         });
     }
 
@@ -1941,6 +2024,7 @@ pub fn App() -> impl IntoElement {
         let chords = chords.clone();
         let cell = cell.clone();
         let tray_last = tray_last.clone();
+        let win_slot = win_slot.clone();
         set_interval(Duration::from_secs(1), move || {
             let (s, log, conn, msg, chords_now) = {
                 let mut c = cell.lock().unwrap();
@@ -1968,7 +2052,7 @@ pub fn App() -> impl IntoElement {
             if *last != sig {
                 *last = sig;
                 drop(last);
-                apply_tray(&status, &connected, &cmds_tray, &cell);
+                apply_tray(&win_slot, &status, &connected, &cmds_tray, &cell);
             }
         });
     }
@@ -1979,126 +2063,165 @@ pub fn App() -> impl IntoElement {
     let chords_panel = chords.clone();
     let logtail_panel = logtail.clone();
 
-    view()
-        .flex_1()
-        .flex_col()
-        .bg(move || theme().background)
-        .text_color(move || theme().foreground)
-        // Header: identity + daemon link + theme + Hide. Wraps so the
-        // chips are never clipped by the title on a narrow window.
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .w_full()
-                .items_center()
-                .gap(px(8.0))
-                .px(px(20.0))
-                .pt(px(10.0))
-                .pb(px(8.0))
-                .child(
-                    view()
-                        .flex_col()
-                        .flex_shrink(1.0)
-                        .min_w(px(0.0))
-                        .gap(px(2.0))
-                        .child(text("mdrv-ds \u{b7} DualSense audio").text_size(px(15.0)))
-                        .child(
-                            text(move || {
-                                if connected.get() {
-                                    "daemon: connected".to_owned()
-                                } else {
-                                    "daemon: not reachable".to_owned()
-                                }
-                            })
-                            .text_size(px(12.0))
-                            .text_color(move || theme().muted_foreground),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_wrap()
-                        .justify_end()
-                        .gap(px(6.0))
-                        .child(chip(
-                            move || {
-                                format!(
-                                    "theme: {}",
-                                    match theme_mode.get() {
-                                        1 => "light",
-                                        2 => "dark",
-                                        _ => "system",
-                                    }
-                                )
-                            },
-                            move || {
-                                let next = match theme_mode.get() {
-                                    1 => (2u8, Appearance::Dark),
-                                    2 => (0u8, Appearance::System),
-                                    _ => (1u8, Appearance::Light),
-                                };
-                                theme_mode.set(next.0);
-                                set_color_scheme(next.1);
-                            },
-                        ))
-                        .child(chip("Hide", || {
-                            current_window().hide();
-                        })),
-                ),
-        )
-        .child(tab_bar(tab_for_bar))
-        .child(
-            // `min_h(0)` + `w_full()` make the scroll size itself instead of
-            // growing past the window: without them the box collapsed in
-            // width or the card was cut with no scrollbar and no wheel.
-            //
-            // `scrollbar(true)` keeps a column for the bar, and our themed
-            // bar draws inside it; the view paints the page colour because
-            // that column is otherwise the bare window backdrop.
-            scroll()
-                .flex_1()
-                .w_full()
-                .min_h(px(0.0))
-                .scrollbar(true)
-                .bg(move || theme().background)
-                .child(
-                    view()
-                        .flex_col()
-                        .w_full()
-                        .gap(px(12.0))
-                        .p(px(20.0))
-                        .child(each(
-                            move || vec![tab.get()],
-                            |t: &Tab| *t,
-                            move |t: ReadSignal<Tab>, _| -> AnyElement {
-                                match t.get() {
-                                    Tab::Status => status_tab(
-                                        status_panel.clone(),
-                                        reload_panel.clone(),
-                                        cmds.clone(),
-                                        cell.clone(),
+    // Model v2: the dashboard is a declared window, not the host — only a
+    // real WindowRef's show/focus work from the tray (the host's are
+    // no-ops). The slot fills on the content's first build, before any
+    // tray click can land.
+    let mut attrs = WindowAttributes::default();
+    attrs.title = Some("mdrv-ds".into());
+    attrs.close_on_press = Some(false);
+    attrs.closable = Some(true);
+    window()
+        .id("dashboard")
+        .kind(WindowKind::Normal)
+        .default_size(Size {
+            width: Points(420.0),
+            height: Points(640.0),
+        })
+        .open(true)
+        .attributes(attrs)
+        .content({
+            let win_slot = win_slot.clone();
+            move || {
+                let win = current_window();
+                if win_slot.set(win.clone()).is_ok() {
+                    // First build only (Fn closure rebuilds would stack
+                    // handlers): the X - close_on_press is off, so it
+                    // never actually closes - hides the dashboard and
+                    // the tray keeps the app alive.
+                    let w = win.clone();
+                    win.on_close_press(move |_| w.hide());
+                }
+                // Fn closure: hand the tab switcher its own Arcs instead of
+                // moving ours out.
+                let cmds = cmds.clone();
+                let cell = cell.clone();
+                view()
+                    .flex_1()
+                    .flex_col()
+                    .bg(move || theme().background)
+                    .text_color(move || theme().foreground)
+                    // Header: identity + daemon link + theme. Wraps so the
+                    // chips are never clipped by the title on a narrow window.
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .w_full()
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(20.0))
+                            .pt(px(10.0))
+                            .pb(px(8.0))
+                            .child(
+                                view()
+                                    .flex_col()
+                                    .flex_shrink(1.0)
+                                    .min_w(px(0.0))
+                                    .gap(px(2.0))
+                                    .child(
+                                        text("mdrv-ds \u{b7} DualSense audio").text_size(px(15.0)),
                                     )
-                                    .into_element(),
-                                    Tab::Chords => {
-                                        chords_tab(chords_panel.clone(), cell.clone(), cmds.clone())
-                                            .into_element()
-                                    }
-                                    Tab::Appearance => {
-                                        appearance_tab(cell.clone(), cmds.clone()).into_element()
-                                    }
-                                    Tab::Log => log_tab(logtail_panel.clone()).into_element(),
-                                }
-                            },
-                        ))
-                        // A spacer child, not content padding: padding on the
-                        // scrolled view is dropped when the content is taller than
-                        // the viewport, so the card still ended flush on the frame.
-                        .child(view().w_full().h(px(12.0))),
-                ),
-        )
+                                    .child(
+                                        text(move || {
+                                            if connected.get() {
+                                                "daemon: connected".to_owned()
+                                            } else {
+                                                "daemon: not reachable".to_owned()
+                                            }
+                                        })
+                                        .text_size(px(12.0))
+                                        .text_color(move || theme().muted_foreground),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex_wrap()
+                                    .justify_end()
+                                    .gap(px(6.0))
+                                    .child(chip(
+                                        move || {
+                                            format!(
+                                                "theme: {}",
+                                                match theme_mode.get() {
+                                                    1 => "light",
+                                                    2 => "dark",
+                                                    _ => "system",
+                                                }
+                                            )
+                                        },
+                                        move || {
+                                            let next = match theme_mode.get() {
+                                                1 => (2u8, Appearance::Dark),
+                                                2 => (0u8, Appearance::System),
+                                                _ => (1u8, Appearance::Light),
+                                            };
+                                            theme_mode.set(next.0);
+                                            set_color_scheme(next.1);
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(tab_bar(tab_for_bar))
+                    .child(
+                        // `min_h(0)` + `w_full()` make the scroll size itself instead of
+                        // growing past the window: without them the box collapsed in
+                        // width or the card was cut with no scrollbar and no wheel.
+                        //
+                        // `scrollbar(true)` keeps a column for the bar, and our themed
+                        // bar draws inside it; the view paints the page colour because
+                        // that column is otherwise the bare window backdrop.
+                        scroll()
+                            .flex_1()
+                            .w_full()
+                            .min_h(px(0.0))
+                            .scrollbar(true)
+                            .bg(move || theme().background)
+                            .child(
+                                view()
+                                    .flex_col()
+                                    .w_full()
+                                    .gap(px(12.0))
+                                    .p(px(20.0))
+                                    .child(each(
+                                        move || vec![tab.get()],
+                                        |t: &Tab| *t,
+                                        move |t: ReadSignal<Tab>, _| -> AnyElement {
+                                            match t.get() {
+                                                Tab::Status => status_tab(
+                                                    status_panel.clone(),
+                                                    reload_panel.clone(),
+                                                    cmds.clone(),
+                                                    cell.clone(),
+                                                )
+                                                .into_element(),
+                                                Tab::Chords => chords_tab(
+                                                    chords_panel.clone(),
+                                                    cell.clone(),
+                                                    cmds.clone(),
+                                                )
+                                                .into_element(),
+                                                Tab::Appearance => {
+                                                    appearance_tab(cell.clone(), cmds.clone())
+                                                        .into_element()
+                                                }
+                                                Tab::Log => {
+                                                    log_tab(logtail_panel.clone()).into_element()
+                                                }
+                                            }
+                                        },
+                                    ))
+                                    // A spacer child, not content padding: padding on the
+                                    // scrolled view is dropped when the content is taller than
+                                    // the viewport, so the card still ended flush on the frame.
+                                    .child(view().w_full().h(px(12.0))),
+                            ),
+                    )
+            }
+        })
 }
 
 // ------------------------------------------------------------- tests
@@ -2136,6 +2259,13 @@ fn set_toml_missing_key_or_section_is_none() {
 }
 
 #[test]
+fn toml_value_needs_well_formed_literals() {
+    // Strings must arrive quoted (bare words are not TOML values).
+    assert!(toml_value("'absolute'").is_some());
+    assert!(toml_value("absolute").is_none());
+}
+
+#[test]
 fn set_toml_keeps_comments_and_trailing_newline() {
     let out = set_toml_key(CFG, "usb", "volume", "55").unwrap();
     assert!(out.ends_with('\n'));
@@ -2148,6 +2278,17 @@ fn upsert_inserts_after_section_header() {
     let out = upsert_toml_key(src, "chords", "south", "'shell:hi'").unwrap();
     assert!(out.contains("[chords]\nsouth = 'shell:hi'"));
     assert!(out.ends_with('\n'));
+}
+
+#[test]
+fn upsert_adds_absent_knob_to_existing_section() {
+    // Regression: the tray's mouse-mode flip wrote nothing when [daemon]
+    // had no touch_mode key yet (the strict set returned None and the
+    // edit was skipped silently).
+    let src = "[daemon]\nmargin = 8\n";
+    let out = upsert_toml_key(src, "daemon", "touch_mode", "'absolute'").unwrap();
+    assert!(out.contains("touch_mode = 'absolute'"));
+    assert!(out.contains("margin = 8"));
 }
 
 #[test]

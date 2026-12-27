@@ -47,9 +47,10 @@ fn main() -> impl std::process::Termination {
     }
     // What the app declares it may reach, built from the user's own
     // config: the overlay grant (the layer-shell surface the Linux port
-    // opens), `application` (the tray and its Quit), and read roots for
-    // exactly the folders games.toml names as cover and background
-    // sources, plus the processed-background cache.
+    // opens), and read roots for exactly the folders games.toml names
+    // as cover and background sources, plus the processed-background
+    // cache. `application` stays granted even though the launcher has
+    // no tray: quitting does (the corner X, escape).
     let mut caps = nsh_core::access::Capabilities::default();
     let mut windows = nsh_core::access::WindowsGrant::default();
     windows.overlay = true;
