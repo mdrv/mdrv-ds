@@ -756,7 +756,7 @@ pub fn collect_status(cfg_path: &std::path::Path) -> Status {
 fn snapshot_color(raw: &str) -> String {
     let c = raw.trim().to_ascii_lowercase();
     match c.as_str() {
-        "" | "auto" | "none" | "off" => String::new(),
+        "" | "auto" | "none" => String::new(),
         other => {
             if crate::config::preset_color(other).is_some() || crate::config::parse_hex_color(other).is_some() {
                 other.to_owned()
@@ -1055,6 +1055,17 @@ pub fn push_event(v: serde_json::Value) -> usize {
 /// One dashboard nav event from P1 (see [`crate::dashnav`]).
 pub fn push_nav(k: crate::dashnav::NavKey) {
     push_event(serde_json::json!({ "event": "nav", "k": k.code() }));
+}
+
+/// A state-change popup for every connected GUI ("ok", "warn" or
+/// "info"). Chords whose effect is otherwise invisible use it.
+pub fn notify(title: &str, detail: &str, kind: &str) -> usize {
+    push_event(serde_json::json!({
+        "event": "notify",
+        "title": title,
+        "detail": detail,
+        "kind": kind,
+    }))
 }
 
 /// The dashboard chord (`mdrv:dashboard`): toggles the window. The GUI

@@ -444,6 +444,78 @@ pub fn cycle(
         .child(chevron(false))
 }
 
+/// A compact color choice in a row of swatches: Cross picks it. The
+/// border is the accent color when it is the selected one, and the usual
+/// focus ring when the ring rests on it.
+#[allow(clippy::too_many_arguments)]
+pub fn swatch(
+    ui: &Ui,
+    bands: &mut Bands,
+    band: usize,
+    text: &'static str,
+    color: u32,
+    selected: impl Fn() -> bool + Clone + 'static,
+    help: impl Into<String>,
+    run: impl Fn() + 'static,
+) -> View {
+    let ctx = Ctx::new(ui, bands, band, CellSpec::action(help, run));
+    let look = ctx.look(true);
+    let look2 = look.clone();
+    let sel_border = selected.clone();
+    let enter = {
+        let ui = ctx.ui.clone();
+        let path = ctx.path;
+        move || ui.nav.hover(path, false)
+    };
+    let leave = {
+        let ui = ctx.ui.clone();
+        let path = ctx.path;
+        move || ui.nav.unhover(path)
+    };
+    view()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .flex_shrink(0.0)
+        .w(px(74.0))
+        .h(px(58.0))
+        .gap(px(4.0))
+        .rounded(px(8.0))
+        .border_1()
+        .bg(move || match look() {
+            Some(Look::Focus) => focus_bg(),
+            Some(Look::Hover) => crate::hover_bg(),
+            _ => crate::card_bg(),
+        })
+        .border_color(move || match look2() {
+            Some(Look::Focus) => theme().ring,
+            _ => {
+                if sel_border() {
+                    theme().primary
+                } else {
+                    crate::card_border()
+                }
+            }
+        })
+        .transition_colors()
+        .cursor(Cursor::Pointer)
+        .on_mouse_enter(move |_: &MouseEvent| enter())
+        .on_mouse_leave(move |_: &MouseEvent| leave())
+        .on_press(ctx.press())
+        .focusable(false)
+        .child(
+            view()
+                .flex_none()
+                .w(px(26.0))
+                .h(px(26.0))
+                .rounded(px(13.0))
+                .border_1()
+                .border_color(themed(|t| t.border))
+                .bg(AdaptiveColor::rgb(color, color)),
+        )
+        .child(label(text, 11.0, false))
+}
+
 /// A row that runs something: Cross, a press, or its chip is its verb.
 /// `sub` says what it does or how it stands (it may follow a signal).
 #[allow(clippy::too_many_arguments)]

@@ -8,7 +8,8 @@
 //! the tick carries it from there.
 
 use std::cell::Cell;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use nsh_core::element::desktop::WindowRef;
 use nsh_core::keymap::When;
@@ -171,6 +172,10 @@ pub(crate) struct Ui {
     pub pads_sig: Signal<String>,
     /// Whether the daemon answers per-pad commands (its `caps` says so).
     pub pad_cmds: Signal<bool>,
+    /// The pad whose Disconnect chip is armed for a second press; it
+    /// reverts after five seconds (`disarm_at`).
+    pub disarm_pad: Signal<String>,
+    pub disarm_at: Arc<Mutex<Option<Instant>>>,
     /// The commands waiting for the pipe thread.
     pub cmds: CmdQ,
     /// What the pipe thread last posted.
@@ -192,8 +197,17 @@ pub fn pads_sig(s: &Status) -> String {
         sig.push_str(&p.transport);
         sig.push('|');
         sig.push_str(&p.p1.to_string());
+        sig.push('|');
+        sig.push_str(&p.name);
+        sig.push('|');
+        sig.push_str(&p.color);
+        sig.push('|');
+        sig.push_str(&p.ignored.to_string());
+        sig.push('|');
+        sig.push_str(&p.identifying.to_string());
         sig.push(';');
     }
+    sig.push_str(&s.ignored_pads.join(","));
     sig
 }
 
@@ -253,6 +267,21 @@ impl Ui {
         let msg = edit_and_reload(section, key, value, &self.cmds);
         self.report(msg);
         self.refresh_knobs();
+    }
+
+    /// Arms the Disconnect chip of `id` for a second press; any other
+    /// pad's chip is disarmed.
+    pub fn arm_disconnect(&self, id: &str) {
+        self.disarm_pad.set(id.to_owned());
+        *self.disarm_at.lock().unwrap() = Some(Instant::now());
+    }
+
+    /// Leaves the Disconnect chip as it was.
+    pub fn disarm_disconnect(&self) {
+        if !self.disarm_pad.get().is_empty() {
+            self.disarm_pad.set(String::new());
+        }
+        *self.disarm_at.lock().unwrap() = None;
     }
 
     /// Shows a line above the footer (from the engine's thread).
@@ -450,6 +479,17 @@ pub fn tick(ui: &Ui, seen: &Cell<u64>, focus_for: &Cell<u32>, nav_on: &Cell<bool
         nav_on.set(focus);
         ui.cell.lock().unwrap().nav_wanted = focus;
         ui.cmds.lock().unwrap().push_back(Cmd::Nav(focus));
+    }
+    // A Disconnect chip armed for a second press reverts after 5 s.
+    if !ui.disarm_pad.get().is_empty() {
+        let expired = ui
+            .disarm_at
+            .lock()
+            .unwrap()
+            .is_some_and(|t| t.elapsed().as_secs() >= 5);
+        if expired {
+            ui.disarm_disconnect();
+        }
     }
     let circle_confirm = ui.knobs.get().circle_confirm;
     for code in keys {

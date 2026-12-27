@@ -15,7 +15,7 @@ use crate::sheets;
 use crate::ui::Ui;
 use crate::widgets::{
     Bands, Ctx, ERROR, OK, action, banner, colored, cycle, item, keycap, label, meter, stepper,
-    themed, tile, title_button, toggle, unavailable,
+    swatch, themed, tile, title_button, toggle, unavailable,
 };
 use crate::{CHORD_BUTTONS, Cmd, PadSnapshot, Status, restart_daemon, toast_set_and_reload};
 use nsh_base::theme;
@@ -285,6 +285,7 @@ fn screen(ui: Ui) -> AnyElement {
         let _ = ui.pads_sig.get();
         let _ = ui.knobs.get();
         let _ = ui.pad_cmds.get();
+        let _ = ui.disarm_pad.get();
         match tab {
             Tab::Now => now(&ui, page).into_element(),
             Tab::Audio => audio(&ui, page).into_element(),
@@ -1113,10 +1114,44 @@ fn input(ui: &Ui, page: usize) -> View {
 }
 
 // -------------------------------------------------------------- Pads
-const LIGHTS: [&str; 6] = ["Auto", "Blue", "Red", "Green", "Pink", "Off"];
-const LIGHT_VALUES: [&str; 6] = ["", "blue", "red", "green", "pink", "off"];
-const NAMES: [&str; 5] = ["None", "Player 1", "Player 2", "Player 3", "Player 4"];
-const NAME_VALUES: [&str; 5] = ["", "Player 1", "Player 2", "Player 3", "Player 4"];
+/// The lightbar swatches: (label, config value, swatch color). The last
+/// one opens the hex entry sheet instead of writing directly.
+const SWATCHES: [(&str, &str, u32); 8] = [
+    ("Auto", "", 0x707078),
+    ("Blue", "blue", 0x0000FF),
+    ("Red", "red", 0xFF0000),
+    ("Green", "green", 0x00FF00),
+    ("Pink", "pink", 0x800080),
+    ("White", "white", 0xFFFFFF),
+    ("Off", "off", 0x303036),
+    ("Custom", "#", 0x9AA0A6),
+];
+
+/// The dot on a pad card: its resolved lightbar color (auto follows the
+/// player slot, off is dark grey).
+fn pad_color_rgb(pad: &PadSnapshot) -> u32 {
+    let raw = pad.color.trim();
+    if let Some(h) = raw.strip_prefix('#') {
+        if let Ok(v) = u32::from_str_radix(h, 16) {
+            return v & 0xFF_FFFF;
+        }
+    }
+    match raw {
+        "blue" => 0x0000FF,
+        "red" => 0xFF0000,
+        "green" => 0x00FF00,
+        "pink" => 0x800080,
+        "white" => 0xFFFFFF,
+        "off" => 0x303036,
+        _ => {
+            if pad.p1 {
+                0x0000FF
+            } else {
+                0x707078
+            }
+        }
+    }
+}
 
 /// Sends a pad command to the daemon (`docs/pads-panel-plan.md`).
 fn pad_cmd(ui: &Ui, verb: &'static str, pad: &str, value: &str) {
@@ -1185,6 +1220,7 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
             let sub: SharedString = pad_line(pad).into();
             let share = pad.battery.unwrap_or(0) as f32 / 100.0;
             let state = charge(pad.battery.unwrap_or(0));
+            let dot = pad_color_rgb(pad);
             col = col.child(item(
                 ui,
                 &mut b,
@@ -1193,7 +1229,18 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
                 sub,
                 "This pad: player 1, its light, its name, its link.",
                 56.0,
-                vec![meter(move || share, move || state).into_element()],
+                vec![
+                    view()
+                        .flex_none()
+                        .w(px(12.0))
+                        .h(px(12.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(themed(|t| t.border))
+                        .bg(AdaptiveColor::rgb(dot, dot))
+                        .into_element(),
+                    meter(move || share, move || state).into_element(),
+                ],
                 {
                     let ui = ui.clone();
                     let id = pad.identity.clone();
@@ -1315,31 +1362,80 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
             "Blink",
         )
     });
+    // Lightbar swatches: Cross writes the color at once (Auto follows the
+    // player number; Custom opens the hex entry sheet).
     let band = b.band();
-    col = col.child(if live {
-        cycle(
-            ui,
-            &mut b,
-            band,
-            "Light",
-            "This pad's lightbar color. Auto follows the player number.",
-            &LIGHTS,
-            {
+    if live {
+        let mut strip = view().flex_row().items_center().gap(px(6.0));
+        for (label, value, rgb) in SWATCHES {
+            let id = id.to_owned();
+            let selected = {
                 let ui = ui.clone();
-                let id = id.to_owned();
+                let id = id.clone();
                 move || {
                     let color = pad_field(&ui, &id, |p| &p.color);
-                    LIGHT_VALUES.iter().position(|v| *v == color).unwrap_or(0)
+                    if value == "#" {
+                        color.starts_with('#')
+                    } else {
+                        color == value
+                    }
                 }
-            },
-            {
+            };
+            let help = if value == "#" {
+                format!("Custom lightbar color: type a hex color for {label}.")
+            } else if value == "" {
+                "Lightbar color: Auto follows the player number.".to_owned()
+            } else if value == "off" {
+                "Lightbar color: Off leaves this pad's light dark.".to_owned()
+            } else {
+                format!("Lightbar color: {label}.")
+            };
+            let run = {
                 let ui = ui.clone();
-                let id = id.to_owned();
-                move |at: usize| pad_cmd(&ui, "color", &id, LIGHT_VALUES[at])
-            },
-        )
+                let id = id.clone();
+                move || {
+                    if value == "#" {
+                        let current = pad_field(&ui, &id, |p| &p.color);
+                        let start = if current.starts_with('#') {
+                            current
+                        } else {
+                            "#ff8800".to_owned()
+                        };
+                        let save: Arc<dyn Fn(&str) -> String> = {
+                            let ui = ui.clone();
+                            let id = id.clone();
+                            Arc::new(move |typed| {
+                                let mut s = typed.trim().to_ascii_lowercase();
+                                if !s.starts_with('#') {
+                                    s.insert(0, '#');
+                                }
+                                let ok = s.len() == 7
+                                    && s[1..].bytes().all(|c| c.is_ascii_hexdigit());
+                                if !ok {
+                                    return "Use #rrggbb, like #ff8800.".to_owned();
+                                }
+                                pad_cmd(&ui, "color", &id, &s);
+                                String::new()
+                            })
+                        };
+                        ui.nav.open_at(
+                            crate::nav::SheetData::Value {
+                                label: "Lightbar color (#rrggbb)".to_owned(),
+                                value: start,
+                                save,
+                            },
+                            0,
+                        );
+                    } else {
+                        pad_cmd(&ui, "color", &id, value);
+                    }
+                }
+            };
+            strip = strip.child(swatch(ui, &mut b, band, label, rgb, selected, help, run));
+        }
+        col = col.child(strip);
     } else {
-        waiting(
+        col = col.child(waiting(
             ui,
             &mut b,
             band,
@@ -1347,29 +1443,53 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
             "This pad's lightbar color",
             "This pad's lightbar color. Auto follows the player number.",
             "Auto",
-        )
-    });
+        ));
+    }
     let band = b.band();
     col = col.child(if live {
-        cycle(
+        let current_name = pad_field(ui, id, |p| &p.name);
+        let sub = if current_name.is_empty() {
+            SharedString::from("No name: the model is shown.")
+        } else {
+            SharedString::from(current_name.clone())
+        };
+        action(
             ui,
             &mut b,
             band,
             "Name",
-            "What this pad is called here, for the one who holds it.",
-            &NAMES,
+            move || sub.clone(),
+            "What this pad is called here, for the one who holds it. Opens the keyboard entry.",
+            "Rename",
             {
                 let ui = ui.clone();
                 let id = id.to_owned();
                 move || {
-                    let name = pad_field(&ui, &id, |p| &p.name);
-                    NAME_VALUES.iter().position(|v| *v == name).unwrap_or(0)
+                    let start = pad_field(&ui, &id, |p| &p.name);
+                    let save: Arc<dyn Fn(&str) -> String> = {
+                        let ui = ui.clone();
+                        let id = id.clone();
+                        Arc::new(move |typed| {
+                            let name = typed.trim();
+                            if name.chars().count() > 24 {
+                                return "Keep the name to 24 characters.".to_owned();
+                            }
+                            if name.contains('"') || name.contains('\\') {
+                                return "Leave out quotes and backslashes.".to_owned();
+                            }
+                            pad_cmd(&ui, "name", &id, name);
+                            String::new()
+                        })
+                    };
+                    ui.nav.open_at(
+                        crate::nav::SheetData::Value {
+                            label: "Pad name".to_owned(),
+                            value: start,
+                            save,
+                        },
+                        0,
+                    );
                 }
-            },
-            {
-                let ui = ui.clone();
-                let id = id.to_owned();
-                move |at: usize| pad_cmd(&ui, "name", &id, NAME_VALUES[at])
             },
         )
     } else {
@@ -1410,58 +1530,74 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
             "Rumble",
         )
     });
+    // In-place two-step disconnect: the first press arms the chip for
+    // five seconds, a second press runs it, and Cancel disarms at once.
+    let armed = ui.disarm_pad.get() == id;
     let band = b.band();
-    col = col.child(if live {
-        action(
+    if live && armed {
+        col = col.child(action(
             ui,
             &mut b,
             band,
             "Disconnect",
-            || SharedString::from("Bluetooth: the pad turns off. USB: ignored until enabled."),
+            || SharedString::from("Press Select again to confirm. Reverts in 5 seconds."),
             "Bluetooth: the pad turns off (PS wakes it). USB: the daemon ignores \
              the pad until it is enabled again.",
-            "Disconnect",
+            "Confirm",
             {
                 let ui = ui.clone();
-                let pad = pad.clone();
                 let id = id.to_owned();
                 move || {
-                    let subject = pad_line(&pad);
-                    let run: Arc<dyn Fn()> = {
-                        let ui = ui.clone();
-                        let id = id.clone();
-                        Arc::new(move || {
-                            pad_cmd(&ui, "disconnect", &id, "");
-                            ui.nav.close();
-                        })
-                    };
-                    ui.nav.open_at(
-                        crate::nav::SheetData::Confirm {
-                            verb: "Disconnect",
-                            subject,
-                            note: "Bluetooth: the pad turns off (press PS to wake \
-                                   it). USB: the daemon ignores the pad until it is \
-                                   enabled again."
-                                .to_owned(),
-                            run,
-                        },
-                        0,
-                    );
+                    pad_cmd(&ui, "disconnect", &id, "");
+                    ui.disarm_disconnect();
+                    ui.nav.close();
                 }
             },
-        )
-    } else {
-        waiting(
+        ));
+        let band = b.band();
+        col = col.child(action(
             ui,
             &mut b,
             band,
-            "Disconnect",
-            "Bluetooth: the pad turns off. USB: ignored until enabled.",
-            "Bluetooth: the pad turns off (PS wakes it). USB: the daemon \
-             ignores the pad until it is enabled again.",
-            "Disconnect",
-        )
-    });
+            "Cancel",
+            || SharedString::from("Keep this pad connected."),
+            "Leaves the pad as it is.",
+            "Keep",
+            {
+                let ui = ui.clone();
+                move || ui.disarm_disconnect()
+            },
+        ));
+    } else {
+        col = col.child(if live {
+            action(
+                ui,
+                &mut b,
+                band,
+                "Disconnect",
+                || SharedString::from("Bluetooth: the pad turns off. USB: ignored until enabled."),
+                "Bluetooth: the pad turns off (PS wakes it). USB: the daemon ignores \
+                 the pad until it is enabled again. Press Select again to confirm.",
+                "Disconnect",
+                {
+                    let ui = ui.clone();
+                    let id = id.to_owned();
+                    move || ui.arm_disconnect(&id)
+                },
+            )
+        } else {
+            waiting(
+                ui,
+                &mut b,
+                band,
+                "Disconnect",
+                "Bluetooth: the pad turns off. USB: ignored until enabled.",
+                "Bluetooth: the pad turns off (PS wakes it). USB: the daemon \
+                 ignores the pad until it is enabled again.",
+                "Disconnect",
+            )
+        });
+    }
     ui.nav.set_screen_bands(page, b.take(), 1);
     col
 }

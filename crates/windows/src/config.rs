@@ -194,6 +194,7 @@ pub fn preset_color(name: &str) -> Option<(u8, u8, u8)> {
         "red" => Some((0xFF, 0x00, 0x00)),
         "green" => Some((0x00, 0xFF, 0x00)),
         "pink" => Some((0x80, 0x00, 0x80)),
+        "white" => Some((0xFF, 0xFF, 0xFF)),
         _ => None,
     }
 }

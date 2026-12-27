@@ -44,6 +44,7 @@ pub mod launcher;
 mod nav;
 mod screens;
 mod sheets;
+pub mod notice;
 pub mod toast;
 mod ui;
 pub mod volume_card;
@@ -180,6 +181,13 @@ struct Pushed {
     /// A `nav` event's key, as the daemon codes it (`dashnav::NavKey`).
     #[serde(default)]
     k: Option<String>,
+    /// A `notify` event's popup text and kind ("ok", "warn", "info").
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
 }
 
 /// Everything the tick syncs. The pipe thread produces, the engine's
@@ -787,6 +795,28 @@ fn pipe_loop(cell: CellRef, cmds: CmdQ) {
                         }
                     }
                 }
+                // A chord's state-change popup (touchpad mouse, pin,
+                // launcher, DanteTL): native card, even with the
+                // dashboard hidden.
+                "notify" => {
+                    let cfg_src = config_path().and_then(|p| std::fs::read_to_string(p).ok());
+                    let pct = cfg_src
+                        .as_deref()
+                        .map(read_capture_toast_opacity)
+                        .unwrap_or(50);
+                    let pos = cfg_src
+                        .as_deref()
+                        .map(read_capture_toast_pos)
+                        .unwrap_or_else(|| "top-left".to_owned());
+                    let alpha0 = ((pct as u32) * 255 / 100).max(24) as u8;
+                    notice::show(
+                        p.title.unwrap_or_default(),
+                        p.detail.unwrap_or_default(),
+                        p.kind.unwrap_or_else(|| "info".to_owned()),
+                        alpha0,
+                        pos,
+                    );
+                }
                 // The `mdrv:dashboard` chord: show the window, or hide it.
                 "toggle" => c.toggle += 1,
                 _ => {}
@@ -1094,6 +1124,8 @@ pub fn App() -> impl IntoElement {
         knobs: signal(Knobs::default()),
         pads_sig: signal(String::new()),
         pad_cmds: signal(false),
+        disarm_pad: signal(String::new()),
+        disarm_at: Arc::new(Mutex::new(None)),
         cmds: Arc::new(Mutex::new(VecDeque::new())),
         cell: Arc::new(Mutex::new(Cell::default())),
         // The dashboard window's ref, filled when its content first

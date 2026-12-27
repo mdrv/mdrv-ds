@@ -802,10 +802,28 @@ fn run_action(action: &chords::Action, cfg_path: &std::path::Path) {
                 "[daemon] touchpad-as-mouse {}",
                 if now { "on" } else { "off" }
             );
+            mdrv_ds::pipe::notify(
+                "Touchpad mouse",
+                if now {
+                    "On: the touchpad moves the pointer"
+                } else {
+                    "Off: the touchpad is back to its own gestures"
+                },
+                "info",
+            );
         }
         chords::Action::Pin => {
             let msg = mdrv_ds::pin::toggle();
             mdrv_ds::logln(&msg);
+            let detail = msg.strip_prefix("[daemon] ").unwrap_or(&msg);
+            let kind = if msg.contains("pinned") && !msg.contains("unpinned") {
+                "ok"
+            } else if msg.contains("no foreground") {
+                "warn"
+            } else {
+                "info"
+            };
+            mdrv_ds::pipe::notify("Always on top", detail, kind);
         }
         chords::Action::Dashboard => {
             let msg = mdrv_ds::pipe::toggle_gui();
@@ -844,8 +862,8 @@ fn run_action(action: &chords::Action, cfg_path: &std::path::Path) {
         }
         chords::Action::VolUp => volume_action(true),
         chords::Action::VolDown => volume_action(false),
-        chords::Action::DanteOverlay => dantetl_command("overlay"),
-        chords::Action::DanteCapture => dantetl_command("capture"),
+        chords::Action::DanteOverlay => dantetl_command("overlay", "DanteTL overlay"),
+        chords::Action::DanteCapture => dantetl_command("capture", "DanteTL capture"),
         chords::Action::VolMute => {
             std::thread::spawn(|| {
                 if let Some(v) = mdrv_ds::volume::toggle_mute() {
@@ -875,12 +893,16 @@ fn run_action(action: &chords::Action, cfg_path: &std::path::Path) {
                 let exe = launcher_exe(&mdrv_ds::config::Settings::load_or_default(&cfg_path));
                 match Command::new(&exe).spawn() {
                     Ok(_) => {
-                        mdrv_ds::logln(&format!("[daemon] launcher started: {}", exe.display()))
+                        mdrv_ds::logln(&format!("[daemon] launcher started: {}", exe.display()));
+                        mdrv_ds::pipe::notify("Launcher", "Opening the shelf", "ok");
                     }
-                    Err(e) => mdrv_ds::logln(&format!(
-                        "[daemon] launcher FAILED ({}): {e}",
-                        exe.display()
-                    )),
+                    Err(e) => {
+                        mdrv_ds::logln(&format!(
+                            "[daemon] launcher FAILED ({}): {e}",
+                            exe.display()
+                        ));
+                        mdrv_ds::pipe::notify("Launcher unavailable", &e.to_string(), "warn");
+                    }
                 }
             });
         }
@@ -895,13 +917,23 @@ fn run_action(action: &chords::Action, cfg_path: &std::path::Path) {
 /// One-shot command to DanteTL's local pipe (the patched artifact maps
 /// "overlay"/"capture" onto its shortcut path). Side thread: a connect
 /// attempt can block briefly while DanteTL is starting.
-fn dantetl_command(command: &'static str) {
+fn dantetl_command(command: &'static str, title: &'static str) {
     std::thread::spawn(
         move || match mdrv_ds::ipc::send_command("dantetl-commands", command) {
-            Ok(()) => mdrv_ds::logln(&format!("[daemon] dantetl: {command}")),
-            Err(code) => mdrv_ds::logln(&format!(
-                "[daemon] dantetl unreachable for '{command}' (win32 error {code})"
-            )),
+            Ok(()) => {
+                mdrv_ds::logln(&format!("[daemon] dantetl: {command}"));
+                mdrv_ds::pipe::notify(title, "Sent to DanteTL", "ok");
+            }
+            Err(code) => {
+                mdrv_ds::logln(&format!(
+                    "[daemon] dantetl unreachable for '{command}' (win32 error {code})"
+                ));
+                mdrv_ds::pipe::notify(
+                    title,
+                    &format!("DanteTL is not reachable (error {code})"),
+                    "warn",
+                );
+            }
         },
     );
 }

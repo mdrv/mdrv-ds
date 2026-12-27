@@ -149,6 +149,21 @@ grants `capabilities.windows.overlay`). The card names the saved file
 0.5 s in five 100 ms steps. The window's content shares the app's
 signals — no IPC between dashboard and toast.
 
+## State-change notices
+
+Chord actions whose effect is otherwise invisible (touchpad mouse toggle,
+always-on-top pin, launcher start, DanteTL commands) push a `notify` event
+from the daemon (`pipe::notify(title, detail, kind)`, kinds `ok`/`warn`/
+`info`). The GUI's pipe thread calls `notice::show`, a persistent Win32
+layered popup (`mdrvDsNotice`, topmost, click-through, no-activate) at the
+same configured `[capture] toast_pos` corner and `toast_opacity` alpha as
+the shot toast. A new notice replaces the card and resets the timer
+(2.4 s hold, 0.4 s fade), so rapid chords update one popup instead of
+stacking cards. The popup is independent of the dashboard window: it
+shows while the dashboard is hidden. The Pads detail adds lightbar swatches
+(including White and Custom hex entry), a Rename value sheet and an
+in-place two-step Disconnect that reverts after 5 s.
+
 ## Icon pipeline
 
 - `gui/icon.svg` — source of truth (user artwork: pink→purple gradient,
