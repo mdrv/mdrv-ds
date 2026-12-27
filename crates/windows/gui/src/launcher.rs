@@ -108,8 +108,9 @@ pub fn hold_single_instance() {
         // ERROR_ALREADY_EXISTS: another launcher owns it.
         std::process::exit(0);
     }
-    // The handle is the presence signal: keep it until the process dies.
-    std::mem::forget(handle);
+    // The handle is the presence signal: never closed, the OS mutex
+    // dies with the process.
+    let _ = handle;
 }
 
 /// No-op off Windows (the nav bridge is Windows-side; the Linux port

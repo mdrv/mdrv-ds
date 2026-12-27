@@ -2054,7 +2054,7 @@ fn log_tab(logtail: Signal<String>) -> impl IntoElement {
                 )
                 .into_element(),
                 chip("Copy", move || {
-                    nsh_core::element::set_clipboard_text(copy.get());
+                    let _ = nsh_core::element::set_clipboard_text(copy.get());
                 })
                 .into_element(),
                 chip("Save", move || {
@@ -2521,6 +2521,7 @@ fn pads_survive_the_wire() {
     assert!(old.pads.is_empty());
 }
 
+#[test]
 fn battery_label_names_the_charge_state() {
     let mut s = Status {
         pad: true,
