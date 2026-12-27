@@ -225,15 +225,25 @@ fn set_toml_key(src: &str, section: &str, key: &str, value: &str) -> Option<Stri
 
 /// Like `set_toml_key`, but appends the key at the end of `[section]`
 /// when it is missing (knobs and chord bindings may be absent
-/// entirely). `None` if the section itself is missing.
+/// entirely). A section absent from the file is created at the end
+/// (`[pads]` first appears on the first Make-P1 click). `None` only
+/// when the file does not parse or the value is not valid TOML.
 fn upsert_toml_key(src: &str, section: &str, key: &str, value: &str) -> Option<String> {
     if let Some(out) = set_toml_key(src, section, key, value) {
         return Some(out);
     }
     let mut doc = toml_doc(src)?;
     let fresh = toml_value(value)?;
-    let tbl = doc.get_mut(section)?.as_table_mut()?;
-    tbl.insert(key, fresh);
+    match doc.get_mut(section).and_then(|i| i.as_table_mut()) {
+        Some(tbl) => {
+            tbl.insert(key, fresh);
+        }
+        None => {
+            let mut tbl = toml_edit::Table::new();
+            tbl.insert(key, fresh);
+            doc.insert(section, toml_edit::Item::Table(tbl));
+        }
+    }
     Some(doc.to_string())
 }
 
@@ -327,7 +337,7 @@ fn edit_and_reload(section: &str, key: &str, value: &str, cmds: &CmdQ) -> String
         return "config: cannot read".into();
     };
     let Some(next) = upsert_toml_key(&src, section, key, value) else {
-        return "config: no [section] (file format changed?)".into();
+        return "config: cannot parse config.toml (file format changed?)".into();
     };
     if write_config_atomic(&p, &next).is_err() {
         return "config: cannot write".into();
@@ -2410,8 +2420,16 @@ fn upsert_replaces_when_present() {
 }
 
 #[test]
-fn upsert_missing_section_is_none() {
-    assert!(upsert_toml_key(CFG, "chords", "south", "'x'").is_none());
+fn upsert_creates_a_missing_section_at_the_end() {
+    // [pads] first appears on the first Make-P1 click; the write must
+    // not be refused just because the section was never in the file.
+    let out = upsert_toml_key(CFG, "pads", "p1", "'a453854cdafd'").unwrap();
+    assert!(out.contains("[pads]"));
+    assert!(out.contains("p1 = 'a453854cdafd'"));
+    // The existing sections survive untouched.
+    assert!(out.contains("audio = true"));
+    // And the created section round-trips through the parser.
+    assert!(upsert_toml_key(&out, "pads", "p1", "'other'").unwrap().contains("p1 = 'other'"));
 }
 
 #[test]
