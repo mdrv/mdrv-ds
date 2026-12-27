@@ -20,11 +20,29 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 pub const PIPE_NAME: &str = "\\\\.\\pipe\\mdrv-ds";
-pub const PROTO: u32 = 1;
+pub const PROTO: u32 = 2;
 const LOG_CAP: usize = 200;
 const INSTANCES: u32 = 8;
 
 // ---------------------------------------------------------------- status
+
+/// One connected pad, in player order (P1 first). Part of the status
+/// object; additive for older GUIs (serde default on the vector).
+#[derive(Debug, Clone, PartialEq, Serialize, Default)]
+pub struct PadSnapshot {
+    /// Stable pad identity (HID serial, else path instance).
+    pub identity: String,
+    /// "dualsense" | "dualshock4"
+    pub model: String,
+    /// "usb" | "bt"
+    pub transport: String,
+    /// Battery level 0-100, if reported.
+    pub battery: Option<u8>,
+    /// Charge state string when `battery` is set.
+    pub charging: Option<String>,
+    /// True for player 1 (the cursor owner).
+    pub p1: bool,
+}
 
 /// Live snapshot of everything the GUI dashboard shows. Serialized as
 /// the `status` object of a `status` event.
@@ -81,6 +99,10 @@ pub struct Status {
     /// Master mute state.
     #[serde(default)]
     pub muted: bool,
+    /// Connected pads in player order (P1 first). Additive field:
+    /// older GUIs ignore it (serde default).
+    #[serde(default)]
+    pub pads: Vec<PadSnapshot>,
 }
 
 #[derive(Serialize, Clone)]
@@ -127,6 +149,7 @@ impl Default for Shared {
                 volume_seq: 0,
                 volume: 0,
                 muted: false,
+                pads: Vec::new(),
             }),
             version: AtomicU64::new(0),
         }
@@ -157,10 +180,91 @@ impl Shared {
 
 static LOG_RING: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 
-/// Sample counter for the pad enumeration (every third status tick).
+/// Sample counter for the pad enumeration (every third status tick,
+/// used only when no reader threads have registered pads).
 static PAD_TICKS: AtomicUsize = AtomicUsize::new(0);
-/// Last pad sample `(present, transport)`.
+/// Last enumeration sample `(present, transport, model)` for the
+/// fallback path (no live registry - verbs, tests).
 static PAD_CACHE: Mutex<Option<(bool, String, String)>> = Mutex::new(None);
+
+// ---------------------------------------------------------- pad registry
+
+/// A live pad as seen by the daemon's per-pad reader threads.
+#[derive(Clone)]
+pub struct PadLive {
+    pub identity: String,
+    pub model: &'static str,
+    pub transport: &'static str,
+    pub battery: Option<(u8, crate::buttons::Charge)>,
+}
+
+/// Live pads in connection order. The readers register on connect and
+/// remove themselves on loss; player order is derived from this list
+/// plus [pads].p1 (see [`collect_status`], [`cursor_owner`]).
+static PADS: Mutex<Vec<PadLive>> = Mutex::new(Vec::new());
+
+/// Registers a connected pad (no-op when already present).
+pub fn pad_connected(identity: &str, model: &'static str, transport: &'static str) {
+    let mut r = PADS.lock().unwrap();
+    if !r.iter().any(|p| p.identity == identity) {
+        r.push(PadLive {
+            identity: identity.to_owned(),
+            model,
+            transport,
+            battery: None,
+        });
+    }
+}
+
+/// Removes a lost pad from the registry.
+pub fn pad_disconnected(identity: &str) {
+    PADS.lock().unwrap().retain(|p| p.identity != identity);
+}
+
+/// Records a pad's newest battery reading (cheap mutex on purpose -
+/// called from the read loop many times per second). Also refreshes the
+/// legacy [`BATTERY`] sample so the no-registry fallback stays fresh.
+pub fn pad_battery(identity: &str, b: crate::buttons::Battery) {
+    let mut r = PADS.lock().unwrap();
+    if let Some(p) = r.iter_mut().find(|p| p.identity == identity) {
+        p.battery = Some((b.percent, b.charge));
+    }
+    drop(r);
+    *BATTERY.lock().unwrap() = Some((b.percent, b.charge));
+}
+
+/// The configured P1 identity ([pads].p1 from the running config).
+fn configured_p1() -> String {
+    RUNNING_CFG
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|c| c.pads.p1.clone())
+        .unwrap_or_default()
+}
+
+/// Which pad owns the cursor right now: [pads].p1 when it matches a
+/// live pad, else the first live pad (first-connected). Evaluated per
+/// tick by the readers, so a Make-P1 rewrite lands without a reconnect.
+pub fn cursor_owner() -> Option<String> {
+    let r = PADS.lock().unwrap();
+    let want = configured_p1();
+    if r.iter().any(|p| p.identity == want) {
+        return Some(want);
+    }
+    r.first().map(|p| p.identity.clone())
+}
+
+/// True when this pad is the USB audio pad (the first live DualSense
+/// over USB): it alone routes audio and feeds the jack latch. BT pads
+/// never route (their audio path is the BT sink); DS4 never routes.
+pub fn is_audio_pad(identity: &str) -> bool {
+    let r = PADS.lock().unwrap();
+    r.iter()
+        .find(|p| p.model == "dualsense" && p.transport == "usb")
+        .map(|p| p.identity == identity)
+        .unwrap_or(false)
+}
 
 /// Appends one fully-formatted line (called from `logln`); keeps the
 /// newest [`LOG_CAP`] lines.
@@ -253,6 +357,39 @@ fn last_shot() -> (u64, String, String) {
 // ------------------------------------------------------ status + reload
 
 /// Collects a fresh [`Status`] from live daemon state + a fresh config
+/// Bare device sample `(present, transport, model)` with DualSense
+/// preference - the no-registry fallback for verbs and tests (the real
+/// status comes from the reader threads' registry).
+fn sample_pad() -> (bool, String, String) {
+    if PAD_TICKS.fetch_add(1, Ordering::Relaxed) % 3 != 0 {
+        return PAD_CACHE
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or((false, String::new(), String::new()));
+    }
+    let mut pads = crate::pad::find_pads();
+    pads.sort_by_key(|p| p.model != crate::pad::PadModel::DualSense);
+    let found = pads.into_iter().next();
+    let t = found
+        .as_ref()
+        .map(|p| crate::bt::Transport::from_path(&p.path))
+        .map(|t| match t {
+            crate::bt::Transport::Usb => "usb",
+            crate::bt::Transport::Bt => "bt",
+        })
+        .unwrap_or("")
+        .to_owned();
+    let m = found
+        .as_ref()
+        .map(|p| p.model.name())
+        .unwrap_or("")
+        .to_owned();
+    let v = (found.is_some(), t, m);
+    *PAD_CACHE.lock().unwrap() = Some(v.clone());
+    v
+}
+
 /// read. Called by the daemon's poller thread on its 500 ms tick and
 /// immediately after every poke (shot/volume change); the heavy device
 /// enumeration runs only every third tick (the pad presence /
@@ -266,44 +403,54 @@ pub fn collect_status(cfg_path: &std::path::Path) -> Status {
             crate::config::Settings::load_or_default(cfg_path),
         ),
     };
-    let (pad, transport, model) = if PAD_TICKS.fetch_add(1, Ordering::Relaxed) % 3 == 0 {
-        // DualSense preferred: with both models connected, the tracked
-        // pad stays the one the daemon's audio and features serve.
-        let mut pads = crate::pad::find_pads();
-        pads.sort_by_key(|p| p.model != crate::pad::PadModel::DualSense);
-        let found = pads.into_iter().next();
-        let t = found
-            .as_ref()
-            .map(|p| crate::bt::Transport::from_path(&p.path))
-            .map(|t| match t {
-                crate::bt::Transport::Usb => "usb",
-                crate::bt::Transport::Bt => "bt",
+    let pads = {
+        let r = PADS.lock().unwrap();
+        let mut v: Vec<PadSnapshot> = r
+            .iter()
+            .map(|p| PadSnapshot {
+                identity: p.identity.clone(),
+                model: p.model.to_owned(),
+                transport: p.transport.to_owned(),
+                battery: p.battery.map(|(b, _)| b),
+                charging: p.battery.map(|(_, c)| c.as_str().to_owned()),
+                p1: false,
             })
-            .unwrap_or("")
-            .to_owned();
-        let m = found
-            .as_ref()
-            .map(|p| p.model.name())
-            .unwrap_or("")
-            .to_owned();
-        let v = (found.is_some(), t, m);
-        *PAD_CACHE.lock().unwrap() = Some(v.clone());
-        v
-    } else {
-        PAD_CACHE
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or((false, String::new(), String::new()))
-    };
-    let (battery, charging) = if !pad {
-        (None, None)
-    } else {
-        match *BATTERY.lock().unwrap() {
-            Some((p, c)) => (Some(p), Some(c.as_str().to_owned())),
-            None => (None, None),
+            .collect();
+        drop(r);
+        if v.is_empty() {
+            // No reader threads have registered (verbs, tests): fall
+            // back to a bare device sample so callers still see what
+            // is plugged in.
+            let (present, transport, model) = sample_pad();
+            let bat = *BATTERY.lock().unwrap();
+            if present {
+                v.push(PadSnapshot {
+                    identity: String::new(),
+                    model,
+                    transport,
+                    battery: bat.map(|(b, _)| b),
+                    charging: bat.map(|(_, c)| c.as_str().to_owned()),
+                    p1: true,
+                });
+            }
         }
+        // Player order: P1 first, others in connection order.
+        let want = configured_p1();
+        if let Some(idx) = v.iter().position(|p| p.identity == want) {
+            let e = v.remove(idx);
+            v.insert(0, e);
+        }
+        for (i, e) in v.iter_mut().enumerate() {
+            e.p1 = i == 0;
+        }
+        v
     };
+    let first = pads.first();
+    let pad = !pads.is_empty();
+    let transport = first.map(|p| p.transport.clone()).unwrap_or_default();
+    let model = first.map(|p| p.model.clone()).unwrap_or_default();
+    let battery = first.and_then(|p| p.battery);
+    let charging = first.and_then(|p| p.charging.clone());
     let shot = last_shot();
     let vol = volume_state();
     Status {
@@ -333,6 +480,7 @@ pub fn collect_status(cfg_path: &std::path::Path) -> Status {
         volume_seq: vol.0,
         volume: vol.1,
         muted: vol.2,
+        pads,
     }
 }
 
@@ -363,11 +511,11 @@ pub fn touch_settings() -> Option<crate::config::Settings> {
 /// running with and reports honestly.
 ///
 /// `applied` = keys the BT sink / USB routing loop re-read on their own
-/// within ~2 s, plus chords (rebuilt right here) and the touch settings
-/// (the pad loop refreshes them on its mode tick). `pending` = keys that
-/// changed in the file but are read once at start and need a daemon
-/// restart. Every report entry comes from a real comparison, never a
-/// fixed list.
+/// within ~2 s, plus chords (rebuilt right here), the touch settings
+/// and the player order (the pad loop re-reads both on its mode tick).
+/// `pending` = keys that changed in the file but are read once at start
+/// and need a daemon restart. Every report entry comes from a real
+/// comparison, never a fixed list.
 pub fn do_reload(
     shared: &Shared,
     cfg_path: &std::path::Path,
@@ -440,6 +588,9 @@ pub fn do_reload(
         || fresh.daemon.long_ms != base.daemon.long_ms
     {
         applied.push("daemon.touch");
+    }
+    if fresh.pads.p1 != base.pads.p1 {
+        applied.push("pads.p1");
     }
     if fresh.ps.mode != base.ps.mode {
         pending.push("ps.mode");
@@ -761,6 +912,11 @@ fn pusher_loop(srv: Arc<Srv>) -> impl FnOnce() {
 mod tests {
     use super::*;
 
+    /// Serializes tests that touch the process-global RUNNING_CFG
+    /// baseline (reload diffing vs player order) - they run in parallel
+    /// threads and would otherwise race each other's baseline writes.
+    static TEST_CFG_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn parse_client_msg() {
         let m: In = serde_json::from_str(r#"{"v":1,"cmd":"get-status"}"#).unwrap();
@@ -805,6 +961,7 @@ mod tests {
             volume_seq: 3,
             volume: 64,
             muted: false,
+            pads: Vec::new(),
         };
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v["transport"], "bt");
@@ -817,6 +974,7 @@ mod tests {
         assert_eq!(v["volume"], 64);
         assert_eq!(v["muted"], false);
         assert_eq!(v["shot_seq"], 1);
+        assert!(v["pads"].as_array().unwrap().is_empty());
         // Battery is absent (null) until the pad reports one.
         let empty = Status {
             battery: None,
@@ -855,6 +1013,7 @@ mod tests {
     /// live vs restart-only, and must not mutate the file.
     #[test]
     fn do_reload_diffs_against_running_config() {
+        let _cfg_guard = TEST_CFG_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
             "mdrv-ds-reload-{}-{:?}",
             std::process::id(),
@@ -910,9 +1069,90 @@ mod tests {
         );
         assert!(r.pending.is_empty(), "pending: {:?}", r.pending);
 
+        // Player order follows reloads too: [pads].p1 is re-evaluated
+        // by the pad readers every tick, so the report lists it under
+        // `applied`.
+        std::fs::write(
+            &path,
+            "[bt]\nvolume = 70\nbitrate = 192000\n\n[chords]\nps = \"mouse:toggle\"\n\n[daemon]\ntouch_mode = \"absolute\"\n\n[pads]\np1 = \"pad-a\"\n",
+        )
+        .unwrap();
+        let r = do_reload(&shared, &path, &engine);
+        assert!(r.ok);
+        assert!(
+            r.applied.iter().any(|s| *s == "pads.p1"),
+            "applied: {:?}",
+            r.applied
+        );
+        assert!(r.pending.is_empty(), "pending: {:?}", r.pending);
+
         // The new values are the baseline now: nothing changed since.
         let r = do_reload(&shared, &path, &engine);
         assert!(r.applied.is_empty() && r.pending.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Player order: the registry keeps connection order, the status
+    /// vec puts P1 first, cursor_owner resolves [pads].p1 against live
+    /// identities (unknown identities fall back to first-connected),
+    /// and the USB audio pad is the first DualSense over USB. Registry
+    /// state is process-global, so the test cleans up after itself.
+    #[test]
+    fn player_order_follows_p1_config() {
+        let _cfg_guard = TEST_CFG_LOCK.lock().unwrap();
+        *RUNNING_CFG.lock().unwrap() = None;
+        pad_connected("ds4usb", "dualshock4", "usb");
+        pad_connected("dsbt", "dualsense", "bt");
+        pad_connected("dsusb", "dualsense", "usb");
+
+        // Default: first-connected owns the cursor.
+        assert_eq!(cursor_owner().as_deref(), Some("ds4usb"));
+        // Audio pad: the first DualSense over USB, never BT or DS4.
+        assert!(!is_audio_pad("ds4usb"));
+        assert!(!is_audio_pad("dsbt"));
+        assert!(is_audio_pad("dsusb"));
+
+        // A configured P1 that is connected: it owns the cursor.
+        *RUNNING_CFG.lock().unwrap() = Some(crate::config::Settings {
+            pads: crate::config::PadsCfg {
+                p1: "dsusb".into(),
+            },
+            ..Default::default()
+        });
+        assert_eq!(cursor_owner().as_deref(), Some("dsusb"));
+
+        // An unknown P1 identity falls back to first-connected.
+        *RUNNING_CFG.lock().unwrap() = Some(crate::config::Settings {
+            pads: crate::config::PadsCfg {
+                p1: "ghost".into(),
+            },
+            ..Default::default()
+        });
+        assert_eq!(cursor_owner().as_deref(), Some("ds4usb"));
+
+        // The status listing puts P1 first and flags it.
+        let st = collect_status(std::path::Path::new("Z:\\nonexistent-mdrv-ds.toml"));
+        let ids: Vec<&str> = st.pads.iter().map(|p| p.identity.as_str()).collect();
+        assert_eq!(ids, vec!["ds4usb", "dsbt", "dsusb"]);
+        assert!(st.pads[0].p1);
+        assert!(!st.pads[1].p1);
+        assert!(!st.pads[2].p1);
+
+        // A Make-P1 flip lands without reconnecting: config only.
+        *RUNNING_CFG.lock().unwrap() = Some(crate::config::Settings {
+            pads: crate::config::PadsCfg {
+                p1: "dsusb".into(),
+            },
+            ..Default::default()
+        });
+        let st = collect_status(std::path::Path::new("Z:\\nonexistent-mdrv-ds.toml"));
+        assert_eq!(st.pads[0].identity, "dsusb");
+        assert_eq!(cursor_owner().as_deref(), Some("dsusb"));
+
+        // Cleanup for the rest of the suite.
+        *RUNNING_CFG.lock().unwrap() = None;
+        pad_disconnected("ds4usb");
+        pad_disconnected("dsbt");
+        pad_disconnected("dsusb");
     }
 }

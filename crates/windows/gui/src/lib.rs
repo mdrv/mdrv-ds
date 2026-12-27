@@ -39,7 +39,7 @@ pub mod toast;
 pub mod volume_card;
 
 pub const PIPE_NAME: &str = "\\\\.\\pipe\\mdrv-ds";
-pub const PROTO: u32 = 1;
+pub const PROTO: u32 = 2;
 
 /// Buttons the chord engine can bind (see docs/30 + config.toml).
 pub const CHORD_BUTTONS: [&str; 13] = [
@@ -49,12 +49,15 @@ pub const CHORD_BUTTONS: [&str; 13] = [
 
 // ------------------------------------------------------------- wire
 
-/// Mirror of the daemon's `mdrv_ds::pipe::Status` (protocol v1).
+/// Mirror of the daemon's `mdrv_ds::pipe::Status` (protocol v2).
 #[derive(Deserialize, Clone, Default, PartialEq)]
 pub struct Status {
     pub pad: bool,
     #[serde(default)]
     pub transport: String,
+    /// Model of the primary (P1) pad: "dualsense" | "dualshock4" | "".
+    #[serde(default)]
+    pub model: String,
     pub jack: bool,
     #[serde(default)]
     pub route: String,
@@ -95,6 +98,32 @@ pub struct Status {
     /// Master mute state.
     #[serde(default)]
     pub muted: bool,
+    /// Every connected pad, in player order (index 0 = P1).
+    #[serde(default)]
+    pub pads: Vec<PadSnapshot>,
+}
+
+/// Mirror of the daemon's `pipe::PadSnapshot` (protocol v2): one live
+/// pad with its stable identity and player flag.
+#[derive(Deserialize, Clone, Default, PartialEq)]
+pub struct PadSnapshot {
+    /// HID serial, or the transport-stable path instance when the pad
+    /// exposes no serial. The key [pads].p1 is matched against.
+    #[serde(default)]
+    pub identity: String,
+    /// "dualsense" | "dualshock4".
+    #[serde(default)]
+    pub model: String,
+    /// "usb" | "bt".
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub battery: Option<u8>,
+    #[serde(default)]
+    pub charging: Option<String>,
+    /// True for the player-order head (exactly one pad carries it).
+    #[serde(default)]
+    pub p1: bool,
 }
 
 #[derive(Deserialize)]
@@ -718,11 +747,18 @@ pub(crate) fn svg_data_uri(svg: &str) -> String {
 }
 
 fn pad_label(s: &Status) -> String {
-    match (s.pad, s.transport.as_str()) {
-        (true, "bt") => "connected (BT)".into(),
-        (true, "usb") => "connected (USB)".into(),
-        (true, _) => "connected".into(),
-        (false, _) => "no pad".into(),
+    if !s.pad {
+        return "no pad".into();
+    }
+    let transport = match s.transport.as_str() {
+        "bt" => "BT",
+        "usb" => "USB",
+        other => other,
+    };
+    if s.model.is_empty() {
+        format!("connected ({transport})")
+    } else {
+        format!("{} ({transport})", s.model)
     }
 }
 
@@ -741,9 +777,26 @@ fn battery_label(s: &Status) -> String {
     }
 }
 
+/// Battery line for one pad in the multi-pad list (same rules as
+/// battery_label, off the snapshot fields).
+fn pad_battery_label(p: &PadSnapshot) -> String {
+    let Some(pct) = p.battery else {
+        return "unknown".into();
+    };
+    match p.charging.as_deref() {
+        Some("full") => "full".into(),
+        Some("charging") => format!("{pct}% (charging)"),
+        Some("not-charging") => format!("{pct}% (not charging)"),
+        Some("unknown") => format!("{pct}% (state unknown)"),
+        _ => format!("{pct}%"),
+    }
+}
+
 fn tray_label(connected: bool, s: &Status) -> String {
     if !connected {
         "daemon off".into()
+    } else if s.pads.len() > 1 {
+        format!("{} pads", s.pads.len())
     } else if s.pad {
         format!("pad {}", s.transport)
     } else {
@@ -1265,6 +1318,61 @@ fn tab_bar(tab: Signal<Tab>) -> impl IntoElement {
     v
 }
 
+/// Pads card: one row per connected pad, in player order (P1 first),
+/// each non-P1 pad with a Make-P1 chip. The chip writes [pads].p1 -
+/// a hot knob the daemon's pad readers re-evaluate every tick - so a
+/// swap lands without a reconnect.
+fn pads_card(status: Signal<Status>, cmds: CmdQ) -> impl IntoElement {
+    card(
+        "Pads",
+        [each(
+            {
+                let s = status.clone();
+                move || s.get().pads
+            },
+            // Key carries the p1 flag: a Make-P1 flip changes the key,
+            // so the row rebuilds and the chip shows on the right pad.
+            |p: &PadSnapshot| format!("{}|{}", p.identity, p.p1),
+            move |p: ReadSignal<PadSnapshot>, _| -> AnyElement {
+                // render_fn is Fn: re-clone the Arc for each invocation
+                // so the press closure can own it.
+                let cmds = cmds.clone();
+                let mut v = view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(text(move || {
+                        let p = p.get();
+                        if p.p1 {
+                            format!("P1 \u{b7} {} ({})", p.model, p.transport)
+                        } else {
+                            format!("{} ({})", p.model, p.transport)
+                        }
+                    }))
+                    .child(text(move || {
+                        let p = p.get();
+                        if p.identity.is_empty() {
+                            pad_battery_label(&p)
+                        } else {
+                            format!("{} \u{b7} {}", pad_battery_label(&p), p.identity)
+                        }
+                    }));
+                let me = p.get();
+                if !me.p1 && !me.identity.is_empty() {
+                    let id = me.identity.clone();
+                    v = v.child(chip("Make P1", move || {
+                        let msg = edit_and_reload("pads", "p1", &format!("'{id}'"), &cmds);
+                        log::warn!("pads: make-p1: {msg}");
+                    }));
+                }
+                v.into_element()
+            },
+        )
+        .into_element()],
+    )
+}
+
 /// Status + knobs in one place (they cover the same config): read-only
 /// live state in one card, the hot knobs with their live values in
 /// another, mdrv-oq style.
@@ -1286,6 +1394,7 @@ fn status_tab(
     let cmds_usb = cmds.clone();
     let cmds_gain = cmds.clone();
     let cmds_reload = cmds.clone();
+    let cmds_pads = cmds.clone();
     let cell_route = cell.clone();
     let cell_bt = cell.clone();
     let cell_usb = cell.clone();
@@ -1331,6 +1440,7 @@ fn status_tab(
                 .into_element(),
             ],
         ))
+        .child(pads_card(status.clone(), cmds_pads))
         .child(card(
             "Knobs",
             [
@@ -2375,6 +2485,24 @@ fn log_dump_path_is_named_gui_log() {
 }
 
 #[test]
+fn pads_survive_the_wire() {
+    let js = r#"{"pad":true,"jack":false,"bt_volume":0,"usb_volume":0,"forward":false,"haptics":false,"haptic_gain":1.0,"config_valid":true,"pads":[{"identity":"a","model":"dualsense","transport":"usb","battery":80,"charging":"charging","p1":true},{"identity":"b","model":"dualshock4","transport":"usb","battery":null,"charging":null,"p1":false}]}"#;
+    let s: Status = serde_json::from_str(js).unwrap();
+    assert_eq!(s.pads.len(), 2);
+    assert!(s.pads[0].p1);
+    assert_eq!(s.pads[0].model, "dualsense");
+    assert_eq!(s.pads[0].battery, Some(80));
+    assert_eq!(s.pads[1].model, "dualshock4");
+    assert_eq!(s.pads[1].battery, None);
+    assert!(!s.pads[1].p1);
+    // Older daemons (protocol v1) send no pads at all.
+    let old: Status = serde_json::from_str(
+        r#"{"pad":true,"jack":false,"bt_volume":0,"usb_volume":0,"forward":false,"haptics":false,"haptic_gain":1.0,"config_valid":true}"#,
+    )
+    .unwrap();
+    assert!(old.pads.is_empty());
+}
+
 fn battery_label_names_the_charge_state() {
     let mut s = Status {
         pad: true,

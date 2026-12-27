@@ -146,6 +146,14 @@ extern "system" {
         report_buffer: *mut c_void,
         report_buffer_len: u32,
     ) -> i32;
+    /// UTF-16 serial number string of the device (fails when the device
+    /// exposes none). Backs the stable per-pad identity used for player
+    /// order.
+    pub fn HidD_GetSerialNumberString(
+        hid_device_object: isize,
+        buffer: *mut c_void,
+        buffer_len: u32,
+    ) -> i32;
 }
 
 #[link(name = "winmm")]

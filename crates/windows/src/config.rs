@@ -132,6 +132,18 @@ impl Default for DaemonCfg {
     }
 }
 
+/// Player order ([pads]). `p1` selects which connected pad is player 1
+/// by its stable identity (the HID serial, else the transport-stable
+/// path instance - `mdrv-ds status` shows it). Empty or unknown =
+/// first connected pad. Evaluated per tick: a rewrite (the dashboard's
+/// "Make P1") takes effect without reconnecting anything. P1 owns the
+/// cursor and lists first everywhere.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct PadsCfg {
+    pub p1: String,
+}
+
 /// BT audio output route. "auto" (default) follows the physical 3.5 mm
 /// jack (daemon-fed detect latch): headset plugged -> jack, else the
 /// internal speaker. "jack"/"speaker" force a fixed route.
@@ -273,6 +285,7 @@ pub struct Settings {
     pub usb: UsbCfg,
     pub capture: CaptureCfg,
     pub launcher: LauncherCfg,
+    pub pads: PadsCfg,
 }
 
 /// The fullscreen game launcher ([launcher]). Summoned by a chord

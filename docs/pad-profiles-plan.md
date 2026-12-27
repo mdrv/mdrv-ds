@@ -77,7 +77,28 @@ BT audio sink, `pipe::BATTERY`, `jack::JACK_STATE`. The in-game shim (`asi.rs`) 
   dumps; fixture frames captured from the live pad; zero DualSense-shaped writes to a
   DS4 demonstrated.
 
-### Phase 2 — multi-pad
+### Phase 2 - multi-pad (implemented, protocol v2)
+
+Additions over the plan text:
+
+- Identity: `HidD_GetSerialNumberString` first; pads that expose no
+  serial (this DS4) fall back to the transport-stable path instance
+  segment (`8&3b24c1c1&0&0000` style, `&` kept - it is config-safe
+  inside a quoted TOML string).
+- One reader thread per pad (`pad_reader`) with per-pad `TouchState`,
+  `JackLatch` and touch tuple; the chord engine and nav stay shared
+  globals (one chords config, one launcher).
+- Registry: `pipe::pad_connected/pad_disconnected/pad_battery`;
+  `collect_status` builds `pads: Vec<PadSnapshot>` in player order and
+  binds the singular fields to P1, so the old consumers keep working.
+- Player order: `[pads].p1` (identity match, unknown/empty =
+  first-connected), re-evaluated on every 500 ms tick - a Make-P1 flip
+  is a config write + reload, no reconnect. Cursor owner (P1) gates
+  mouse movement; audio/jack stay DualSense-USB-first
+  (`pipe::is_audio_pad`).
+- `Status.pads` + PROTO 2 + the dashboard Pads card (Make P1 chip)
+  shipped in lockstep; singular fields stay additive via
+  `#[serde(default)]`.
 
 - Per-pad reader threads; per-pad instances of `TouchState`, `JackLatch`, chord
   engine (two pads chord independently — intended semantics), keepalive state.

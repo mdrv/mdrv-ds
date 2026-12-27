@@ -925,12 +925,30 @@ fn usb_vol(cfg_path: &std::path::Path) -> u8 {
 /// every heartbeat: `[usb] volume` AND `[usb] route` apply live within
 /// 2 s. "auto" follows the physical jack (latch edges arrive on `rx`);
 /// "jack"/"speaker" override it.
-fn usb_routing_loop(path: &str, rx: std::sync::mpsc::Receiver<bool>, cfg_path: std::path::PathBuf) {
+fn usb_routing_loop(
+    path: &str,
+    rx: std::sync::mpsc::Receiver<bool>,
+    cfg_path: std::path::PathBuf,
+    run: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) {
     use std::io::Write;
     let mut latched = false; // physical jack state
     let mut engaged: Option<bool> = None; // effective route last engaged
     let mut muted: Option<bool> = None; // forward-mute state last engaged
     loop {
+        // Audio-ownership gate (plan Phase 2): with several DualSenses
+        // only the USB audio pad routes; a demoted loop idles without
+        // writing and re-engages from scratch when promoted again.
+        let active = run
+            .as_ref()
+            .map(|r| r.load(std::sync::atomic::Ordering::Relaxed))
+            .unwrap_or(true);
+        if !active {
+            engaged = None;
+            muted = None;
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        }
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -1238,196 +1256,266 @@ fn daemon() -> i32 {
         std::thread::spawn(move || usb_forward_loop(cfg_bt, usb_buf, cfg_path_fwd));
     }
     println!("Ctrl+C stops.");
-    let mut buf = [0u8; 128];
-    let mut mode_check = Instant::now() - Duration::from_secs(1);
-    let mut nav = mdrv_ds::nav::Nav::default();
-    let mut nav_was = false;
+    // Multi-pad (plan Phase 2): one reader thread per connected pad,
+    // keyed by the stable pad identity. The cursor owner (P1) comes
+    // from [pads].p1 and is re-evaluated per tick, so a Make-P1 flip
+    // lands without reconnecting anything. Chords and launcher nav
+    // stay shared: config is global (the plan's non-goals keep it that
+    // way), and the engines interleave behind their mutexes.
+    let nav: std::sync::Arc<std::sync::Mutex<mdrv_ds::nav::Nav>> =
+        std::sync::Arc::new(std::sync::Mutex::new(mdrv_ds::nav::Nav::default()));
+    let serviced: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     loop {
-        // DualSense preferred: with a DS4 also present, the serviced
-        // pad stays the one the audio and features belong to. A lone
-        // DS4 (USB) is serviced fully; a DS4 over BT is skipped below.
-        let mut pads = pad::find_pads();
-        pads.sort_by_key(|p| p.model != pad::PadModel::DualSense);
-        let Some(p) = pads.into_iter().next() else {
-            std::thread::sleep(Duration::from_secs(2));
-            continue;
-        };
-        let mut file = match std::fs::File::open(&p.path) {
-            Ok(f) => f,
-            Err(_) => {
-                std::thread::sleep(Duration::from_secs(2));
+        let known = serviced.lock().unwrap().clone();
+        for p in pad::find_pads() {
+            if known.contains(&p.identity) {
                 continue;
             }
-        };
-        let usb = mdrv_ds::bt::Transport::from_path(&p.path) == mdrv_ds::bt::Transport::Usb;
-        mdrv_ds::logln(&format!(
-            "[daemon] pad connected: {} [{} {}]",
-            p.model.name(),
-            if usb { "usb" } else { "bt" },
-            p.path
-        ));
-        // Phase-1 scope: the DS4 ships USB-only. Over Bluetooth its 0x11
-        // frames are neither parsed nor answered (CRC'd writes to an
-        // unverified layout are exactly what this crate must not do);
-        // support lands with docs/pad-profiles-plan.md Phase 3.
-        if p.model == pad::PadModel::DualShock4 && !usb {
+            serviced.lock().unwrap().push(p.identity.clone());
+            let engine = engine.clone();
+            let nav = nav.clone();
+            let cfg = cfg.clone();
+            let cfg_path = cfg_path.clone();
+            let serviced = serviced.clone();
+            std::thread::spawn(move || pad_reader(p, engine, nav, cfg, cfg_path, serviced));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// One pad's reader thread: owns the connection, the touch engine and
+/// the jack latch, feeds the shared chord/nav engines, and drives the
+/// cursor only while it is P1. On a lost pad it cleans itself out of
+/// the registry so the enumeration loop re-arms it on reconnect.
+fn pad_reader(
+    p: pad::PadInfo,
+    engine: std::sync::Arc<std::sync::Mutex<chords::Engine>>,
+    nav: std::sync::Arc<std::sync::Mutex<mdrv_ds::nav::Nav>>,
+    cfg: mdrv_ds::config::Settings,
+    cfg_path: std::path::PathBuf,
+    serviced: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    let margin = cfg.daemon.margin;
+    let mut buf = [0u8; 128];
+    let usb = mdrv_ds::bt::Transport::from_path(&p.path) == mdrv_ds::bt::Transport::Usb;
+    mdrv_ds::pipe::pad_connected(&p.identity, p.model.name(), if usb { "usb" } else { "bt" });
+    mdrv_ds::logln(&format!(
+        "[daemon] pad connected: {} [{} {}] ({})",
+        p.model.name(),
+        if usb { "usb" } else { "bt" },
+        p.identity,
+        p.path
+    ));
+    // Phase-1 scope: the DS4 ships USB-only. Over Bluetooth its 0x11
+    // frames are neither parsed nor answered (CRC'd writes to an
+    // unverified layout are exactly what this crate must not do);
+    // support lands with docs/pad-profiles-plan.md Phase 3.
+    if p.model == pad::PadModel::DualShock4 && !usb {
+        static DS4BT_WARNED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !DS4BT_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             mdrv_ds::logln(
                 "[daemon] dualshock4 over bluetooth arrives in a later update (USB works today)",
             );
         }
-        // USB: the routing thread doubles as the keep-alive (its 2 s
-        // re-asserts are output traffic). The pad drops its audio-config
-        // when the UAC stream re-opens (game launch), so the heartbeat is
-        // mandatory, not an optimization. DualSense-only: the DS4 takes
-        // no periodic writes at all (USB DS4s do not power down from HID
-        // silence), and DS4 BT would need the Phase 3 CRC'd builder.
-        let jack_tx = match (p.model, usb) {
-            (pad::PadModel::DualSense, true) => {
-                let (tx, rx) = std::sync::mpsc::channel::<bool>();
-                let path = p.path.clone();
-                let cp = cfg_path.clone();
-                std::thread::spawn(move || usb_routing_loop(&path, rx, cp));
-                Some(tx)
-            }
-            (pad::PadModel::DualSense, false) => {
-                pad::spawn_keepalive(&p.path);
-                None
-            }
-            _ => None,
-        };
-        let mut latch = mdrv_ds::jack::JackLatch::default();
-        let mut touch_engine = mdrv_ds::mouse::TouchState::default();
-        // Touch settings follow reloads: seeded from the running config,
-        // refreshed on the mode tick below so a tray/gui flip lands
-        // without a restart.
-        let mut touch = mdrv_ds::pipe::touch_settings()
-            .map(|c| {
-                (
-                    c.daemon.touch_mode,
-                    c.daemon.touch_sens,
-                    c.daemon.tap_ms,
-                    c.daemon.long_ms,
-                )
-            })
-            .unwrap_or((
-                cfg.daemon.touch_mode,
-                cfg.daemon.touch_sens,
-                cfg.daemon.tap_ms,
-                cfg.daemon.long_ms,
-            ));
-        let mut tcfg = mdrv_ds::mouse::TouchCfg {
-            sens: touch.1,
-            tap_ms: touch.2,
-            long_ms: touch.3,
-            ..Default::default()
-        };
-        loop {
-            match file.read(&mut buf) {
-                Ok(n) if n > 0 => {
-                    let now = Instant::now();
-                    // Model-aware parse: the DS4 USB envelope collides
-                    // with the DualSense's, so shape_of is not enough.
-                    let Some(shape) = buttons::shape_for(p.model, &buf[..n]) else {
-                        continue;
-                    };
-                    if !buttons::is_input_frame(&buf[..n], shape) {
-                        continue;
-                    }
-                    if let Some(b) = buttons::battery(&buf[..n], shape) {
-                        mdrv_ds::pipe::set_battery(b);
-                    }
-                    // Jack sensing reads DualSense status bytes; DS4
-                    // bytes at those offsets are IMU data (plan
-                    // invariant: DS4 parse yields no jack bits).
-                    if p.model == pad::PadModel::DualSense {
-                        if let Some(j) =
-                            mdrv_ds::jack::feed_report(&mut latch, &buf[..n], shape, now)
-                        {
-                            mdrv_ds::logln(&format!("[daemon] jack: latch -> {j}"));
-                            mdrv_ds::jack::JACK_STATE
-                                .store(j, std::sync::atomic::Ordering::Relaxed);
-                            if let Some(tx) = &jack_tx {
-                                let _ = tx.send(j);
-                            }
+        mdrv_ds::pipe::pad_disconnected(&p.identity);
+        serviced.lock().unwrap().retain(|id| id != &p.identity);
+        return;
+    }
+    // USB DualSense: the routing thread doubles as the keep-alive (its
+    // 2 s re-asserts are output traffic). The pad drops its audio
+    // config when the UAC stream re-opens (game launch), so the
+    // heartbeat is mandatory, not an optimization. Writes gate on
+    // audio ownership: with several DualSenses only the USB audio pad
+    // (first live) routes. BT DualSense: plain keep-alive. DS4: no
+    // periodic writes at all.
+    let routing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let jack_tx = match (p.model, usb) {
+        (pad::PadModel::DualSense, true) => {
+            let (tx, rx) = std::sync::mpsc::channel::<bool>();
+            let path = p.path.clone();
+            let cp = cfg_path.clone();
+            let run = routing.clone();
+            std::thread::spawn(move || usb_routing_loop(&path, rx, cp, Some(run)));
+            Some(tx)
+        }
+        (pad::PadModel::DualSense, false) => {
+            pad::spawn_keepalive(&p.path);
+            None
+        }
+        _ => None,
+    };
+    let mut latch = mdrv_ds::jack::JackLatch::default();
+    let mut touch_engine = mdrv_ds::mouse::TouchState::default();
+    // Touch settings follow reloads: seeded from the running config,
+    // refreshed on the mode tick below so a tray/gui flip lands
+    // without a restart.
+    let mut touch = mdrv_ds::pipe::touch_settings()
+        .map(|c| {
+            (
+                c.daemon.touch_mode,
+                c.daemon.touch_sens,
+                c.daemon.tap_ms,
+                c.daemon.long_ms,
+            )
+        })
+        .unwrap_or((
+            cfg.daemon.touch_mode,
+            cfg.daemon.touch_sens,
+            cfg.daemon.tap_ms,
+            cfg.daemon.long_ms,
+        ));
+    let mut tcfg = mdrv_ds::mouse::TouchCfg {
+        sens: touch.1,
+        tap_ms: touch.2,
+        long_ms: touch.3,
+        ..Default::default()
+    };
+    // Ownership snapshots, re-evaluated on the mode tick: this pad is
+    // P1 (drives the cursor) and/or the USB audio pad (routes, jack).
+    let mut audio = mdrv_ds::pipe::is_audio_pad(&p.identity);
+    let mut cursor = mdrv_ds::pipe::cursor_owner().as_deref() == Some(p.identity.as_str());
+    let mut file = match std::fs::File::open(&p.path) {
+        Ok(f) => f,
+        Err(_) => {
+            mdrv_ds::logln("[daemon] pad open failed; dropping from the registry");
+            drop_pad(&p.identity, &routing, &serviced);
+            return;
+        }
+    };
+    let mut mode_check = Instant::now() - Duration::from_secs(1);
+    let mut nav_was = false;
+    loop {
+        match file.read(&mut buf) {
+            Ok(n) if n > 0 => {
+                let now = Instant::now();
+                // Model-aware parse: the DS4 USB envelope collides
+                // with the DualSense's, so shape_of is not enough.
+                let Some(shape) = buttons::shape_for(p.model, &buf[..n]) else {
+                    continue;
+                };
+                if !buttons::is_input_frame(&buf[..n], shape) {
+                    continue;
+                }
+                if let Some(b) = buttons::battery(&buf[..n], shape) {
+                    mdrv_ds::pipe::pad_battery(&p.identity, b);
+                }
+                // Jack sensing reads DualSense status bytes and binds
+                // to the USB audio pad only; DS4 bytes at those
+                // offsets are IMU data (plan invariant: DS4 parse
+                // yields no jack bits).
+                if p.model == pad::PadModel::DualSense && audio {
+                    if let Some(j) =
+                        mdrv_ds::jack::feed_report(&mut latch, &buf[..n], shape, now)
+                    {
+                        mdrv_ds::logln(&format!("[daemon] jack: latch -> {j}"));
+                        mdrv_ds::jack::JACK_STATE.store(j, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(tx) = &jack_tx {
+                            let _ = tx.send(j);
                         }
                     }
-                    if mode_check.elapsed() > Duration::from_millis(500) {
-                        mode_check = Instant::now();
-                        if let Some(c) = mdrv_ds::pipe::touch_settings() {
-                            let fresh = (
-                                c.daemon.touch_mode,
-                                c.daemon.touch_sens,
-                                c.daemon.tap_ms,
-                                c.daemon.long_ms,
-                            );
-                            if fresh != touch {
-                                touch = fresh;
-                                tcfg = mdrv_ds::mouse::TouchCfg {
-                                    sens: fresh.1,
-                                    tap_ms: fresh.2,
-                                    long_ms: fresh.3,
-                                    ..Default::default()
-                                };
-                                mdrv_ds::logln("[daemon] touch settings applied live");
-                            }
+                }
+                if mode_check.elapsed() > Duration::from_millis(500) {
+                    mode_check = Instant::now();
+                    if let Some(c) = mdrv_ds::pipe::touch_settings() {
+                        let fresh = (
+                            c.daemon.touch_mode,
+                            c.daemon.touch_sens,
+                            c.daemon.tap_ms,
+                            c.daemon.long_ms,
+                        );
+                        if fresh != touch {
+                            touch = fresh;
+                            tcfg = mdrv_ds::mouse::TouchCfg {
+                                sens: fresh.1,
+                                tap_ms: fresh.2,
+                                long_ms: fresh.3,
+                                ..Default::default()
+                            };
+                            mdrv_ds::logln("[daemon] touch settings applied live");
                         }
                     }
-                    let fired = engine.lock().unwrap().step(&buf[..n], shape);
-                    for (btn, action, is_repeat) in fired {
-                        if !is_repeat {
-                            println!("[daemon] chord PS+{} fired", btn.name());
+                    // Ownership per tick: P1 (cursor) and the USB audio
+                    // pad (routing + jack) follow a Make-P1 rewrite
+                    // without a reconnect.
+                    audio = mdrv_ds::pipe::is_audio_pad(&p.identity);
+                    cursor = mdrv_ds::pipe::cursor_owner().as_deref() == Some(p.identity.as_str());
+                    routing.store(audio, std::sync::atomic::Ordering::Relaxed);
+                }
+                let fired = engine.lock().unwrap().step(&buf[..n], shape);
+                for (btn, action, is_repeat) in fired {
+                    if !is_repeat {
+                        println!("[daemon] chord PS+{} fired", btn.name());
+                    }
+                    run_action(&action, &cfg_path);
+                }
+                // Launcher nav: while the launcher is open (its guard
+                // mutex exists) the pad is the grid's controller. The
+                // probe is cached inside `nav`; taps go out on side
+                // threads so the read loop never stalls.
+                let nav_on = nav.lock().unwrap().active();
+                if nav_on != nav_was {
+                    nav_was = nav_on;
+                    mdrv_ds::logln(&format!(
+                        "[daemon] launcher nav {}",
+                        if nav_on { "on" } else { "off" }
+                    ));
+                }
+                if nav_on {
+                    for vk in nav.lock().unwrap().step(&buf[..n], shape, &cfg.launcher) {
+                        std::thread::spawn(move || mdrv_ds::ffi::send_key(vk));
+                    }
+                }
+                // Cursor: only P1 drives the mouse; other pads' touch
+                // output is suppressed (plan Phase 2).
+                if cursor && mouse_mode_on() {
+                    let ps = buttons::down(&buf[..n], shape, buttons::Btn::Ps);
+                    let t0 = buttons::touch0(&buf[..n], shape).and_then(|(t, x, y)| {
+                        if t {
+                            Some((x, y))
+                        } else {
+                            None
                         }
-                        run_action(&action, &cfg_path);
-                    }
-                    // Launcher nav: while the launcher is open (its guard
-                    // mutex exists) the pad is the grid's controller. The
-                    // probe is cached inside `nav`; taps go out on side
-                    // threads so the read loop never stalls.
-                    let nav_on = nav.active();
-                    if nav_on != nav_was {
-                        nav_was = nav_on;
-                        mdrv_ds::logln(&format!(
-                            "[daemon] launcher nav {}",
-                            if nav_on { "on" } else { "off" }
-                        ));
-                    }
-                    if nav_on {
-                        for vk in nav.step(&buf[..n], shape, &cfg.launcher) {
-                            std::thread::spawn(move || mdrv_ds::ffi::send_key(vk));
+                    });
+                    let bd = buttons::down(&buf[..n], shape, buttons::Btn::Touchpad);
+                    match touch.0 {
+                        mdrv_ds::config::TouchMode::Relative => {
+                            let acts = touch_engine.step(t0, bd, ps, Instant::now(), &tcfg);
+                            mdrv_ds::mouse::apply(&acts);
                         }
-                    }
-                    if mouse_mode_on() {
-                        let ps = buttons::down(&buf[..n], shape, buttons::Btn::Ps);
-                        let t0 = buttons::touch0(&buf[..n], shape).and_then(|(t, x, y)| {
-                            if t {
-                                Some((x, y))
-                            } else {
-                                None
-                            }
-                        });
-                        let bd = buttons::down(&buf[..n], shape, buttons::Btn::Touchpad);
-                        match touch.0 {
-                            mdrv_ds::config::TouchMode::Relative => {
-                                let acts = touch_engine.step(t0, bd, ps, Instant::now(), &tcfg);
-                                mdrv_ds::mouse::apply(&acts);
-                            }
-                            mdrv_ds::config::TouchMode::Absolute => {
-                                if let Some((x, y)) = t0 {
-                                    let (w, h) = buttons::touch_extents(shape);
-                                    let (nx, ny) = mdrv_ds::mouse::map_touch(x, y, w, h, margin);
-                                    mdrv_ds::mouse::move_normalized(nx, ny);
-                                }
+                        mdrv_ds::config::TouchMode::Absolute => {
+                            if let Some((x, y)) = t0 {
+                                let (w, h) = buttons::touch_extents(shape);
+                                let (nx, ny) = mdrv_ds::mouse::map_touch(x, y, w, h, margin);
+                                mdrv_ds::mouse::move_normalized(nx, ny);
                             }
                         }
                     }
                 }
-                Ok(_) => {}
-                Err(_) => break,
             }
+            Ok(_) => {}
+            Err(_) => break,
         }
-        println!("[daemon] pad lost; waiting for reconnect...");
-        std::thread::sleep(Duration::from_secs(2));
     }
+    mdrv_ds::logln(&format!(
+        "[daemon] pad lost: {} ({})",
+        p.identity,
+        p.model.name()
+    ));
+    drop_pad(&p.identity, &routing, &serviced);
+}
+
+/// Removes a dead pad everywhere: routing gate, registry, serviced
+/// list (the enumeration loop then re-arms it on reconnect).
+fn drop_pad(
+    identity: &str,
+    routing: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    serviced: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    routing.store(false, std::sync::atomic::Ordering::Relaxed);
+    mdrv_ds::pipe::pad_disconnected(identity);
+    serviced.lock().unwrap().retain(|id| id != identity);
 }
 
 fn bt_verb(args: &[String]) -> i32 {

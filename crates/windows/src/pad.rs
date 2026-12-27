@@ -27,12 +27,44 @@ impl PadModel {
 #[derive(Debug, Clone)]
 pub struct PadInfo {
     pub path: String,
+    /// Stable per-pad identity ([`pad_identity`]): HID serial when the
+    /// pad exposes one, else the transport-stable path instance. Keys
+    /// the multi-pad registry and the player-order config.
+    pub identity: String,
     pub model: PadModel,
     pub usage_page: u16,
     pub usage: u16,
     pub input_report_len: u16,
     pub output_report_len: u16,
     pub feature_report_len: u16,
+}
+
+/// The stable per-pad identity used for player order: the HID serial
+/// number when the pad exposes one, otherwise the transport-stable
+/// instance segment of the device path (a BTHENUM instance carries the
+/// controller's Bluetooth MAC, a USB instance its physical port).
+/// Sanitized to config-safe characters.
+pub fn pad_identity(path: &str, serial: &str) -> String {
+    let clean = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '&'))
+            .take(48)
+            .collect()
+    };
+    let s = clean(serial);
+    if !s.is_empty() {
+        return s;
+    }
+    let l = path.to_ascii_lowercase();
+    // `\\?\hid#vid_…#<instance>#{guid}` - the segment between the last
+    // two `#`s is the instance the transport keeps stable.
+    let seg = l.rsplit('#').nth(1).unwrap_or(&l);
+    let s = clean(seg);
+    if s.is_empty() {
+        clean(&l)
+    } else {
+        s
+    }
 }
 
 /// The model for an ALREADY-lowercased device path (USB `vid_054c&pid_…`
@@ -112,7 +144,7 @@ pub fn find_pads() -> Vec<PadInfo> {
             let Some(model) = model_from_path(&path.to_ascii_lowercase()) else {
                 continue;
             };
-            let Some(caps) = probe_caps(&path) else {
+            let Some((caps, serial)) = probe_caps(&path) else {
                 if trace {
                     eprintln!("pad: caps probe failed for {path}");
                 }
@@ -130,6 +162,7 @@ pub fn find_pads() -> Vec<PadInfo> {
             }
             if caps.usage_page == USAGE_PAGE_GENERIC_DESKTOP && caps.usage == USAGE_GAMEPAD {
                 out.push(PadInfo {
+                    identity: pad_identity(&path, &serial),
                     path,
                     model,
                     usage_page: caps.usage_page,
@@ -184,7 +217,7 @@ unsafe fn interface_path(set: isize, did: &SpDeviceInterfaceData) -> Option<Stri
     Some(String::from_utf16_lossy(wide))
 }
 
-unsafe fn probe_caps(path: &str) -> Option<HidpCaps> {
+unsafe fn probe_caps(path: &str) -> Option<(HidpCaps, String)> {
     let wide = wide0(path);
     let mut handle = CreateFileW(
         wide.as_ptr(),
@@ -217,10 +250,24 @@ unsafe fn probe_caps(path: &str) -> Option<HidpCaps> {
     }
     let mut caps = HidpCaps::default();
     let status = HidP_GetCaps(preparsed, &mut caps);
+    // Stable identity: the HID serial number, read while the probe
+    // handle is open. Empty on pads that do not expose one.
+    let mut serial_w = [0u16; 64];
+    let serial = if HidD_GetSerialNumberString(
+        handle,
+        serial_w.as_mut_ptr() as *mut c_void,
+        (serial_w.len() as u32) * 2,
+    ) != 0
+    {
+        let len = serial_w.iter().position(|&c| c == 0).unwrap_or(serial_w.len());
+        String::from_utf16_lossy(&serial_w[..len])
+    } else {
+        String::new()
+    };
     HidD_FreePreparsedData(preparsed);
     CloseHandle(handle);
     if status == HIDP_STATUS_SUCCESS {
-        Some(caps)
+        Some((caps, serial))
     } else {
         None
     }
@@ -355,5 +402,19 @@ mod tests {
         assert!(lower_matches("vid_054c&pid_0ce6"));
         assert!(!lower_matches("vid_054c&pid_09cc"));
         assert!(!lower_matches("vid_054c&pid_05c4"));
+    }
+
+    /// Stable identities: the HID serial wins when present, otherwise
+    /// the transport-stable instance segment of the path (BT MAC / USB
+    /// port), sanitized to config-safe characters.
+    #[test]
+    fn identity_prefers_serial_then_path_instance() {
+        assert_eq!(pad_identity("anything", "AB12-CD34"), "AB12-CD34");
+        let usb = r"\\?\hid#vid_054c&pid_0ce6&mi_03#8&1abcb8b5&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        assert_eq!(pad_identity(usb, ""), "8&1abcb8b5&0&0000");
+        let bt = r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0ce6#7&2d5b6a8b&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        assert_eq!(pad_identity(bt, ""), "7&2d5b6a8b&0&0000");
+        // Config-hostile characters are dropped, not escaped.
+        assert_eq!(pad_identity("x", "a\"b\nc"), "abc");
     }
 }
