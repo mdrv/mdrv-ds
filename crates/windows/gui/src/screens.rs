@@ -1,0 +1,1790 @@
+//! The screens: one per tab of the strip, each built for the page it
+//! shows, paged with L2 / R2 and never scrolled. A screen lists its bands
+//! (the places the ring stops) as it is built and hands them to the
+//! navigation. It is built again when what it lists changed (the pads,
+//! the chords, a knob of the config file); a value it shows reads a
+//! signal, so that alone never builds it again.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use nsh_core::prelude::*;
+
+use crate::nav::{CellSpec, Sheet, Tab};
+use crate::sheets;
+use crate::ui::Ui;
+use crate::widgets::{
+    Bands, Ctx, ERROR, OK, action, banner, colored, cycle, item, keycap, label, meter, stepper,
+    themed, tile, title_button, toggle, unavailable,
+};
+use crate::{CHORD_BUTTONS, Cmd, PadSnapshot, Status, restart_daemon, toast_set_and_reload};
+use nsh_base::theme;
+
+/// What a screen holds, for the help panel.
+pub fn tab_help(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Now => "Now: the state of the pads and the knobs changed mid-game.",
+        Tab::Audio => "Audio: what the pad plays, and where its headset sound goes.",
+        Tab::Chords => "Chords: what PS + a button does while a game has the pad.",
+        Tab::Input => "Input: the touchpad as a mouse, and what the PS button does.",
+        Tab::Pads => "Pads: who is player 1, and each pad's light, name and link.",
+        Tab::System => "System: the daemon, the config file, the log and the theme.",
+    }
+}
+
+/// Where the log's Save writes.
+pub(crate) fn log_dump_path() -> Option<PathBuf> {
+    std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(|d| PathBuf::from(d).join("mdrv-ds").join("gui-log.txt"))
+}
+
+/// The whole dashboard: the title row, the strip, the screen (and the
+/// panel over it), the footer.
+pub fn dashboard(ui: Ui) -> impl IntoElement {
+    view()
+        .flex_1()
+        .flex_col()
+        .bg(themed(|t| t.background))
+        .text_color(themed(|t| t.foreground))
+        .child(header(&ui))
+        .child(strip(&ui))
+        .child(body(&ui))
+        .child(footer(&ui))
+}
+
+/// The title row is the window's drag region (so the window has no
+/// system frame); its buttons are the window's controls.
+fn header(ui: &Ui) -> View {
+    let connected = ui.connected.clone();
+    view()
+        .flex_row()
+        .items_center()
+        .flex_shrink(0.0)
+        .h(px(44.0))
+        .pl(px(14.0))
+        .pr(px(8.0))
+        .gap(px(10.0))
+        .window_drag(true)
+        .child(label("mdrv-ds", 15.0, false))
+        .child(
+            view()
+                .flex_none()
+                .w(px(8.0))
+                .h(px(8.0))
+                .rounded_full()
+                .bg(move || if connected.get() { OK } else { ERROR }),
+        )
+        .child(label(
+            move || {
+                if connected.get() {
+                    SharedString::from("daemon")
+                } else {
+                    SharedString::from("daemon not running")
+                }
+            },
+            12.0,
+            true,
+        ))
+        .child(view().flex_1().min_w(px(0.0)).h_full())
+        .child(title_button("\u{2014}", {
+            let ui = ui.clone();
+            move || ui.minimize()
+        }))
+        .child(title_button("\u{2715}", {
+            let ui = ui.clone();
+            move || ui.hide()
+        }))
+}
+
+/// The strip: L1 at its left end, the tabs, R1 at its right end. The
+/// tabs take a press of the pointer; the pad never stops on them.
+fn strip(ui: &Ui) -> View {
+    let mut tabs = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(2.0));
+    for tab in Tab::ALL {
+        tabs = tabs.child(tab_chip(tab, ui));
+    }
+    view()
+        .flex_row()
+        .items_center()
+        .flex_shrink(0.0)
+        .h(px(40.0))
+        .px(px(10.0))
+        .gap(px(8.0))
+        .child(keycap("L1"))
+        .child(tabs)
+        .child(keycap("R1"))
+}
+
+fn tab_chip(tab: Tab, ui: &Ui) -> View {
+    let on = {
+        let ui = ui.clone();
+        move || ui.nav.tab().get() == tab
+    };
+    view()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .h(px(26.0))
+        .px(px(12.0))
+        .rounded(px(8.0))
+        .bg({
+            let on = on.clone();
+            move || {
+                if on() {
+                    theme().primary
+                } else {
+                    AdaptiveColor::TRANSPARENT
+                }
+            }
+        })
+        .hover(|s| s.bg(crate::hover_bg()))
+        .cursor(Cursor::Pointer)
+        .on_press({
+            let ui = ui.clone();
+            move || ui.nav.go_tab(tab)
+        })
+        .focusable(false)
+        .child(colored(tab.label(), 13.0, {
+            let on = on.clone();
+            move || {
+                if on() {
+                    theme().primary_foreground
+                } else {
+                    theme().foreground
+                }
+            }
+        }))
+}
+
+/// The screen of the moment, and the panel over it while one is open.
+fn body(ui: &Ui) -> View {
+    let open = {
+        let ui = ui.clone();
+        move || ui.nav.sheet().get().is_some()
+    };
+    view()
+        .relative()
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full()
+        .child(screen(ui.clone()))
+        .child(when(open, {
+            let ui = ui.clone();
+            move || sheets::overlay(ui.clone())
+        }))
+}
+
+/// The footer lists the keys of the moment; at its right, who is P1.
+fn footer(ui: &Ui) -> View {
+    let keys = {
+        let ui = ui.clone();
+        move || {
+            // Read here, so the row is made again when they change.
+            let _ = ui.nav.sheet().get();
+            let _ = ui.nav.sheet_page().get();
+            let _ = ui.nav.path().get();
+            let _ = ui.nav.detail().get();
+            let mut row = view()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .overflow_hidden();
+            for (key, does) in hints(&ui) {
+                row = row.child(keycap(key)).child(label(does, 12.0, false));
+            }
+            row
+        }
+    };
+    let status = ui.status.clone();
+    view()
+        .flex_row()
+        .items_center()
+        .flex_shrink(0.0)
+        .h(px(36.0))
+        .px(px(12.0))
+        .gap(px(10.0))
+        .border_t_1()
+        .border_color(crate::card_border())
+        .child(dynamic(keys))
+        .child(view().flex_1().min_w(px(0.0)))
+        .child(label(
+            move || SharedString::from(p1_line(&status.get())),
+            12.0,
+            true,
+        ))
+}
+
+/// The keys of the moment and what they do.
+fn hints(ui: &Ui) -> Vec<(&'static str, &'static str)> {
+    let mut v = Vec::new();
+    let pages = ui.nav.pages();
+    if let Some(kind) = ui.nav.sheet().get() {
+        if kind == Sheet::Value {
+            v.push(("\u{23ce}", "Save"));
+            v.push(("\u{25cb}", "Cancel"));
+            return v;
+        }
+        v.push(("\u{2191}\u{2193}\u{2190}\u{2192}", "Move"));
+        v.push(("\u{2715}", "Choose"));
+        if pages > 1 {
+            v.push(("L2 R2", "Page"));
+        }
+        v.push(("\u{25cb}", "Close"));
+        return v;
+    }
+    let cell = ui.nav.cell();
+    if cell.as_ref().is_some_and(|c| c.adjust.is_some()) {
+        v.push(("\u{2190}\u{2192}", "Adjust"));
+        if pages <= 1 {
+            v.push(("L2 R2", "\u{00b1}5"));
+        }
+    } else {
+        v.push(("\u{2191}\u{2193}\u{2190}\u{2192}", "Move"));
+        if cell.as_ref().is_some_and(|c| c.confirm.is_some()) {
+            v.push(("\u{2715}", "Select"));
+        }
+    }
+    if pages > 1 {
+        v.push(("L2 R2", "Page"));
+    }
+    v.push((
+        "\u{25cb}",
+        if ui.nav.detail().get().is_some() {
+            "Back"
+        } else {
+            "Hide"
+        },
+    ));
+    v.push(("\u{25b3}", "Help"));
+    v.push(("\u{2261}", "Menu"));
+    v
+}
+
+/// The screen of the moment, made again when the tab, the page, the
+/// detail or one of the lists it is built from changes.
+fn screen(ui: Ui) -> AnyElement {
+    dynamic(move || {
+        let ui = ui.clone();
+        let tab = ui.nav.tab().get();
+        let page = ui.nav.page().get();
+        let detail = ui.nav.detail().get();
+        let _ = ui.pads_sig.get();
+        let _ = ui.knobs.get();
+        let _ = ui.pad_cmds.get();
+        match tab {
+            Tab::Now => now(&ui, page).into_element(),
+            Tab::Audio => audio(&ui, page).into_element(),
+            Tab::Chords => chords(&ui, page).into_element(),
+            Tab::Input => input(&ui, page).into_element(),
+            Tab::Pads => pads(&ui, page, detail.as_deref()).into_element(),
+            Tab::System => system(&ui, page).into_element(),
+        }
+    })
+}
+
+/// The column a screen is: every screen fits it at the smallest window.
+fn column() -> View {
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full()
+        .flex_col()
+        .gap(px(6.0))
+        .px(px(14.0))
+        .py(px(8.0))
+        .overflow_hidden()
+}
+
+/// A row of read-only tiles (the ring never stops on them).
+fn tiles(children: Vec<View>) -> View {
+    let mut row = view().flex_row().flex_shrink(0.0).gap(px(8.0));
+    for c in children {
+        row = row.child(c);
+    }
+    row
+}
+
+fn model_title(model: &str) -> &'static str {
+    match model {
+        "dualsense" => "DualSense",
+        "dualshock4" => "DualShock 4",
+        _ => "Pad",
+    }
+}
+
+fn transport_title(transport: &str) -> &'static str {
+    match transport {
+        "usb" => "USB",
+        "bt" => "Bluetooth",
+        _ => "",
+    }
+}
+
+/// A battery's state from its charge alone.
+fn charge(pct: u8) -> &'static str {
+    match pct {
+        40.. => "ok",
+        15.. => "warn",
+        _ => "error",
+    }
+}
+
+/// Who is P1, for the footer.
+fn p1_line(s: &Status) -> String {
+    if !s.pad {
+        return "No pad".to_owned();
+    }
+    let model = if s.model.is_empty() {
+        "Pad"
+    } else {
+        model_title(&s.model)
+    };
+    match transport_title(&s.transport) {
+        "" => format!("P1  {model}"),
+        t => format!("P1  {model}  {t}"),
+    }
+}
+
+/// A row that steps a whole number the config file holds.
+#[allow(clippy::too_many_arguments)]
+fn count(
+    ui: &Ui,
+    b: &mut Bands,
+    band: usize,
+    text: &'static str,
+    help: &str,
+    get: fn(&crate::ui::Knobs) -> u64,
+    unit: &'static str,
+    range: (u64, u64),
+    step: u64,
+    write: fn(&Ui, u64),
+) -> View {
+    let k = ui.knobs.clone();
+    let value = {
+        let k = k.clone();
+        move || SharedString::from(format!("{}{unit}", get(&k.get())))
+    };
+    let ui_step = ui.clone();
+    stepper(ui, b, band, text, help.to_owned(), value, move |d: i32| {
+        let now = get(&k.get());
+        let next = (now as i64 + step as i64 * d as i64).clamp(range.0 as i64, range.1 as i64);
+        if next != now as i64 {
+            write(&ui_step, next as u64);
+        }
+    })
+}
+
+/// A row that steps an amount with two decimals the config file holds.
+#[allow(clippy::too_many_arguments)]
+fn amount(
+    ui: &Ui,
+    b: &mut Bands,
+    band: usize,
+    text: &'static str,
+    help: &str,
+    get: fn(&crate::ui::Knobs) -> f64,
+    range: (f64, f64),
+    step: f64,
+    write: fn(&Ui, String),
+) -> View {
+    let k = ui.knobs.clone();
+    let value = {
+        let k = k.clone();
+        move || SharedString::from(format!("{:.2}", get(&k.get())))
+    };
+    let ui_step = ui.clone();
+    stepper(ui, b, band, text, help.to_owned(), value, move |d: i32| {
+        let now = get(&k.get());
+        let next = (now + step * d as f64).clamp(range.0, range.1);
+        if (next - now).abs() > 1e-9 {
+            write(&ui_step, format!("{next:.2}"));
+        }
+    })
+}
+
+// -------------------------------------------------------------- Now
+fn now(ui: &Ui, page: usize) -> View {
+    let mut b = Bands::new(page);
+    let s = ui.status.clone();
+    let c = ui.connected.clone();
+    let pad = {
+        let s = s.clone();
+        move || {
+            let s = s.get();
+            if !s.pad {
+                return SharedString::from("No pad");
+            }
+            SharedString::from(match transport_title(&s.transport) {
+                "" => model_title(&s.model).to_owned(),
+                t => format!("{} {t}", model_title(&s.model)),
+            })
+        }
+    };
+    let pad_state = {
+        let s = s.clone();
+        move || {
+            if s.get().pad { "ok" } else { "" }
+        }
+    };
+    let battery = {
+        let s = s.clone();
+        move || SharedString::from(crate::battery_label(&s.get()))
+    };
+    let battery_state = {
+        let s = s.clone();
+        move || {
+            let s = s.get();
+            if s.pad {
+                charge(s.battery.unwrap_or(0))
+            } else {
+                ""
+            }
+        }
+    };
+    let daemon = {
+        let c = c.clone();
+        move || {
+            if c.get() {
+                SharedString::from("Connected")
+            } else {
+                SharedString::from("Not running")
+            }
+        }
+    };
+    let daemon_state = {
+        let c = c.clone();
+        move || {
+            if c.get() { "ok" } else { "error" }
+        }
+    };
+    let config = {
+        let s = s.clone();
+        move || {
+            if s.get().config_valid {
+                SharedString::from("Valid")
+            } else {
+                SharedString::from("Has an error")
+            }
+        }
+    };
+    let config_state = {
+        let s = s.clone();
+        move || {
+            if s.get().config_valid { "ok" } else { "error" }
+        }
+    };
+    let top = tiles(vec![
+        tile("Pad", pad, pad_state),
+        tile("Battery", battery, battery_state),
+        tile("Daemon", daemon, daemon_state),
+        tile("Config", config, config_state),
+    ]);
+
+    let band = b.band();
+    let mouse = cycle(
+        ui,
+        &mut b,
+        band,
+        "Mouse mode",
+        "How the touchpad moves the pointer while mouse mode is on (PS + R3): \
+         following the finger, or mapped onto the desktop.",
+        &["Relative", "Absolute"],
+        {
+            let k = ui.knobs.clone();
+            move || usize::from(k.get().touch_mode == "absolute")
+        },
+        {
+            let ui = ui.clone();
+            move |at: usize| {
+                ui.edit(
+                    "daemon",
+                    "touch_mode",
+                    if at == 1 { "'absolute'" } else { "'relative'" },
+                )
+            }
+        },
+    );
+    let band = b.band();
+    let haptics = toggle(
+        ui,
+        &mut b,
+        band,
+        "Haptics",
+        "The pad's rumble while a game runs. It starts when the audio link \
+         to the pad is made again.",
+        {
+            let k = ui.knobs.clone();
+            move || k.get().bt_haptics
+        },
+        {
+            let ui = ui.clone();
+            let k = ui.knobs.clone();
+            move || {
+                ui.edit(
+                    "bt",
+                    "haptics",
+                    if k.get().bt_haptics { "false" } else { "true" },
+                )
+            }
+        },
+    );
+    let band = b.band();
+    let gain = amount(
+        ui,
+        &mut b,
+        band,
+        "Haptic gain",
+        "How hard the haptics hit: 0 to 3 times.",
+        |k| k.bt_gain,
+        (0.0, 3.0),
+        0.05,
+        |ui, v| ui.edit("bt", "haptic_gain", &v),
+    );
+    let band = b.band();
+    let headset = count(
+        ui,
+        &mut b,
+        band,
+        "Headset volume",
+        "The pad's headset loudness, 0 to 100. The game's own volume \
+         control stacks on top.",
+        |k| k.bt_volume,
+        "%",
+        (0, 100),
+        1,
+        |ui, v| ui.edit("bt", "volume", &v.to_string()),
+    );
+    let band = b.band();
+    let usb = count(
+        ui,
+        &mut b,
+        band,
+        "USB volume cap",
+        "The most the pad's speaker and headset amp gives over USB. \
+         Below the cap it follows the system volume.",
+        |k| k.usb_volume,
+        "%",
+        (0, 100),
+        1,
+        |ui, v| ui.edit("usb", "volume", &v.to_string()),
+    );
+    ui.nav.set_screen_bands(page, b.take(), 1);
+    column()
+        .child(top)
+        .child(mouse)
+        .child(haptics)
+        .child(gain)
+        .child(headset)
+        .child(usb)
+}
+
+// ------------------------------------------------------------ Audio
+const ROUTES: [&str; 3] = ["Auto", "Jack", "Speaker"];
+const ROUTE_VALUES: [&str; 3] = ["auto", "jack", "speaker"];
+const CURVES: [&str; 2] = ["Perceptual", "Linear"];
+const CURVE_VALUES: [&str; 2] = ["perceptual", "linear"];
+
+fn route_at(value: &str) -> usize {
+    ROUTE_VALUES.iter().position(|v| *v == value).unwrap_or(0)
+}
+
+fn curve_at(value: &str) -> usize {
+    CURVE_VALUES.iter().position(|v| *v == value).unwrap_or(0)
+}
+
+fn audio(ui: &Ui, page: usize) -> View {
+    let mut b = Bands::new(page);
+    let route = {
+        let k = ui.knobs.clone();
+        move || {
+            SharedString::from(match k.get().usb_route.as_str() {
+                "jack" => "Jack".to_owned(),
+                "speaker" => "Speaker".to_owned(),
+                _ => "Auto".to_owned(),
+            })
+        }
+    };
+    let route_state = {
+        let k = ui.knobs.clone();
+        move || match k.get().usb_route.as_str() {
+            "jack" | "speaker" => "ok",
+            _ => "",
+        }
+    };
+    let bt = {
+        let k = ui.knobs.clone();
+        move || SharedString::from(format!("{}%", k.get().bt_volume))
+    };
+    let usb = {
+        let k = ui.knobs.clone();
+        move || SharedString::from(format!("{}%", k.get().usb_volume))
+    };
+    let top = tiles(vec![
+        tile("Headset route", route, route_state),
+        tile("Headset volume", bt, || ""),
+        tile("USB cap", usb, || ""),
+    ]);
+    let mut col = column().child(top);
+    match page {
+        1 => {
+            let band = b.band();
+            col = col.child(toggle(
+                ui,
+                &mut b,
+                band,
+                "Pad audio over Bluetooth",
+                "The pad's own speaker and headset over its Bluetooth \
+                 link. The daemon restarts for it.",
+                {
+                    let k = ui.knobs.clone();
+                    move || k.get().bt_audio
+                },
+                {
+                    let ui = ui.clone();
+                    let k = ui.knobs.clone();
+                    move || {
+                        ui.edit(
+                            "bt",
+                            "audio",
+                            if k.get().bt_audio { "false" } else { "true" },
+                        )
+                    }
+                },
+            ));
+            let band = b.band();
+            col = col.child(toggle(
+                ui,
+                &mut b,
+                band,
+                "Send PC audio to the pad",
+                "What the PC plays leaves by the pad too. The daemon \
+                 restarts for it.",
+                {
+                    let k = ui.knobs.clone();
+                    move || k.get().bt_forward
+                },
+                {
+                    let ui = ui.clone();
+                    let k = ui.knobs.clone();
+                    move || {
+                        ui.edit(
+                            "bt",
+                            "forward",
+                            if k.get().bt_forward { "false" } else { "true" },
+                        )
+                    }
+                },
+            ));
+            let band = b.band();
+            col = col.child(toggle(
+                ui,
+                &mut b,
+                band,
+                "No microphone",
+                "The pad's headset mic stays off. The daemon restarts for it.",
+                {
+                    let k = ui.knobs.clone();
+                    move || k.get().bt_no_mic
+                },
+                {
+                    let ui = ui.clone();
+                    let k = ui.knobs.clone();
+                    move || {
+                        ui.edit(
+                            "bt",
+                            "no_mic",
+                            if k.get().bt_no_mic { "false" } else { "true" },
+                        )
+                    }
+                },
+            ));
+            ui.nav.set_screen_bands(page, b.take(), 2);
+            col.child(banner(
+                "Bitrate, buffers and the forward device are written in the \
+                 config file (Options, Open the config file).",
+                false,
+            ))
+        }
+        _ => {
+            let band = b.band();
+            col = col.child(cycle(
+                ui,
+                &mut b,
+                band,
+                "Headset route",
+                "Where the pad plays over USB: by its jack, always its \
+                 speaker, or decided by the jack. The daemon restarts for it.",
+                &ROUTES,
+                {
+                    let k = ui.knobs.clone();
+                    move || route_at(&k.get().usb_route)
+                },
+                {
+                    let ui = ui.clone();
+                    move |at: usize| ui.edit("usb", "route", &format!("'{}'", ROUTE_VALUES[at]))
+                },
+            ));
+            let band = b.band();
+            col = col.child(count(
+                ui,
+                &mut b,
+                band,
+                "USB volume cap",
+                "The most the pad's speaker and headset amp gives over \
+                 USB. Below the cap it follows the system volume.",
+                |k| k.usb_volume,
+                "%",
+                (0, 100),
+                1,
+                |ui, v| ui.edit("usb", "volume", &v.to_string()),
+            ));
+            let band = b.band();
+            col = col.child(cycle(
+                ui,
+                &mut b,
+                band,
+                "USB loudness curve",
+                "How the volume steps are spread: even to the ear, or a \
+                 straight line. The daemon restarts for it.",
+                &CURVES,
+                {
+                    let k = ui.knobs.clone();
+                    move || curve_at(&k.get().usb_curve)
+                },
+                {
+                    let ui = ui.clone();
+                    move |at: usize| ui.edit("usb", "curve", &format!("'{}'", CURVE_VALUES[at]))
+                },
+            ));
+            let band = b.band();
+            col = col.child(count(
+                ui,
+                &mut b,
+                band,
+                "Headset volume",
+                "The pad's headset loudness, 0 to 100. The game's own \
+                 volume control stacks on top.",
+                |k| k.bt_volume,
+                "%",
+                (0, 100),
+                1,
+                |ui, v| ui.edit("bt", "volume", &v.to_string()),
+            ));
+            let band = b.band();
+            col = col.child(toggle(
+                ui,
+                &mut b,
+                band,
+                "Haptics",
+                "The pad's rumble while a game runs. It starts when the \
+                 audio link to the pad is made again.",
+                {
+                    let k = ui.knobs.clone();
+                    move || k.get().bt_haptics
+                },
+                {
+                    let ui = ui.clone();
+                    let k = ui.knobs.clone();
+                    move || {
+                        ui.edit(
+                            "bt",
+                            "haptics",
+                            if k.get().bt_haptics { "false" } else { "true" },
+                        )
+                    }
+                },
+            ));
+            ui.nav.set_screen_bands(page, b.take(), 2);
+            col
+        }
+    }
+}
+
+// ------------------------------------------------------------ Chords
+/// The strip's button names as they are written on the pad.
+const BUTTON_LABELS: [&str; 13] = [
+    "Cross", "Circle", "Square", "Triangle", "L1", "R1", "L2", "R2", "L3", "R3", "Share",
+    "Options", "Touchpad",
+];
+
+/// Rows of buttons a chords page holds.
+const CHORDS_PER_PAGE: usize = 5;
+
+fn chords(ui: &Ui, page: usize) -> View {
+    let mut b = Bands::new(page);
+    let bound = ui.chords.clone();
+    let mut col = column();
+    if page == 0 {
+        let band = b.band();
+        col = col.child(count(
+            ui,
+            &mut b,
+            band,
+            "Trigger threshold",
+            "How far L2 or R2 must be pulled to count as held for a \
+             chord, in percent.",
+            |k| k.threshold as u64,
+            "%",
+            (1, 100),
+            1,
+            |ui, v| {
+                let msg = crate::threshold_set_and_reload(&v.to_string(), &ui.cmds);
+                ui.report(msg);
+                ui.refresh_knobs();
+            },
+        ));
+    }
+    let first = if page == 0 {
+        0
+    } else {
+        (page - 1) * CHORDS_PER_PAGE + CHORDS_PER_PAGE
+    };
+    let last = (first + CHORDS_PER_PAGE).min(CHORD_BUTTONS.len());
+    for i in first..last {
+        let band = b.band();
+        let button = CHORD_BUTTONS[i];
+        let what = bound
+            .get()
+            .iter()
+            .find(|(b, _)| b == button)
+            .map(|(_, a)| a.clone())
+            .unwrap_or_default();
+        let sub = if what.is_empty() {
+            SharedString::from("Nothing")
+        } else {
+            SharedString::from(pretty_action(&what))
+        };
+        let text: SharedString = format!("PS + {}", BUTTON_LABELS[i]).into();
+        let help = format!("What PS + {} does in a game.", BUTTON_LABELS[i]);
+        col = col.child(item(ui, &mut b, band, text, sub, help, 40.0, Vec::new(), {
+            let ui = ui.clone();
+            move || sheets::pick_action(&ui, button)
+        }));
+    }
+    ui.nav.set_screen_bands(page, b.take(), 3);
+    col
+}
+
+/// A chord's action as a person reads it: a built-in by what it does, a
+/// keys combo by its keys, a shell command by its command.
+fn pretty_action(spec: &str) -> String {
+    let (base, repeat) = match spec.split_once('@') {
+        Some((b, r))
+            if r.split_once('/')
+                .is_some_and(|(d, e)| d.parse::<u32>().is_ok() && e.parse::<u32>().is_ok()) =>
+        {
+            (b, true)
+        }
+        _ => (spec, false),
+    };
+    let mut text = if let Some(cmd) = base.strip_prefix("shell:") {
+        format!("Run: {cmd}")
+    } else if let Some(keys) = base.strip_prefix("keys:") {
+        let parts: Vec<String> = keys.split('+').map(key_name).collect();
+        format!("Keys: {}", parts.join(" + "))
+    } else {
+        match base {
+            "mdrv:dashboard" | "mdrv:toggle-gui" => "Show or hide this window",
+            "mdrv:shot" | "mdrv:screenshot" | "mdrv:capture" => "Take a screenshot",
+            "mdrv:snip" => "Screenshot of a region",
+            "mdrv:shot-full" | "mdrv:printscreen" => "Screenshot of the whole screen",
+            "mdrv:clip-save" | "mdrv:clip" => "Save the last clip",
+            "mdrv:rec" | "mdrv:record" => "Start or stop recording",
+            "mdrv:gamebar" => "Open the Xbox Game Bar",
+            "mdrv:mouse-toggle" | "mouse:toggle" => "Touchpad as a mouse",
+            "mdrv:vol-up" => "System volume up",
+            "mdrv:vol-down" => "System volume down",
+            "mdrv:mute" => "Mute the system volume",
+            "mdrv:play" | "mdrv:play-pause" => "Play or pause",
+            "mdrv:next" => "Next track",
+            "mdrv:prev" => "Previous track",
+            "mdrv:desktop" => "Show the desktop",
+            "mdrv:task-view" => "Task view",
+            "mdrv:vd-left" => "The desktop to the left",
+            "mdrv:vd-right" => "The desktop to the right",
+            "mdrv:dantetl-overlay" | "mdrv:dtl-overlay" => "Dante overlay",
+            "mdrv:dantetl-capture" | "mdrv:dtl-capture" => "Dante capture",
+            "mdrv:launcher" => "Open the launcher",
+            "mdrv:pin" | "mdrv:always-on-top" => "Keep the game window on top",
+            other => other,
+        }
+        .to_owned()
+    };
+    if repeat {
+        text.push_str(" (repeats while held)");
+    }
+    text
+}
+
+/// One key of a `keys:` combo as it is written on a keyboard.
+fn key_name(key: &str) -> String {
+    let k = key.trim();
+    let mut chars = k.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        return c.to_ascii_uppercase().to_string();
+    }
+    match k.to_ascii_lowercase().as_str() {
+        "win" | "lwin" | "rwin" | "meta" => "Win".to_owned(),
+        "ctrl" | "control" => "Ctrl".to_owned(),
+        "shift" => "Shift".to_owned(),
+        "alt" | "menu" => "Alt".to_owned(),
+        "enter" | "return" => "Enter".to_owned(),
+        "esc" | "escape" => "Esc".to_owned(),
+        "space" => "Space".to_owned(),
+        "tab" => "Tab".to_owned(),
+        "back" | "backspace" => "Backspace".to_owned(),
+        "del" | "delete" => "Delete".to_owned(),
+        "ins" | "insert" => "Insert".to_owned(),
+        "home" => "Home".to_owned(),
+        "end" => "End".to_owned(),
+        "pgup" => "PgUp".to_owned(),
+        "pgdn" | "pgdown" => "PgDn".to_owned(),
+        "left" => "\u{2190}".to_owned(),
+        "right" => "\u{2192}".to_owned(),
+        "up" => "\u{2191}".to_owned(),
+        "down" => "\u{2193}".to_owned(),
+        "prtsc" | "printscreen" | "snapshot" => "PrtSc".to_owned(),
+        "volup" => "Volume up".to_owned(),
+        "voldown" => "Volume down".to_owned(),
+        "mute" => "Mute".to_owned(),
+        "play" | "playpause" => "Play".to_owned(),
+        "next" => "Next".to_owned(),
+        "prev" => "Prev".to_owned(),
+        "stop" => "Stop".to_owned(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
+// ------------------------------------------------------------- Input
+const PS_MODES: [&str; 2] = ["Pass", "Swallow"];
+
+fn input(ui: &Ui, page: usize) -> View {
+    let mut b = Bands::new(page);
+    let mut col = column();
+    if page == 0 {
+        let band = b.band();
+        col = col.child(cycle(
+            ui,
+            &mut b,
+            band,
+            "Mouse mode",
+            "How the touchpad moves the pointer while mouse mode is on \
+             (PS + R3): following the finger, or mapped onto the desktop.",
+            &["Relative", "Absolute"],
+            {
+                let k = ui.knobs.clone();
+                move || usize::from(k.get().touch_mode == "absolute")
+            },
+            {
+                let ui = ui.clone();
+                move |at: usize| {
+                    ui.edit(
+                        "daemon",
+                        "touch_mode",
+                        if at == 1 { "'absolute'" } else { "'relative'" },
+                    )
+                }
+            },
+        ));
+        let band = b.band();
+        col = col.child(amount(
+            ui,
+            &mut b,
+            band,
+            "Touch sensitivity",
+            "How far the pointer follows the touchpad in relative mode.",
+            |k| k.touch_sens,
+            (0.5, 3.0),
+            0.1,
+            |ui, v| ui.edit("daemon", "touch_sens", &v),
+        ));
+        let band = b.band();
+        col = col.child(count(
+            ui,
+            &mut b,
+            band,
+            "Tap window",
+            "How long a touch counts as a tap (a click), in milliseconds.",
+            |k| k.tap_ms,
+            " ms",
+            (100, 400),
+            10,
+            |ui, v| ui.edit("daemon", "tap_ms", &v.to_string()),
+        ));
+        let band = b.band();
+        col = col.child(count(
+            ui,
+            &mut b,
+            band,
+            "Long press",
+            "How long a touch counts as a long press (a right click), in \
+             milliseconds.",
+            |k| k.long_ms,
+            " ms",
+            (300, 900),
+            25,
+            |ui, v| ui.edit("daemon", "long_ms", &v.to_string()),
+        ));
+        let band = b.band();
+        col = col.child(count(
+            ui,
+            &mut b,
+            band,
+            "Pointer margin",
+            "How far from a screen edge the pointer stops in absolute \
+             mode, in pixels. The daemon restarts for it.",
+            |k| k.margin,
+            " px",
+            (0, 80),
+            2,
+            |ui, v| ui.edit("daemon", "margin", &v.to_string()),
+        ));
+        ui.nav.set_screen_bands(page, b.take(), 2);
+        col
+    } else {
+        let band = b.band();
+        col = col.child(toggle(
+            ui,
+            &mut b,
+            band,
+            "Keep the game in front",
+            "While a game window is pinned (mdrv:pin), other windows do \
+             not steal the focus from it.",
+            {
+                let k = ui.knobs.clone();
+                move || k.get().focus_guard
+            },
+            {
+                let ui = ui.clone();
+                let k = ui.knobs.clone();
+                move || {
+                    ui.edit(
+                        "daemon",
+                        "focus_guard",
+                        if k.get().focus_guard { "false" } else { "true" },
+                    )
+                }
+            },
+        ));
+        let band = b.band();
+        col = col.child(cycle(
+            ui,
+            &mut b,
+            band,
+            "PS button",
+            "The PS button alone reaches Windows (pass), or only the \
+             chords (swallow). It applies the next time a game loads the shim.",
+            &PS_MODES,
+            {
+                let k = ui.knobs.clone();
+                move || usize::from(k.get().ps_mode == "swallow")
+            },
+            {
+                let ui = ui.clone();
+                move |at: usize| {
+                    let mode = PS_MODES[at].to_lowercase();
+                    ui.edit("ps", "mode", &format!("'{mode}'"))
+                }
+            },
+        ));
+        let band = b.band();
+        let _ = band;
+        ui.nav.set_screen_bands(page, b.take(), 2);
+        col.child(banner(
+            "Stick dead zones and calibration are written in the config \
+             file (Options, Open the config file).",
+            false,
+        ))
+    }
+}
+
+// -------------------------------------------------------------- Pads
+const LIGHTS: [&str; 6] = ["Auto", "Blue", "Red", "Green", "Pink", "Off"];
+const LIGHT_VALUES: [&str; 6] = ["", "blue", "red", "green", "pink", "off"];
+const NAMES: [&str; 5] = ["None", "Player 1", "Player 2", "Player 3", "Player 4"];
+const NAME_VALUES: [&str; 5] = ["", "Player 1", "Player 2", "Player 3", "Player 4"];
+
+/// Sends a pad command to the daemon (`docs/pads-panel-plan.md`).
+fn pad_cmd(ui: &Ui, verb: &'static str, pad: &str, value: &str) {
+    ui.cmds.lock().unwrap().push_back(Cmd::Pad {
+        verb,
+        pad: pad.to_owned(),
+        value: value.to_owned(),
+    });
+}
+
+/// What the pad's snapshot says of it now (its light, its name).
+fn pad_field(ui: &Ui, id: &str, read: fn(&PadSnapshot) -> &str) -> String {
+    ui.status
+        .get()
+        .pads
+        .iter()
+        .find(|p| p.identity == id)
+        .map(read)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn pad_line(pad: &PadSnapshot) -> String {
+    let mut line = transport_title(&pad.transport).to_owned();
+    let battery = crate::pad_battery_label(pad);
+    if !battery.is_empty() {
+        if !line.is_empty() {
+            line.push_str("  ");
+        }
+        line.push_str(&battery);
+    }
+    if !line.is_empty() {
+        line.push_str("  ");
+    }
+    line.push_str(&pad.identity);
+    line
+}
+
+/// The list of pads, or the detail of one (its `identity`).
+fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
+    let mut b = Bands::new(page);
+    let Some(id) = detail else {
+        let pads = ui.pads();
+        if pads.is_empty() {
+            ui.nav.set_screen_bands(page, b.take(), 1);
+            return column().child(banner(
+                "No pad is connected. Press PS on a pad to wake it.",
+                false,
+            ));
+        }
+        let shown = pads.len().min(4);
+        let mut col = column();
+        for pad in &pads[..shown] {
+            let band = b.band();
+            let title: SharedString = if pad.p1 {
+                format!("P1   {}", model_title(&pad.model)).into()
+            } else {
+                model_title(&pad.model).into()
+            };
+            let sub: SharedString = pad_line(pad).into();
+            let share = pad.battery.unwrap_or(0) as f32 / 100.0;
+            let state = charge(pad.battery.unwrap_or(0));
+            col = col.child(item(
+                ui,
+                &mut b,
+                band,
+                title,
+                sub,
+                "This pad: player 1, its light, its name, its link.",
+                56.0,
+                vec![meter(move || share, move || state).into_element()],
+                {
+                    let ui = ui.clone();
+                    let id = pad.identity.clone();
+                    move || ui.nav.open_detail(id.clone())
+                },
+            ));
+        }
+        ui.nav.set_screen_bands(page, b.take(), 1);
+        if pads.len() > shown {
+            col = col.child(banner(
+                format!("{} more pad(s) are connected.", pads.len() - shown),
+                false,
+            ));
+        }
+        return col;
+    };
+    let Some(pad) = ui.pads().into_iter().find(|p| p.identity == id) else {
+        ui.nav.set_screen_bands(page, b.take(), 1);
+        return column().child(banner(
+            "That pad is gone. Circle returns to the list.",
+            true,
+        ));
+    };
+    let who: SharedString = if pad.p1 {
+        format!("{}  P1", model_title(&pad.model)).into()
+    } else {
+        model_title(&pad.model).into()
+    };
+    let mut col = column().child(banner(format!("{}  {}", who, pad_line(&pad)), false));
+    // The daemon answers per-pad commands from the build that says so
+    // (`caps`); before it, the rows say what they will do.
+    let live = ui.pad_cmds.get();
+    let band = b.band();
+    if pad.p1 {
+        col = col.child(unavailable(
+            ui,
+            &mut b,
+            band,
+            "Player 1",
+            || SharedString::from("This pad is player 1."),
+            "This pad is player 1: it drives the pointer and lists first.",
+            "P1",
+        ));
+    } else {
+        col = col.child(action(
+            ui,
+            &mut b,
+            band,
+            "Player 1",
+            || SharedString::from("It drives the pointer and lists first."),
+            "Makes this pad player 1, without reconnecting it.",
+            "Make P1",
+            {
+                let ui = ui.clone();
+                let id = id.to_owned();
+                move || ui.edit("pads", "p1", &format!("'{id}'"))
+            },
+        ));
+    }
+    let band = b.band();
+    col = col.child(if live {
+        action(
+            ui,
+            &mut b,
+            band,
+            "Identify",
+            || SharedString::from("Blinks this pad's light."),
+            "Shows which pad this is: its light blinks.",
+            "Blink",
+            {
+                let ui = ui.clone();
+                let id = id.to_owned();
+                move || pad_cmd(&ui, "identify", &id, "")
+            },
+        )
+    } else {
+        waiting(
+            ui,
+            &mut b,
+            band,
+            "Identify",
+            "Blinks this pad's light",
+            "Shows which pad this is: its light blinks.",
+            "Blink",
+        )
+    });
+    let band = b.band();
+    col = col.child(if live {
+        cycle(
+            ui,
+            &mut b,
+            band,
+            "Light",
+            "This pad's lightbar color. Auto follows the player number.",
+            &LIGHTS,
+            {
+                let ui = ui.clone();
+                let id = id.to_owned();
+                move || {
+                    let color = pad_field(&ui, &id, |p| &p.color);
+                    LIGHT_VALUES.iter().position(|v| *v == color).unwrap_or(0)
+                }
+            },
+            {
+                let ui = ui.clone();
+                let id = id.to_owned();
+                move |at: usize| pad_cmd(&ui, "color", &id, LIGHT_VALUES[at])
+            },
+        )
+    } else {
+        waiting(
+            ui,
+            &mut b,
+            band,
+            "Light",
+            "This pad's lightbar color",
+            "This pad's lightbar color. Auto follows the player number.",
+            "Auto",
+        )
+    });
+    let band = b.band();
+    col = col.child(if live {
+        cycle(
+            ui,
+            &mut b,
+            band,
+            "Name",
+            "What this pad is called here, for the one who holds it.",
+            &NAMES,
+            {
+                let ui = ui.clone();
+                let id = id.to_owned();
+                move || {
+                    let name = pad_field(&ui, &id, |p| &p.name);
+                    NAME_VALUES.iter().position(|v| *v == name).unwrap_or(0)
+                }
+            },
+            {
+                let ui = ui.clone();
+                let id = id.to_owned();
+                move |at: usize| pad_cmd(&ui, "name", &id, NAME_VALUES[at])
+            },
+        )
+    } else {
+        waiting(
+            ui,
+            &mut b,
+            band,
+            "Name",
+            "What this pad is called here",
+            "What this pad is called here, for the one who holds it.",
+            "None",
+        )
+    });
+    let band = b.band();
+    col = col.child(if live {
+        action(
+            ui,
+            &mut b,
+            band,
+            "Test rumble",
+            || SharedString::from("A short rumble on this pad."),
+            "Checks that this pad shakes.",
+            "Rumble",
+            {
+                let ui = ui.clone();
+                let id = id.to_owned();
+                move || pad_cmd(&ui, "rumble", &id, "")
+            },
+        )
+    } else {
+        waiting(
+            ui,
+            &mut b,
+            band,
+            "Test rumble",
+            "A short rumble on this pad",
+            "Checks that this pad shakes.",
+            "Rumble",
+        )
+    });
+    let band = b.band();
+    col = col.child(if live {
+        action(
+            ui,
+            &mut b,
+            band,
+            "Disconnect",
+            || SharedString::from("Bluetooth: the pad turns off. USB: ignored until enabled."),
+            "Bluetooth: the pad turns off (PS wakes it). USB: the daemon ignores \
+             the pad until it is enabled again.",
+            "Disconnect",
+            {
+                let ui = ui.clone();
+                let pad = pad.clone();
+                let id = id.to_owned();
+                move || {
+                    let subject = pad_line(&pad);
+                    let run: Arc<dyn Fn()> = {
+                        let ui = ui.clone();
+                        let id = id.clone();
+                        Arc::new(move || {
+                            pad_cmd(&ui, "disconnect", &id, "");
+                            ui.nav.close();
+                        })
+                    };
+                    ui.nav.open_at(
+                        crate::nav::SheetData::Confirm {
+                            verb: "Disconnect",
+                            subject,
+                            note: "Bluetooth: the pad turns off (press PS to wake \
+                                   it). USB: the daemon ignores the pad until it is \
+                                   enabled again."
+                                .to_owned(),
+                            run,
+                        },
+                        0,
+                    );
+                }
+            },
+        )
+    } else {
+        waiting(
+            ui,
+            &mut b,
+            band,
+            "Disconnect",
+            "Bluetooth: the pad turns off. USB: ignored until enabled.",
+            "Bluetooth: the pad turns off (PS wakes it). USB: the daemon \
+             ignores the pad until it is enabled again.",
+            "Disconnect",
+        )
+    });
+    ui.nav.set_screen_bands(page, b.take(), 1);
+    col
+}
+
+/// A row for what the daemon does not answer yet: `what` says what it
+/// will do, and that it waits for the daemon's update.
+#[allow(clippy::too_many_arguments)]
+fn waiting(
+    ui: &Ui,
+    b: &mut Bands,
+    band: usize,
+    text: &'static str,
+    what: &'static str,
+    help: &str,
+    verb: &'static str,
+) -> View {
+    unavailable(
+        ui,
+        b,
+        band,
+        text,
+        move || SharedString::from(format!("{what}. Waits for a daemon update.")),
+        help.to_owned(),
+        verb,
+    )
+}
+
+// ------------------------------------------------------------ System
+const THEMES: [&str; 3] = ["System", "Light", "Dark"];
+const TOAST_POSITIONS: [&str; 6] = [
+    "Top left",
+    "Top center",
+    "Top right",
+    "Bottom left",
+    "Bottom center",
+    "Bottom right",
+];
+const TOAST_POSITION_VALUES: [&str; 6] = [
+    "top-left",
+    "top-center",
+    "top-right",
+    "bottom-left",
+    "bottom-center",
+    "bottom-right",
+];
+
+fn system(ui: &Ui, page: usize) -> View {
+    let mut b = Bands::new(page);
+    match page {
+        1 => log_page(ui, &mut b, page),
+        2 => toast_page(ui, &mut b, page),
+        _ => main_page(ui, &mut b, page),
+    }
+}
+
+fn main_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
+    let mut col = column();
+    let band = b.band();
+    col = col.child(action(
+        ui,
+        b,
+        band,
+        "Daemon",
+        {
+            let c = ui.connected.clone();
+            move || {
+                if c.get() {
+                    SharedString::from("Running. Restart it for the knobs that need it.")
+                } else {
+                    SharedString::from("Not running. Restart starts it.")
+                }
+            }
+        },
+        "Stops the daemon and starts it again. The pads reconnect by \
+         themselves.",
+        "Restart",
+        {
+            let cell = ui.cell.clone();
+            move || {
+                let cell = cell.clone();
+                std::thread::spawn(move || {
+                    let msg = match restart_daemon() {
+                        Ok(()) => "daemon: restarted (reconnecting...)".to_owned(),
+                        Err(e) => format!("daemon: restart FAILED: {e}"),
+                    };
+                    crate::ui::post_note(&cell, msg);
+                });
+            }
+        },
+    ));
+    let band = b.band();
+    col = col.child(action(
+        ui,
+        b,
+        band,
+        "Config file",
+        || SharedString::from("config.toml, with a comment per knob."),
+        "Opens config.toml in the app that edits it.",
+        "Open",
+        crate::open_config_file,
+    ));
+    let band = b.band();
+    col = col.child(action(
+        ui,
+        b,
+        band,
+        "Reload config",
+        {
+            let msg = ui.reload_msg.clone();
+            move || {
+                let m = msg.get();
+                if m.is_empty() {
+                    SharedString::from("Reads config.toml as it is now.")
+                } else {
+                    m.into()
+                }
+            }
+        },
+        "Makes the daemon read config.toml again.",
+        "Reload",
+        {
+            let ui = ui.clone();
+            move || ui.cmds.lock().unwrap().push_back(Cmd::Reload)
+        },
+    ));
+    let band = b.band();
+    col = col.child(action(
+        ui,
+        b,
+        band,
+        "Restore backup",
+        || SharedString::from("config.toml.bak: the file before its last edit."),
+        "Puts config.toml.bak back as config.toml.",
+        "Restore",
+        {
+            let ui = ui.clone();
+            move || {
+                let msg = crate::restore_config_backup(&ui.cmds);
+                ui.report(msg);
+                ui.refresh_knobs();
+                ui.refresh_chords();
+            }
+        },
+    ));
+    let band = b.band();
+    col = col.child(cycle(
+        ui,
+        b,
+        band,
+        "Theme",
+        "The dashboard's colors.",
+        &THEMES,
+        {
+            let t = ui.theme_mode.clone();
+            move || t.get() as usize
+        },
+        {
+            let ui = ui.clone();
+            move |at: usize| {
+                let mode = at as u8;
+                ui.theme_mode.set(mode);
+                set_color_scheme(match mode {
+                    1 => Appearance::Light,
+                    2 => Appearance::Dark,
+                    _ => Appearance::System,
+                });
+            }
+        },
+    ));
+    let notice = {
+        let ui = ui.clone();
+        move || !ui.notice.get().is_empty()
+    };
+    let notice_line = {
+        let ui = ui.clone();
+        move || banner(move || ui.notice.get(), false)
+    };
+    let reloaded = {
+        let ui = ui.clone();
+        move || !ui.reload_msg.get().is_empty()
+    };
+    let reloaded_line = {
+        let ui = ui.clone();
+        move || banner(move || ui.reload_msg.get(), false)
+    };
+    ui.nav.set_screen_bands(page, b.take(), 3);
+    col.child(when(notice, notice_line))
+        .child(when(reloaded, reloaded_line))
+}
+
+/// The log of the daemon, as it comes.
+fn log_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
+    let paused = signal(false);
+    let frozen = signal(String::new());
+    let logtail = ui.logtail.clone();
+    let shown = {
+        let paused = paused.clone();
+        let frozen = frozen.clone();
+        let logtail = logtail.clone();
+        move || {
+            let all = if paused.get() {
+                frozen.get()
+            } else {
+                logtail.get()
+            };
+            SharedString::from(last_lines(&all, 17))
+        }
+    };
+    let band = b.band();
+    let run: Arc<dyn Fn()> = {
+        let paused = paused.clone();
+        let frozen = frozen.clone();
+        let logtail = logtail.clone();
+        Arc::new(move || {
+            let next = !paused.get();
+            if next {
+                frozen.set(logtail.get());
+            }
+            paused.set(next);
+        })
+    };
+    let ctx = Ctx::new(
+        ui,
+        b,
+        band,
+        CellSpec::pressable(
+            "Freezes the view. Copy and Save use the live log.".to_owned(),
+            run,
+        ),
+    );
+    let pause = ctx.shell(true, 36.0).flex_1().justify_center().child(label(
+        {
+            let paused = paused.clone();
+            move || {
+                if paused.get() {
+                    SharedString::from("Resume")
+                } else {
+                    SharedString::from("Pause")
+                }
+            }
+        },
+        12.0,
+        false,
+    ));
+    let run: Arc<dyn Fn()> = {
+        let logtail = logtail.clone();
+        Arc::new(move || {
+            let _ = nsh_core::element::set_clipboard_text(logtail.get());
+        })
+    };
+    let ctx = Ctx::new(
+        ui,
+        b,
+        band,
+        CellSpec::pressable("Copies the whole log.".to_owned(), run),
+    );
+    let copy = ctx
+        .shell(true, 36.0)
+        .flex_1()
+        .justify_center()
+        .child(label("Copy", 12.0, false));
+    let run: Arc<dyn Fn()> = {
+        let logtail = logtail.clone();
+        let cell = ui.cell.clone();
+        Arc::new(move || {
+            let msg = match log_dump_path() {
+                Some(p) => match std::fs::write(&p, logtail.get()) {
+                    Ok(()) => format!("saved {}", p.display()),
+                    Err(e) => format!("save failed: {e}"),
+                },
+                None => "save: LOCALAPPDATA unknown".to_owned(),
+            };
+            crate::ui::post_note(&cell, msg);
+        })
+    };
+    let ctx = Ctx::new(
+        ui,
+        b,
+        band,
+        CellSpec::pressable("Writes the log to gui-log.txt.".to_owned(), run),
+    );
+    let save = ctx
+        .shell(true, 36.0)
+        .flex_1()
+        .justify_center()
+        .child(label("Save", 12.0, false));
+    ui.nav.set_screen_bands(page, b.take(), 3);
+    column()
+        .child(
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .overflow_hidden()
+                .child(
+                    text(shown)
+                        .text_size(px(11.0))
+                        .line_height(px(15.0))
+                        .text_color(themed(|t| t.muted_foreground)),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .flex_shrink(0.0)
+                .gap(px(8.0))
+                .child(pause)
+                .child(copy)
+                .child(save),
+        )
+}
+
+/// The last `n` lines of a log.
+fn last_lines(log: &str, n: usize) -> String {
+    let lines: Vec<&str> = log.lines().collect();
+    let start = lines.len().saturating_sub(n);
+    lines[start..].join("\n")
+}
+
+/// The screenshot toast, as the next PS + Share shows it.
+fn toast_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
+    let band = b.band();
+    let opacity = count(
+        ui,
+        b,
+        band,
+        "Shot toast opacity",
+        "How solid the screenshot toast is, 0 to 100 percent.",
+        |k| k.toast_opacity as u64,
+        "%",
+        (0, 100),
+        5,
+        |ui, v| {
+            let msg = toast_set_and_reload("toast_opacity", Some(&v.to_string()), &ui.cmds);
+            ui.report(msg);
+            ui.refresh_knobs();
+        },
+    );
+    let band = b.band();
+    let position = cycle(
+        ui,
+        b,
+        band,
+        "Shot toast position",
+        "Which corner or side of the screen the screenshot toast shows at.",
+        &TOAST_POSITIONS,
+        {
+            let k = ui.knobs.clone();
+            move || {
+                TOAST_POSITION_VALUES
+                    .iter()
+                    .position(|v| *v == k.get().toast_pos)
+                    .unwrap_or(0)
+            }
+        },
+        {
+            let ui = ui.clone();
+            move |at: usize| {
+                let msg =
+                    toast_set_and_reload("toast_pos", Some(TOAST_POSITION_VALUES[at]), &ui.cmds);
+                ui.report(msg);
+                ui.refresh_knobs();
+            }
+        },
+    );
+    ui.nav.set_screen_bands(page, b.take(), 3);
+    column().child(opacity).child(position).child(banner(
+        "The toast is the small window that confirms a screenshot \
+             (PS + Share). It shows from the next shot.",
+        false,
+    ))
+}
