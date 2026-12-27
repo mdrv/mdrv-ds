@@ -286,6 +286,7 @@ pub struct Settings {
     pub capture: CaptureCfg,
     pub launcher: LauncherCfg,
     pub pads: PadsCfg,
+    pub gui: GuiCfg,
 }
 
 /// The fullscreen game launcher ([launcher]). Summoned by a chord
@@ -350,6 +351,26 @@ impl Default for CaptureCfg {
             sound_file: String::new(),
             toast_opacity: 50,
             toast_pos: "top-left".into(),
+        }
+    }
+}
+
+/// Dashboard preferences ([gui]). The GUI reads these itself; the daemon
+/// only keeps them in the default config so they are documented.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct GuiCfg {
+    /// PlayStation-style confirm: Circle selects and Cross goes back.
+    /// On by default (the Asian layout); false is the Xbox layout
+    /// (Cross selects, Circle goes back). The keyboard never swaps:
+    /// Enter always confirms and Esc always goes back.
+    pub circle_confirm: bool,
+}
+
+impl Default for GuiCfg {
+    fn default() -> Self {
+        Self {
+            circle_confirm: true,
         }
     }
 }
@@ -485,6 +506,14 @@ sound = true
 sound_file = ''
 toast_opacity = 50
 toast_pos = 'top-left'
+
+[gui]
+# The dashboard's pad layout. 'circle_confirm = true' (default) is the
+# PlayStation / Asian layout: Circle (○) selects, Cross (✕) goes back.
+# false is the Xbox layout: Cross selects, Circle goes back. The keyboard
+# never swaps (Enter confirms, Esc goes back). Also a toggle on the
+# dashboard's System screen.
+circle_confirm = true
 
 [input]
 # Radial stick dead zone applied by the in-game shim (fractions of throw).

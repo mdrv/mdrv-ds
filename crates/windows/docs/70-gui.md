@@ -106,6 +106,11 @@ backup` always has the immediately-previous version to go back to.
 TOML literal forms: route = `'auto'` (quoted lowercase), `haptic_gain`
 needs a decimal point (`1.0`), bools `true`/`false`.
 
+`[gui] circle_confirm` (default `true`) selects the dashboard's pad layout:
+PlayStation / Asian (○ selects, ✕ goes back) when true, Xbox (✕ selects, ○
+goes back) when false. The footer glyphs and help text follow it; the keyboard
+never swaps (Enter confirms, Esc goes back). Also a toggle on the System tab.
+
 ## Log tab
 
 The log is a ring of the last 200 daemon lines. `Pause` freezes the view
