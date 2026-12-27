@@ -33,6 +33,10 @@ pub struct Status {
     pub pad: bool,
     /// "bt" | "usb" | "" (no pad)
     pub transport: String,
+    /// Model of the tracked pad: "dualsense" | "dualshock4" | "" (no
+    /// pad). Additive field: older GUIs ignore it (serde default).
+    #[serde(default)]
+    pub model: String,
     pub jack: bool,
     /// Effective BT route name: "auto" | "jack" | "speaker"
     pub route: String,
@@ -53,7 +57,7 @@ pub struct Status {
     /// Charge state string when `battery` is set ("charging", ...).
     #[serde(default)]
     pub charging: Option<String>,
-    /// Touchpad-as-mouse style: "relative" | "absolute" (restart-only).
+    /// Touchpad-as-mouse style: "relative" | "absolute" (applies live).
     #[serde(default)]
     pub touch_mode: String,
     /// Sequence number of the last Share-button screenshot (0 = none).
@@ -103,6 +107,7 @@ impl Default for Shared {
             status: Mutex::new(Status {
                 pad: false,
                 transport: String::new(),
+                model: String::new(),
                 jack: false,
                 route: String::new(),
                 bt_volume: 0,
@@ -155,7 +160,7 @@ static LOG_RING: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 /// Sample counter for the pad enumeration (every third status tick).
 static PAD_TICKS: AtomicUsize = AtomicUsize::new(0);
 /// Last pad sample `(present, transport)`.
-static PAD_CACHE: Mutex<Option<(bool, String)>> = Mutex::new(None);
+static PAD_CACHE: Mutex<Option<(bool, String, String)>> = Mutex::new(None);
 
 /// Appends one fully-formatted line (called from `logln`); keeps the
 /// newest [`LOG_CAP`] lines.
@@ -261,8 +266,12 @@ pub fn collect_status(cfg_path: &std::path::Path) -> Status {
             crate::config::Settings::load_or_default(cfg_path),
         ),
     };
-    let (pad, transport) = if PAD_TICKS.fetch_add(1, Ordering::Relaxed) % 3 == 0 {
-        let found = crate::pad::find_pads().into_iter().next();
+    let (pad, transport, model) = if PAD_TICKS.fetch_add(1, Ordering::Relaxed) % 3 == 0 {
+        // DualSense preferred: with both models connected, the tracked
+        // pad stays the one the daemon's audio and features serve.
+        let mut pads = crate::pad::find_pads();
+        pads.sort_by_key(|p| p.model != crate::pad::PadModel::DualSense);
+        let found = pads.into_iter().next();
         let t = found
             .as_ref()
             .map(|p| crate::bt::Transport::from_path(&p.path))
@@ -272,7 +281,12 @@ pub fn collect_status(cfg_path: &std::path::Path) -> Status {
             })
             .unwrap_or("")
             .to_owned();
-        let v = (found.is_some(), t);
+        let m = found
+            .as_ref()
+            .map(|p| p.model.name())
+            .unwrap_or("")
+            .to_owned();
+        let v = (found.is_some(), t, m);
         *PAD_CACHE.lock().unwrap() = Some(v.clone());
         v
     } else {
@@ -280,7 +294,7 @@ pub fn collect_status(cfg_path: &std::path::Path) -> Status {
             .lock()
             .unwrap()
             .clone()
-            .unwrap_or((false, String::new()))
+            .unwrap_or((false, String::new(), String::new()))
     };
     let (battery, charging) = if !pad {
         (None, None)
@@ -295,6 +309,7 @@ pub fn collect_status(cfg_path: &std::path::Path) -> Status {
     Status {
         pad,
         transport,
+        model,
         jack: crate::jack::jack_plugged(),
         route: route_name(s.bt.route).to_owned(),
         bt_volume: s.bt.volume,
@@ -338,11 +353,18 @@ pub fn seed_baseline(s: &crate::config::Settings) {
     *RUNNING_CFG.lock().unwrap() = Some(s.clone());
 }
 
+/// The touch settings the daemon is running with, for the pad loop's
+/// mode tick: a reload flips the touchpad mode without a restart.
+pub fn touch_settings() -> Option<crate::config::Settings> {
+    RUNNING_CFG.lock().unwrap().clone()
+}
+
 /// Re-reads config.toml, diffs it against the config the daemon is
 /// running with and reports honestly.
 ///
 /// `applied` = keys the BT sink / USB routing loop re-read on their own
-/// within ~2 s, plus chords (rebuilt right here). `pending` = keys that
+/// within ~2 s, plus chords (rebuilt right here) and the touch settings
+/// (the pad loop refreshes them on its mode tick). `pending` = keys that
 /// changed in the file but are read once at start and need a daemon
 /// restart. Every report entry comes from a real comparison, never a
 /// fixed list.
@@ -417,7 +439,7 @@ pub fn do_reload(
         || fresh.daemon.tap_ms != base.daemon.tap_ms
         || fresh.daemon.long_ms != base.daemon.long_ms
     {
-        pending.push("daemon.touch");
+        applied.push("daemon.touch");
     }
     if fresh.ps.mode != base.ps.mode {
         pending.push("ps.mode");
@@ -763,6 +785,7 @@ mod tests {
         let s = Status {
             pad: true,
             transport: "bt".into(),
+            model: "dualsense".into(),
             jack: false,
             route: "auto".into(),
             bt_volume: 30,
@@ -870,6 +893,22 @@ mod tests {
         assert!(r.ok);
         assert!(r.applied.contains(&"chords"), "applied: {:?}", r.applied);
         assert!(!engine.lock().unwrap().is_empty());
+
+        // Touch settings follow reloads too: the pad loop re-reads them
+        // on its mode tick, so the report lists them under `applied`.
+        std::fs::write(
+            &path,
+            "[bt]\nvolume = 70\nbitrate = 192000\n\n[chords]\nps = \"mouse:toggle\"\n\n[daemon]\ntouch_mode = \"absolute\"\n",
+        )
+        .unwrap();
+        let r = do_reload(&shared, &path, &engine);
+        assert!(r.ok);
+        assert!(
+            r.applied.iter().any(|s| *s == "daemon.touch"),
+            "applied: {:?}",
+            r.applied
+        );
+        assert!(r.pending.is_empty(), "pending: {:?}", r.pending);
 
         // The new values are the baseline now: nothing changed since.
         let r = do_reload(&shared, &path, &engine);

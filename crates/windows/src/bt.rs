@@ -56,12 +56,16 @@ pub enum Transport {
 }
 
 impl Transport {
+    /// From the device path FORM: BTHENUM interfaces carry the HID
+    /// service GUID (`{00001124-…}`) in the path, raw HID paths do not.
+    /// Never a device-instance substring: a single-interface USB pad
+    /// (DS4 v1) has no `&MI_` token and would misclassify as BT.
     pub fn from_path(path: &str) -> Transport {
         let lower = path.to_ascii_lowercase();
-        if lower.contains("&mi_") {
-            Transport::Usb
-        } else {
+        if lower.contains("{00001124-") {
             Transport::Bt
+        } else {
+            Transport::Usb
         }
     }
 
@@ -73,11 +77,22 @@ impl Transport {
     }
 }
 
-/// First DualSense gamepad interface + detected transport.
+/// First DualSense gamepad interface + detected transport. Audio and
+/// feature writes are DualSense-only: a DS4 in the same session never
+/// becomes the output pad (stable preference; discovery order kept
+/// among DualSenses).
+/// The BT sink speaks the DualSense output dialect only: a DS4 gets no
+/// audio however many pads are connected. USB wins over BT (less
+/// latency, no CRC gate).
 pub fn find_output_pad() -> Option<(crate::pad::PadInfo, Transport)> {
-    let p = crate::pad::find_pads().into_iter().next()?;
-    let t = Transport::from_path(&p.path);
-    Some((p, t))
+    crate::pad::find_pads()
+        .into_iter()
+        .filter(|p| p.model == crate::pad::PadModel::DualSense)
+        .map(|p| {
+            let t = Transport::from_path(&p.path);
+            (p, t)
+        })
+        .min_by_key(|(_, t)| *t != Transport::Usb)
 }
 
 // ---- 47-byte state block (dualsense_output_report_common) ---------------

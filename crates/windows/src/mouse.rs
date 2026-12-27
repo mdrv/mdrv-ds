@@ -71,11 +71,11 @@ pub fn move_normalized(nx: f64, ny: f64) {
     let _ = 0 as *const c_void;
 }
 
-/// Map pad touch coordinates (0..1920, 0..1080, with a dead margin) to
-/// normalized desktop coordinates.
-pub fn map_touch(x: u16, y: u16, margin: u16) -> (f64, f64) {
+/// Map pad touch coordinates (0..w, 0..h per `buttons::touch_extents`,
+/// with a dead margin) to normalized desktop coordinates.
+pub fn map_touch(x: u16, y: u16, w: u16, h: u16, margin: u16) -> (f64, f64) {
     let (x0, y0) = (margin as f64, margin as f64);
-    let (x1, y1) = ((1920 - margin) as f64, (1080 - margin) as f64);
+    let (x1, y1) = ((w - margin) as f64, (h - margin) as f64);
     let nx = (x as f64 - x0) / (x1 - x0);
     let ny = (y as f64 - y0) / (y1 - y0);
     (nx.clamp(0.0, 1.0), ny.clamp(0.0, 1.0))

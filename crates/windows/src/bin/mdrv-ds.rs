@@ -482,8 +482,12 @@ fn status(game_dir: Option<&str>) -> i32 {
     } else {
         for p in &pads {
             println!(
-                "pad:    {} (input {} B, output {} B, feature {} B)",
-                p.path, p.input_report_len, p.output_report_len, p.feature_report_len
+                "pad:    {} [{}] (input {} B, output {} B, feature {} B)",
+                p.model.name(),
+                p.path,
+                p.input_report_len,
+                p.output_report_len,
+                p.feature_report_len
             );
         }
     }
@@ -641,13 +645,15 @@ fn mouse(arg: Option<&str>) -> i32 {
 fn buttons_verb(bt_only: bool, keepalive: bool, raw: bool) -> i32 {
     let pads = pad::find_pads();
     if pads.is_empty() {
-        println!("no DualSense gamepad interface found (is the pad on?)");
+        println!("no DualSense/DualShock gamepad interface found (is the pad on?)");
         return 1;
     }
     let p = &pads[0];
-    println!("dumping {}", p.path);
+    println!("dumping {} [{}]", p.path, p.model.name());
     println!("press buttons - sticks L/R and triggers are shown too; Ctrl+C stops");
-    if keepalive {
+    // Only the DualSense wants periodic writes (routing / keep-alive);
+    // a USB DS4 must get none.
+    if keepalive && p.model == pad::PadModel::DualSense {
         pad::spawn_keepalive(&p.path);
     }
     let mut file = match std::fs::File::open(&p.path) {
@@ -665,7 +671,7 @@ fn buttons_verb(bt_only: bool, keepalive: bool, raw: bool) -> i32 {
         match file.read(&mut buf) {
             Ok(0) => {}
             Ok(n) => {
-                let Some(shape) = buttons::shape_of(&buf[..n]) else {
+                let Some(shape) = buttons::shape_for(p.model, &buf[..n]) else {
                     continue;
                 };
                 if !buttons::is_input_frame(&buf[..n], shape) {
@@ -711,13 +717,19 @@ fn buttons_verb(bt_only: bool, keepalive: bool, raw: bool) -> i32 {
 fn monitor() -> i32 {
     let pads = pad::find_pads();
     if pads.is_empty() {
-        println!("no DualSense gamepad interface found (is the pad on?)");
+        println!("no DualSense/DualShock gamepad interface found (is the pad on?)");
         return 1;
     }
     let p = &pads[0];
-    println!("monitoring {}", p.path);
-    println!("move the sticks; Ctrl+C stops (keep-alive writer is running)");
-    pad::spawn_keepalive(&p.path);
+    println!("monitoring {} [{}]", p.path, p.model.name());
+    // Stick display runs through the DualSense-shaped deadzone view; a
+    // DS4 gets neither the keep-alive nor reshaped sticks.
+    if p.model == pad::PadModel::DualSense {
+        println!("move the sticks; Ctrl+C stops (keep-alive writer is running)");
+        pad::spawn_keepalive(&p.path);
+    } else {
+        println!("move the sticks; Ctrl+C stops");
+    }
     let (_, cfg) = load_settings();
     let dz = deadzone::DzCfg::from(&cfg.input);
     println!(
@@ -1224,7 +1236,12 @@ fn daemon() -> i32 {
     let mut nav = mdrv_ds::nav::Nav::default();
     let mut nav_was = false;
     loop {
-        let Some(p) = pad::find_pads().into_iter().next() else {
+        // DualSense preferred: with a DS4 also present, the serviced
+        // pad stays the one the audio and features belong to. A lone
+        // DS4 (USB) is serviced fully; a DS4 over BT is skipped below.
+        let mut pads = pad::find_pads();
+        pads.sort_by_key(|p| p.model != pad::PadModel::DualSense);
+        let Some(p) = pads.into_iter().next() else {
             std::thread::sleep(Duration::from_secs(2));
             continue;
         };
@@ -1235,35 +1252,75 @@ fn daemon() -> i32 {
                 continue;
             }
         };
-        mdrv_ds::logln(&format!("[daemon] pad connected: {}", p.path));
         let usb = mdrv_ds::bt::Transport::from_path(&p.path) == mdrv_ds::bt::Transport::Usb;
+        mdrv_ds::logln(&format!(
+            "[daemon] pad connected: {} [{} {}]",
+            p.model.name(),
+            if usb { "usb" } else { "bt" },
+            p.path
+        ));
+        // Phase-1 scope: the DS4 ships USB-only. Over Bluetooth its 0x11
+        // frames are neither parsed nor answered (CRC'd writes to an
+        // unverified layout are exactly what this crate must not do);
+        // support lands with docs/pad-profiles-plan.md Phase 3.
+        if p.model == pad::PadModel::DualShock4 && !usb {
+            mdrv_ds::logln(
+                "[daemon] dualshock4 over bluetooth arrives in a later update (USB works today)",
+            );
+        }
         // USB: the routing thread doubles as the keep-alive (its 2 s
         // re-asserts are output traffic). The pad drops its audio-config
         // when the UAC stream re-opens (game launch), so the heartbeat is
-        // mandatory, not an optimization.
-        let jack_tx = if usb {
-            let (tx, rx) = std::sync::mpsc::channel::<bool>();
-            let path = p.path.clone();
-            let cp = cfg_path.clone();
-            std::thread::spawn(move || usb_routing_loop(&path, rx, cp));
-            Some(tx)
-        } else {
-            pad::spawn_keepalive(&p.path);
-            None
+        // mandatory, not an optimization. DualSense-only: the DS4 takes
+        // no periodic writes at all (USB DS4s do not power down from HID
+        // silence), and DS4 BT would need the Phase 3 CRC'd builder.
+        let jack_tx = match (p.model, usb) {
+            (pad::PadModel::DualSense, true) => {
+                let (tx, rx) = std::sync::mpsc::channel::<bool>();
+                let path = p.path.clone();
+                let cp = cfg_path.clone();
+                std::thread::spawn(move || usb_routing_loop(&path, rx, cp));
+                Some(tx)
+            }
+            (pad::PadModel::DualSense, false) => {
+                pad::spawn_keepalive(&p.path);
+                None
+            }
+            _ => None,
         };
         let mut latch = mdrv_ds::jack::JackLatch::default();
         let mut touch_engine = mdrv_ds::mouse::TouchState::default();
-        let tcfg = mdrv_ds::mouse::TouchCfg {
-            sens: cfg.daemon.touch_sens,
-            tap_ms: cfg.daemon.tap_ms,
-            long_ms: cfg.daemon.long_ms,
+        // Touch settings follow reloads: seeded from the running config,
+        // refreshed on the mode tick below so a tray/gui flip lands
+        // without a restart.
+        let mut touch = mdrv_ds::pipe::touch_settings()
+            .map(|c| {
+                (
+                    c.daemon.touch_mode,
+                    c.daemon.touch_sens,
+                    c.daemon.tap_ms,
+                    c.daemon.long_ms,
+                )
+            })
+            .unwrap_or((
+                cfg.daemon.touch_mode,
+                cfg.daemon.touch_sens,
+                cfg.daemon.tap_ms,
+                cfg.daemon.long_ms,
+            ));
+        let mut tcfg = mdrv_ds::mouse::TouchCfg {
+            sens: touch.1,
+            tap_ms: touch.2,
+            long_ms: touch.3,
             ..Default::default()
         };
         loop {
             match file.read(&mut buf) {
                 Ok(n) if n > 0 => {
                     let now = Instant::now();
-                    let Some(shape) = buttons::shape_of(&buf[..n]) else {
+                    // Model-aware parse: the DS4 USB envelope collides
+                    // with the DualSense's, so shape_of is not enough.
+                    let Some(shape) = buttons::shape_for(p.model, &buf[..n]) else {
                         continue;
                     };
                     if !buttons::is_input_frame(&buf[..n], shape) {
@@ -1272,15 +1329,41 @@ fn daemon() -> i32 {
                     if let Some(b) = buttons::battery(&buf[..n], shape) {
                         mdrv_ds::pipe::set_battery(b);
                     }
-                    if let Some(j) = mdrv_ds::jack::feed_report(&mut latch, &buf[..n], shape, now) {
-                        mdrv_ds::logln(&format!("[daemon] jack: latch -> {j}"));
-                        mdrv_ds::jack::JACK_STATE.store(j, std::sync::atomic::Ordering::Relaxed);
-                        if let Some(tx) = &jack_tx {
-                            let _ = tx.send(j);
+                    // Jack sensing reads DualSense status bytes; DS4
+                    // bytes at those offsets are IMU data (plan
+                    // invariant: DS4 parse yields no jack bits).
+                    if p.model == pad::PadModel::DualSense {
+                        if let Some(j) =
+                            mdrv_ds::jack::feed_report(&mut latch, &buf[..n], shape, now)
+                        {
+                            mdrv_ds::logln(&format!("[daemon] jack: latch -> {j}"));
+                            mdrv_ds::jack::JACK_STATE
+                                .store(j, std::sync::atomic::Ordering::Relaxed);
+                            if let Some(tx) = &jack_tx {
+                                let _ = tx.send(j);
+                            }
                         }
                     }
                     if mode_check.elapsed() > Duration::from_millis(500) {
                         mode_check = Instant::now();
+                        if let Some(c) = mdrv_ds::pipe::touch_settings() {
+                            let fresh = (
+                                c.daemon.touch_mode,
+                                c.daemon.touch_sens,
+                                c.daemon.tap_ms,
+                                c.daemon.long_ms,
+                            );
+                            if fresh != touch {
+                                touch = fresh;
+                                tcfg = mdrv_ds::mouse::TouchCfg {
+                                    sens: fresh.1,
+                                    tap_ms: fresh.2,
+                                    long_ms: fresh.3,
+                                    ..Default::default()
+                                };
+                                mdrv_ds::logln("[daemon] touch settings applied live");
+                            }
+                        }
                     }
                     let fired = engine.lock().unwrap().step(&buf[..n], shape);
                     for (btn, action, is_repeat) in fired {
@@ -1316,14 +1399,15 @@ fn daemon() -> i32 {
                             }
                         });
                         let bd = buttons::down(&buf[..n], shape, buttons::Btn::Touchpad);
-                        match cfg.daemon.touch_mode {
+                        match touch.0 {
                             mdrv_ds::config::TouchMode::Relative => {
                                 let acts = touch_engine.step(t0, bd, ps, Instant::now(), &tcfg);
                                 mdrv_ds::mouse::apply(&acts);
                             }
                             mdrv_ds::config::TouchMode::Absolute => {
                                 if let Some((x, y)) = t0 {
-                                    let (nx, ny) = mdrv_ds::mouse::map_touch(x, y, margin);
+                                    let (w, h) = buttons::touch_extents(shape);
+                                    let (nx, ny) = mdrv_ds::mouse::map_touch(x, y, w, h, margin);
                                     mdrv_ds::mouse::move_normalized(nx, ny);
                                 }
                             }
@@ -1686,9 +1770,11 @@ fn bt_verb(args: &[String]) -> i32 {
     }
 }
 
+/// Feature opcodes are DualSense NVS: a DS4 must never be opened here
+/// even when it sorts first (Phase 1 gate — block, don't build).
 fn open_feature_pad() -> Option<calibration::FeaturePad> {
     let pads = pad::find_pads();
-    let p = pads.first()?;
+    let p = pads.iter().find(|p| p.model == pad::PadModel::DualSense)?;
     calibration::FeaturePad::open(&p.path).ok()
 }
 
@@ -1991,7 +2077,10 @@ fn selftest_child() {
         unsafe { mdrv_ds::ffi::GetModuleHandleW(mdrv_ds::ffi::wide0("mdrv-ds.asi").as_ptr()) };
     println!("child: dinput8 loaded, mdrv-ds.asi module = {shim_mod:#x}");
     std::thread::sleep(Duration::from_millis(500));
-    let pads = pad::find_pads();
+    let mut pads = pad::find_pads();
+    // The shim hooks DualSense handles only; the self-test exercises
+    // the shim, so a lone DS4 is not a usable target.
+    pads.sort_by_key(|p| p.model != pad::PadModel::DualSense);
     println!("child: pads={}", pads.len());
     let Some(p) = pads.first().cloned() else {
         println!("SELFTEST READS=0 MISMATCH=0 HOOKCOUNT=0 NOPAD");
@@ -2002,7 +2091,9 @@ fn selftest_child() {
         return;
     };
     println!("child: pad opened");
-    pad::spawn_keepalive(&p.path);
+    if p.model == pad::PadModel::DualSense {
+        pad::spawn_keepalive(&p.path);
+    }
     let deadline = Instant::now() + Duration::from_secs(8);
     let dz = deadzone::DzCfg {
         enabled: true,

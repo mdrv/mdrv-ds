@@ -4,12 +4,30 @@ use std::path::Path;
 
 pub const VENDOR_ID_SONY: &str = "vid_054c";
 pub const PRODUCT_DUALSENSE: &str = "pid_0ce6";
+pub const PRODUCT_DUALSHOCK4: &str = "pid_09cc";
 pub const USAGE_PAGE_GENERIC_DESKTOP: u16 = 0x01;
 pub const USAGE_GAMEPAD: u16 = 0x05;
+
+/// The controller models this crate can drive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PadModel {
+    DualSense,
+    DualShock4,
+}
+
+impl PadModel {
+    pub fn name(self) -> &'static str {
+        match self {
+            PadModel::DualSense => "dualsense",
+            PadModel::DualShock4 => "dualshock4",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PadInfo {
     pub path: String,
+    pub model: PadModel,
     pub usage_page: u16,
     pub usage: u16,
     pub input_report_len: u16,
@@ -17,11 +35,31 @@ pub struct PadInfo {
     pub feature_report_len: u16,
 }
 
-/// VID/PID match on an ALREADY-lowercased path (USB `vid_054c&pid_0ce6`
-/// and BTHENUM `vid&0002054c_pid&0ce6` forms).
+/// The model for an ALREADY-lowercased device path (USB `vid_054c&pid_…`
+/// and BTHENUM `vid&0002054c_pid&…` forms), or None for anything the
+/// crate cannot drive. Enumeration never opens an unmodeled pad: the
+/// write layer (CRC'd BT reports, feature opcodes) is unsafe to fire
+/// blindly at a device whose report layout is unknown.
+pub fn model_from_path(l: &str) -> Option<PadModel> {
+    if !(l.contains(VENDOR_ID_SONY) || l.contains("vid&0002054c")) {
+        return None;
+    }
+    if l.contains(PRODUCT_DUALSENSE) || l.contains("pid&0ce6") {
+        return Some(PadModel::DualSense);
+    }
+    if l.contains(PRODUCT_DUALSHOCK4) || l.contains("pid&09cc") {
+        return Some(PadModel::DualShock4);
+    }
+    None
+}
+
+/// DualSense-only match on an ALREADY-lowercased path. Deliberately
+/// separate from `model_from_path`: the game shim (`asi.rs`) tracks pad
+/// handles through this predicate and must never hook a DualShock 4 —
+/// it would run DualSense-shaped transforms on DS4 frames (the Phase 0
+/// gate in docs/pad-profiles-plan.md).
 pub fn lower_matches(l: &str) -> bool {
-    (l.contains("vid_054c") || l.contains("vid&0002054c"))
-        && (l.contains("pid_0ce6") || l.contains("pid&0ce6"))
+    model_from_path(l) == Some(PadModel::DualSense)
 }
 
 pub fn path_matches_dualsense(s: &str) -> bool {
@@ -71,9 +109,9 @@ pub fn find_pads() -> Vec<PadInfo> {
             if trace {
                 eprintln!("pad: iface {path}");
             }
-            if !path_matches_dualsense(&path) {
+            let Some(model) = model_from_path(&path.to_ascii_lowercase()) else {
                 continue;
-            }
+            };
             let Some(caps) = probe_caps(&path) else {
                 if trace {
                     eprintln!("pad: caps probe failed for {path}");
@@ -93,6 +131,7 @@ pub fn find_pads() -> Vec<PadInfo> {
             if caps.usage_page == USAGE_PAGE_GENERIC_DESKTOP && caps.usage == USAGE_GAMEPAD {
                 out.push(PadInfo {
                     path,
+                    model,
                     usage_page: caps.usage_page,
                     usage: caps.usage,
                     input_report_len: caps.input_report_byte_length,
@@ -275,4 +314,46 @@ pub fn discover_game_dir() -> Option<std::path::PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn models_from_device_paths() {
+        assert_eq!(
+            model_from_path(r"\\?\hid#vid_054c&pid_0ce6&mi_03#8&1abcb8b5&0&0000#{g}"),
+            Some(PadModel::DualSense)
+        );
+        assert_eq!(
+            model_from_path(
+                r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0ce6#9&1#{g}"
+            ),
+            Some(PadModel::DualSense)
+        );
+        assert_eq!(
+            model_from_path(r"\\?\hid#vid_054c&pid_09cc&mi_03#7&cd9a087&0&0003#{g}"),
+            Some(PadModel::DualShock4)
+        );
+        assert_eq!(
+            model_from_path(
+                r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&09cc#9&1#{g}"
+            ),
+            Some(PadModel::DualShock4)
+        );
+        // Unknown Sony and non-Sony devices never match (no blind writes).
+        assert_eq!(model_from_path(r"\\?\hid#vid_054c&pid_05c4&mi_00#{g}"), None);
+        assert_eq!(model_from_path(r"\\?\hid#vid_0461&pid_4002&mi_00#{g}"), None);
+    }
+
+    /// The shim predicate must stay DualSense-only: widening it would
+    /// make asi.rs track DS4 handles and run DualSense transforms on
+    /// DS4 frames (Phase 0 gate, docs/pad-profiles-plan.md).
+    #[test]
+    fn shim_predicate_is_dualsense_only() {
+        assert!(lower_matches("vid_054c&pid_0ce6"));
+        assert!(!lower_matches("vid_054c&pid_09cc"));
+        assert!(!lower_matches("vid_054c&pid_05c4"));
+    }
 }

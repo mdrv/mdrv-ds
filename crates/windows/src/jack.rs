@@ -61,6 +61,9 @@ pub fn detect_bit(report: &[u8], shape: Shape) -> Option<bool> {
     let idx = match shape {
         Shape::Usb => USB_JACK_BYTE,
         Shape::Bt => BT_JACK_BYTE,
+        // A DS4 input frame has no jack-detect byte; offsets 53+ are
+        // IMU data there, and reading one would latch garbage.
+        Shape::Ds4Usb => return None,
     };
     report.get(idx).map(|b| b & 1 != 0)
 }
