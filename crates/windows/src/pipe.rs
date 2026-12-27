@@ -392,6 +392,31 @@ fn sample_pad() -> (bool, String, String) {
 
 /// read. Called by the daemon's poller thread on its 500 ms tick and
 /// immediately after every poke (shot/volume change); the heavy device
+/// Per-pad chord engines. Chord edge state (`held`, repeat timers)
+/// belongs to ONE pad's frame stream: two readers feeding a single
+/// engine overwrite each other's held bits, so combos fire
+/// machine-gun style (a chord toggling on and off several times a
+/// second). Readers register their engine here; a reload rebuilds
+/// every registered engine.
+static CHORD_ENGINES: Mutex<Vec<Arc<Mutex<crate::chords::Engine>>>> = Mutex::new(Vec::new());
+
+/// Registers a pad reader's chord engine for reload rebuilds (no-op
+/// when already present).
+pub fn register_chord_engine(e: Arc<Mutex<crate::chords::Engine>>) {
+    let mut all = CHORD_ENGINES.lock().unwrap();
+    if !all.iter().any(|x| Arc::ptr_eq(x, &e)) {
+        all.push(e);
+    }
+}
+
+/// Removes a chord engine (the pad reader dropped its connection).
+pub fn unregister_chord_engine(e: &Arc<Mutex<crate::chords::Engine>>) {
+    CHORD_ENGINES
+        .lock()
+        .unwrap()
+        .retain(|x| !Arc::ptr_eq(x, e));
+}
+
 /// enumeration runs only every third tick (the pad presence /
 /// transport barely moves at that timescale).
 pub fn collect_status(cfg_path: &std::path::Path) -> Status {
@@ -603,7 +628,12 @@ pub fn do_reload(
         pending.push("input");
     }
     if fresh.chords.map != base.chords.map {
+        // Rebuild every pad reader's engine: chord edge state is
+        // per-pad (see CHORD_ENGINES).
         *chords.lock().unwrap() = crate::chords::Engine::new(&fresh.chords);
+        for e in CHORD_ENGINES.lock().unwrap().iter() {
+            *e.lock().unwrap() = crate::chords::Engine::new(&fresh.chords);
+        }
         applied.push("chords");
     }
     *RUNNING_CFG.lock().unwrap() = Some(fresh);

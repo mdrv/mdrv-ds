@@ -1281,8 +1281,6 @@ fn daemon() -> i32 {
     // lands without reconnecting anything. Chords and launcher nav
     // stay shared: config is global (the plan's non-goals keep it that
     // way), and the engines interleave behind their mutexes.
-    let nav: std::sync::Arc<std::sync::Mutex<mdrv_ds::nav::Nav>> =
-        std::sync::Arc::new(std::sync::Mutex::new(mdrv_ds::nav::Nav::default()));
     let serviced: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     loop {
@@ -1292,30 +1290,33 @@ fn daemon() -> i32 {
                 continue;
             }
             serviced.lock().unwrap().push(p.identity.clone());
-            let engine = engine.clone();
-            let nav = nav.clone();
             let cfg = cfg.clone();
             let cfg_path = cfg_path.clone();
             let serviced = serviced.clone();
-            std::thread::spawn(move || pad_reader(p, engine, nav, cfg, cfg_path, serviced));
+            std::thread::spawn(move || pad_reader(p, cfg, cfg_path, serviced));
         }
         std::thread::sleep(Duration::from_secs(2));
     }
 }
 
-/// One pad's reader thread: owns the connection, the touch engine and
-/// the jack latch, feeds the shared chord/nav engines, and drives the
-/// cursor only while it is P1. On a lost pad it cleans itself out of
-/// the registry so the enumeration loop re-arms it on reconnect.
+/// One pad's reader thread: owns the connection, the touch engine,
+/// the jack latch and its own chord/nav state (edge state must never
+/// be shared across pads — two readers feeding one engine overwrite
+/// each other's held bits), and drives the cursor only while it is
+/// P1. On a lost pad it cleans itself out of the registry so the
+/// enumeration loop re-arms it on reconnect.
 fn pad_reader(
     p: pad::PadInfo,
-    engine: std::sync::Arc<std::sync::Mutex<chords::Engine>>,
-    nav: std::sync::Arc<std::sync::Mutex<mdrv_ds::nav::Nav>>,
     cfg: mdrv_ds::config::Settings,
     cfg_path: std::path::PathBuf,
     serviced: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 ) {
     let margin = cfg.daemon.margin;
+    // Chord edge state is per-pad (see the fn doc); the registration
+    // lets config reloads rebuild this engine in place.
+    let engine = std::sync::Arc::new(std::sync::Mutex::new(chords::Engine::new(&cfg.chords)));
+    mdrv_ds::pipe::register_chord_engine(engine.clone());
+    let nav = std::sync::Arc::new(std::sync::Mutex::new(mdrv_ds::nav::Nav::default()));
     // Read buffers follow the pad's caps: hidclass rejects a buffer
     // smaller than InputReportByteLength (DS4 BT collections need
     // more than the old fixed 128 — os error 1784).
@@ -1387,6 +1388,7 @@ fn pad_reader(
         Ok(f) => f,
         Err(_) => {
             mdrv_ds::logln("[daemon] pad open failed; dropping from the registry");
+            mdrv_ds::pipe::unregister_chord_engine(&engine);
             drop_pad(&p.identity, &routing, &serviced);
             return;
         }
@@ -1513,6 +1515,7 @@ fn pad_reader(
         p.identity,
         p.model.name()
     ));
+    mdrv_ds::pipe::unregister_chord_engine(&engine);
     drop_pad(&p.identity, &routing, &serviced);
 }
 
