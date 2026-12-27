@@ -116,6 +116,9 @@ pub struct Status {
     /// see `docs/pads-panel-plan.md`).
     #[serde(default)]
     pub caps: Vec<String>,
+    /// Runtime-ignored pad identities (soft-disconnected USB pads).
+    #[serde(default)]
+    pub ignored_pads: Vec<String>,
 }
 
 /// Mirror of the daemon's `pipe::PadSnapshot` (protocol v2): one live
@@ -144,6 +147,12 @@ pub struct PadSnapshot {
     pub color: String,
     #[serde(default)]
     pub name: String,
+    /// True while the pad is in the runtime ignore set (not live).
+    #[serde(default)]
+    pub ignored: bool,
+    /// True while an identify pulse is running.
+    #[serde(default)]
+    pub identifying: bool,
 }
 
 #[derive(Deserialize)]
@@ -163,6 +172,11 @@ struct Pushed {
     error: Option<String>,
     #[serde(default)]
     msg: Option<String>,
+    /// Error detail code (e.g. "pad-not-live") and the pad a reply names.
+    #[serde(default)]
+    what: Option<String>,
+    #[serde(default)]
+    pad: Option<String>,
     /// A `nav` event's key, as the daemon codes it (`dashnav::NavKey`).
     #[serde(default)]
     k: Option<String>,
@@ -745,7 +759,25 @@ fn pipe_loop(cell: CellRef, cmds: CmdQ) {
                     };
                 }
                 "error" => {
-                    c.reload_msg = format!("error: {}", p.msg.unwrap_or_default());
+                    let detail = match p.what.as_deref() {
+                        Some("pad-not-live") => "that pad is no longer connected".to_owned(),
+                        _ => p.msg.unwrap_or_default(),
+                    };
+                    c.reload_msg = format!("error: {detail}");
+                }
+                ev if ev.starts_with("pad-") => {
+                    if p.ok == Some(true) {
+                        let verb = ev.trim_start_matches("pad-");
+                        c.reload_msg = match verb {
+                            "disconnect" => "pad disconnected".to_owned(),
+                            "enable" => "pad enabled".to_owned(),
+                            "identify" => "pad light blinking".to_owned(),
+                            "rumble" => "pad rumbling".to_owned(),
+                            "color" => "pad light updated".to_owned(),
+                            "name" => "pad name updated".to_owned(),
+                            other => format!("pad {other} ok"),
+                        };
+                    }
                 }
                 // The pad's keys (P1's, while this window has the focus).
                 "nav" => {

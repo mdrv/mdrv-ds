@@ -1160,7 +1160,8 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
     let mut b = Bands::new(page);
     let Some(id) = detail else {
         let pads = ui.pads();
-        if pads.is_empty() {
+        let ignored = ui.status.get().ignored_pads;
+        if pads.is_empty() && ignored.is_empty() {
             ui.nav.set_screen_bands(page, b.take(), 1);
             return column().child(banner(
                 "No pad is connected. Press PS on a pad to wake it.",
@@ -1171,10 +1172,15 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
         let mut col = column();
         for pad in &pads[..shown] {
             let band = b.band();
-            let title: SharedString = if pad.p1 {
-                format!("P1   {}", model_title(&pad.model)).into()
+            let name = if pad.name.is_empty() {
+                model_title(&pad.model).to_owned()
             } else {
-                model_title(&pad.model).into()
+                pad.name.clone()
+            };
+            let title: SharedString = if pad.p1 {
+                format!("P1   {name}").into()
+            } else {
+                name.into()
             };
             let sub: SharedString = pad_line(pad).into();
             let share = pad.battery.unwrap_or(0) as f32 / 100.0;
@@ -1195,10 +1201,31 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
                 },
             ));
         }
+        // Ignored (soft-disconnected USB) pads: re-enable without
+        // replugging.
+        for id in ignored.iter().take(4usize.saturating_sub(shown)) {
+            let band = b.band();
+            col = col.child(item(
+                ui,
+                &mut b,
+                band,
+                SharedString::from("Ignored"),
+                SharedString::from(id.clone()),
+                "This pad was disconnected in software. Enable it to use it again.",
+                48.0,
+                Vec::new(),
+                {
+                    let ui = ui.clone();
+                    let id = id.clone();
+                    move || pad_cmd(&ui, "enable", &id, "")
+                },
+            ));
+        }
         ui.nav.set_screen_bands(page, b.take(), 1);
-        if pads.len() > shown {
+        let extra = pads.len().saturating_sub(shown) + ignored.len().saturating_sub(4usize.saturating_sub(shown));
+        if extra > 0 {
             col = col.child(banner(
-                format!("{} more pad(s) are connected.", pads.len() - shown),
+                format!("{extra} more pad(s) are connected or ignored."),
                 false,
             ));
         }
@@ -1211,12 +1238,20 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
             true,
         ));
     };
-    let who: SharedString = if pad.p1 {
-        format!("{}  P1", model_title(&pad.model)).into()
+    let title = if pad.name.is_empty() {
+        model_title(&pad.model).to_owned()
     } else {
-        model_title(&pad.model).into()
+        pad.name.clone()
+    };
+    let who: SharedString = if pad.p1 {
+        format!("{title}  P1").into()
+    } else {
+        title.into()
     };
     let mut col = column().child(banner(format!("{}  {}", who, pad_line(&pad)), false));
+    if pad.identifying {
+        col = col.child(banner("Blinking the light so you can find this pad…", false));
+    }
     // The daemon answers per-pad commands from the build that says so
     // (`caps`); before it, the rows say what they will do.
     let live = ui.pad_cmds.get();

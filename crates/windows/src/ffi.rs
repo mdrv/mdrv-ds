@@ -102,6 +102,65 @@ extern "system" {
     ) -> isize;
     pub fn CloseHandle(handle: isize) -> i32;
     pub fn GetCurrentThreadId() -> u32;
+    pub fn DeviceIoControl(
+        device: isize,
+        io_control_code: u32,
+        in_buffer: *mut c_void,
+        in_buffer_size: u32,
+        out_buffer: *mut c_void,
+        out_buffer_size: u32,
+        bytes_returned: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+}
+
+#[repr(C)]
+struct BluetoothFindRadioParams {
+    dw_size: u32,
+}
+
+#[link(name = "bthprops")]
+extern "system" {
+    fn BluetoothFindFirstRadio(
+        params: *const BluetoothFindRadioParams,
+        radio: *mut isize,
+    ) -> isize;
+    fn BluetoothFindRadioClose(handle: isize) -> i32;
+}
+
+/// IOCTL_BTH_DISCONNECT_DEVICE: drops an active Bluetooth connection by
+/// BD_ADDR (the pad then reconnects or powers off).
+pub const IOCTL_BTH_DISCONNECT_DEVICE: u32 = 0x0041_000C;
+
+/// Disconnect a Bluetooth device by its 48-bit address (byte order as
+/// stored in a BLUETOOTH_ADDRESS, i.e. little-endian of the display
+/// MAC). Finds the first local radio, issues the ioctl, closes the radio.
+pub fn bt_disconnect_addr(addr: u64) -> bool {
+    unsafe {
+        let params = BluetoothFindRadioParams {
+            dw_size: std::mem::size_of::<BluetoothFindRadioParams>() as u32,
+        };
+        let mut radio: isize = 0;
+        let find = BluetoothFindFirstRadio(&params, &mut radio);
+        if find == 0 || radio == 0 {
+            return false;
+        }
+        let mut returned: u32 = 0;
+        let mut a = addr;
+        let ok = DeviceIoControl(
+            radio,
+            IOCTL_BTH_DISCONNECT_DEVICE,
+            &mut a as *mut u64 as *mut c_void,
+            8,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        );
+        CloseHandle(radio);
+        BluetoothFindRadioClose(find);
+        ok != 0
+    }
 }
 
 #[link(name = "setupapi")]

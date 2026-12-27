@@ -217,6 +217,8 @@ impl Ui {
             color: String::new(),
             name: String::new(),
             p1: true,
+            ignored: false,
+            identifying: false,
         }]
     }
 

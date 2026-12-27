@@ -42,6 +42,19 @@ pub struct PadSnapshot {
     pub charging: Option<String>,
     /// True for player 1 (the cursor owner).
     pub p1: bool,
+    /// Friendly name from `[pads.pad."<id>"] name` ("" = default).
+    #[serde(default)]
+    pub name: String,
+    /// Lightbar preference from config: "" (auto/none), a preset name
+    /// (`blue`/`red`/`green`/`pink`), or `#rrggbb`.
+    #[serde(default)]
+    pub color: String,
+    /// True while the pad is in the runtime ignore set (not live).
+    #[serde(default)]
+    pub ignored: bool,
+    /// True while an identify pulse is running.
+    #[serde(default)]
+    pub identifying: bool,
 }
 
 /// Live snapshot of everything the GUI dashboard shows. Serialized as
@@ -103,6 +116,12 @@ pub struct Status {
     /// older GUIs ignore it (serde default).
     #[serde(default)]
     pub pads: Vec<PadSnapshot>,
+    /// Runtime-ignored pad identities (soft-disconnected USB pads).
+    #[serde(default)]
+    pub ignored_pads: Vec<String>,
+    /// Daemon capabilities the dashboard can rely on (e.g. "pad").
+    #[serde(default)]
+    pub caps: Vec<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -150,6 +169,8 @@ impl Default for Shared {
                 volume: 0,
                 muted: false,
                 pads: Vec::new(),
+                ignored_pads: Vec::new(),
+                caps: Vec::new(),
             }),
             version: AtomicU64::new(0),
         }
@@ -203,6 +224,201 @@ pub struct PadLive {
 /// plus [pads].p1 (see [`collect_status`], [`cursor_owner`]).
 static PADS: Mutex<Vec<PadLive>> = Mutex::new(Vec::new());
 
+/// Runtime-ignored pad identities (soft-disconnected USB pads). Not
+/// persisted: enumeration skips them until `pad-enable` or restart.
+static IGNORED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// True when `identity` is in the runtime ignore set.
+pub fn is_ignored(identity: &str) -> bool {
+    IGNORED.lock().unwrap().iter().any(|x| x == identity)
+}
+
+/// Adds an identity to the runtime ignore set.
+pub fn add_ignored(identity: &str) {
+    let mut r = IGNORED.lock().unwrap();
+    if !r.iter().any(|x| x == identity) {
+        r.push(identity.to_owned());
+    }
+}
+
+/// Removes an identity from the runtime ignore set.
+pub fn remove_ignored(identity: &str) -> bool {
+    let mut r = IGNORED.lock().unwrap();
+    let n = r.len();
+    r.retain(|x| x != identity);
+    r.len() != n
+}
+
+/// Snapshot of the runtime ignore set.
+pub fn ignored_list() -> Vec<String> {
+    IGNORED.lock().unwrap().clone()
+}
+
+/// Per-pad control channel (wire `pad-*` commands). The reader thread
+/// owns the disconnect action; identify/rumble run on worker threads
+/// through the shared writer mutex.
+pub struct PadCtl {
+    pub identity: String,
+    pub model: crate::pad::PadModel,
+    pub transport: crate::bt::Transport,
+    pub output_len: usize,
+    pub feature_len: usize,
+    pub writer: Mutex<crate::bt::PadWriter>,
+    pub req: Mutex<Vec<PdVerb>>,
+    pub disconnect: std::sync::atomic::AtomicBool,
+    pub identifying: std::sync::atomic::AtomicBool,
+    /// Set when a verb disturbed the lightbar so the reader tick
+    /// re-applies the resolved style.
+    pub dirty: std::sync::atomic::AtomicBool,
+    /// Last RGB applied by the reader (used to zero rumble cleanly).
+    pub rgb: Mutex<(u8, u8, u8)>,
+}
+
+/// A queued per-pad verb.
+#[derive(Debug, Clone, Copy)]
+pub enum PdVerb {
+    Identify,
+    Rumble { weak: u8, strong: u8 },
+}
+
+impl PadCtl {
+    pub fn open(
+        identity: &str,
+        model: crate::pad::PadModel,
+        transport: crate::bt::Transport,
+        path: &str,
+        output_len: usize,
+        feature_len: usize,
+    ) -> std::io::Result<Arc<PadCtl>> {
+        let writer = crate::bt::PadWriter::open(path, output_len)?;
+        Ok(Arc::new(PadCtl {
+            identity: identity.to_owned(),
+            model,
+            transport,
+            output_len,
+            feature_len,
+            writer: Mutex::new(writer),
+            req: Mutex::new(Vec::new()),
+            disconnect: std::sync::atomic::AtomicBool::new(false),
+            identifying: std::sync::atomic::AtomicBool::new(false),
+            dirty: std::sync::atomic::AtomicBool::new(false),
+            rgb: Mutex::new((0, 0, 0)),
+        }))
+    }
+
+    pub fn enqueue(&self, v: PdVerb) {
+        if matches!(v, PdVerb::Identify) {
+            self.identifying
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.req.lock().unwrap().push(v);
+    }
+
+    /// Pops queued identify/rumble verbs (disconnect stays separate).
+    pub fn take_verbs(&self) -> Vec<PdVerb> {
+        std::mem::take(&mut *self.req.lock().unwrap())
+    }
+
+    pub fn take_disconnect(&self) -> bool {
+        self.disconnect
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Registered per-pad controls (beside [`PADS`]).
+static PAD_CTLS: Mutex<Vec<Arc<PadCtl>>> = Mutex::new(Vec::new());
+
+pub fn register_pad_ctl(ctl: Arc<PadCtl>) {
+    let mut r = PAD_CTLS.lock().unwrap();
+    r.retain(|c| c.identity != ctl.identity);
+    r.push(ctl);
+}
+
+pub fn unregister_pad_ctl(identity: &str) {
+    PAD_CTLS.lock().unwrap().retain(|c| c.identity != identity);
+}
+
+pub fn pad_ctl(identity: &str) -> Option<Arc<PadCtl>> {
+    PAD_CTLS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|c| c.identity == identity)
+        .cloned()
+}
+
+/// True while an identify pulse is active on `identity`.
+pub fn pad_identifying(identity: &str) -> bool {
+    pad_ctl(identity)
+        .map(|c| c.identifying.load(std::sync::atomic::Ordering::Relaxed))
+        .unwrap_or(false)
+}
+
+/// Runs an identify or rumble verb on a worker thread. Disconnect is
+/// handled by the pad's reader thread.
+pub fn run_pad_verb(ctl: Arc<PadCtl>, verb: PdVerb) {
+    match verb {
+        PdVerb::Identify => {
+            let rgb = *ctl.rgb.lock().unwrap();
+            let rgb = if rgb == (0, 0, 0) { (255, 255, 255) } else { rgb };
+            let frames = crate::bt::identify_pulse_frames(rgb, 63);
+            for (r, g, b) in frames {
+                let res = match ctl.model {
+                    crate::pad::PadModel::DualSense => {
+                        let mut st = crate::bt::StateBlock::new();
+                        st.color_only(r, g, b);
+                        ctl.writer.lock().unwrap().write_state(&st)
+                    }
+                    crate::pad::PadModel::DualShock4 => {
+                        let rep = crate::bt::ds4_report(
+                            ctl.transport,
+                            ctl.output_len,
+                            0,
+                            0,
+                            (r, g, b),
+                            None,
+                        );
+                        ctl.writer.lock().unwrap().write_raw(&rep)
+                    }
+                };
+                if res.is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            ctl.identifying
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            ctl.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+            poke_status();
+        }
+        PdVerb::Rumble { weak, strong } => {
+            let rgb = *ctl.rgb.lock().unwrap();
+            let _ = match ctl.model {
+                crate::pad::PadModel::DualSense => {
+                    let mut w = ctl.writer.lock().unwrap();
+                    let mut on = crate::bt::StateBlock::new();
+                    on.rumble(strong, weak);
+                    let a = w.write_state(&on);
+                    std::thread::sleep(Duration::from_millis(300));
+                    let mut off = crate::bt::StateBlock::new();
+                    off.rumble(0, 0);
+                    let _ = w.write_state(&off);
+                    a
+                }
+                crate::pad::PadModel::DualShock4 => {
+                    let mut w = ctl.writer.lock().unwrap();
+                    let on = crate::bt::ds4_report(ctl.transport, ctl.output_len, weak, strong, rgb, None);
+                    let a = w.write_raw(&on);
+                    std::thread::sleep(Duration::from_millis(300));
+                    let off = crate::bt::ds4_report(ctl.transport, ctl.output_len, 0, 0, rgb, None);
+                    let _ = w.write_raw(&off);
+                    a
+                }
+            };
+        }
+    }
+}
+
 /// Registers a connected pad (no-op when already present).
 pub fn pad_connected(identity: &str, model: &'static str, transport: &'static str) {
     let mut r = PADS.lock().unwrap();
@@ -253,6 +469,19 @@ pub fn cursor_owner() -> Option<String> {
         return Some(want);
     }
     r.first().map(|p| p.identity.clone())
+}
+
+/// 1-based player slot for `identity` in the current player order
+/// (configured P1 first, then connection order). 0 when not live.
+pub fn player_slot(identity: &str) -> usize {
+    let r = PADS.lock().unwrap();
+    let want = configured_p1();
+    let mut ids: Vec<&str> = r.iter().map(|p| p.identity.as_str()).collect();
+    if let Some(i) = ids.iter().position(|x| *x == want) {
+        let e = ids.remove(i);
+        ids.insert(0, e);
+    }
+    ids.iter().position(|x| *x == identity).map(|i| i + 1).unwrap_or(0)
 }
 
 /// True when this pad is the USB audio pad (the first live DualSense
@@ -432,13 +661,20 @@ pub fn collect_status(cfg_path: &std::path::Path) -> Status {
         let r = PADS.lock().unwrap();
         let mut v: Vec<PadSnapshot> = r
             .iter()
-            .map(|p| PadSnapshot {
-                identity: p.identity.clone(),
-                model: p.model.to_owned(),
-                transport: p.transport.to_owned(),
-                battery: p.battery.map(|(b, _)| b),
-                charging: p.battery.map(|(_, c)| c.as_str().to_owned()),
-                p1: false,
+            .map(|p| {
+                let pc = s.pads.pad.get(&p.identity);
+                PadSnapshot {
+                    identity: p.identity.clone(),
+                    model: p.model.to_owned(),
+                    transport: p.transport.to_owned(),
+                    battery: p.battery.map(|(b, _)| b),
+                    charging: p.battery.map(|(_, c)| c.as_str().to_owned()),
+                    p1: false,
+                    name: pc.map(|x| x.name.clone()).unwrap_or_default(),
+                    color: snapshot_color(pc.map(|x| x.color.as_str()).unwrap_or("auto")),
+                    ignored: false,
+                    identifying: pad_identifying(&p.identity),
+                }
             })
             .collect();
         drop(r);
@@ -456,6 +692,10 @@ pub fn collect_status(cfg_path: &std::path::Path) -> Status {
                     battery: bat.map(|(b, _)| b),
                     charging: bat.map(|(_, c)| c.as_str().to_owned()),
                     p1: true,
+                    name: String::new(),
+                    color: String::new(),
+                    ignored: false,
+                    identifying: false,
                 });
             }
         }
@@ -506,6 +746,24 @@ pub fn collect_status(cfg_path: &std::path::Path) -> Status {
         volume: vol.1,
         muted: vol.2,
         pads,
+        ignored_pads: ignored_list(),
+        caps: vec!["pad".to_owned()],
+    }
+}
+
+/// Snapshot color: "" for auto/none, the preset name, or lowercase
+/// `#rrggbb`.
+fn snapshot_color(raw: &str) -> String {
+    let c = raw.trim().to_ascii_lowercase();
+    match c.as_str() {
+        "" | "auto" | "none" | "off" => String::new(),
+        other => {
+            if crate::config::preset_color(other).is_some() || crate::config::parse_hex_color(other).is_some() {
+                other.to_owned()
+            } else {
+                String::new()
+            }
+        }
     }
 }
 
@@ -617,6 +875,12 @@ pub fn do_reload(
     if fresh.pads.p1 != base.pads.p1 {
         applied.push("pads.p1");
     }
+    if fresh.pads.pad != base.pads.pad {
+        applied.push("pads.pad");
+    }
+    if fresh.pads.style != base.pads.style {
+        applied.push("pads.style");
+    }
     if fresh.ps.mode != base.ps.mode {
         pending.push("ps.mode");
     }
@@ -653,6 +917,14 @@ pub fn do_reload(
 struct In {
     v: u32,
     cmd: String,
+    #[serde(default)]
+    pad: String,
+    #[serde(default)]
+    value: String,
+    #[serde(default)]
+    weak: Option<u8>,
+    #[serde(default)]
+    strong: Option<u8>,
 }
 
 fn out_hello() -> serde_json::Value {
@@ -965,7 +1237,7 @@ fn session_loop(srv: Arc<Srv>, c: Arc<Client>) -> impl FnOnce() {
                         "protocol mismatch: client v{}, daemon v{}",
                         m.v, PROTO
                     )),
-                    Ok(m) => dispatch(&srv, &m.cmd),
+                    Ok(m) => dispatch(&srv, &m),
                     Err(e) => out_error(&format!("bad json: {e}")),
                 };
                 if !c.write(&reply) {
@@ -980,7 +1252,16 @@ fn session_loop(srv: Arc<Srv>, c: Arc<Client>) -> impl FnOnce() {
     }
 }
 
-fn dispatch(srv: &Srv, cmd: &str) -> serde_json::Value {
+fn pad_reply(cmd: &str, pad: &str) -> serde_json::Value {
+    serde_json::json!({ "event": cmd, "ok": true, "pad": pad })
+}
+
+fn pad_error(cmd: &str, what: &str, msg: &str) -> serde_json::Value {
+    serde_json::json!({ "event": "error", "cmd": cmd, "what": what, "msg": msg })
+}
+
+fn dispatch(srv: &Srv, m: &In) -> serde_json::Value {
+    let cmd = m.cmd.as_str();
     match cmd {
         "get-status" => out_status(&srv.shared.status.lock().unwrap()),
         "reload" => out_reload(&(srv.reload.lock().unwrap())()),
@@ -997,8 +1278,123 @@ fn dispatch(srv: &Srv, cmd: &str) -> serde_json::Value {
             NAV_ON.store(on, Ordering::Relaxed);
             serde_json::json!({ "event": "nav-state", "on": on })
         }
+        "pad-disconnect" | "pad-identify" | "pad-rumble" => {
+            let Some(ctl) = pad_ctl(&m.pad) else {
+                return pad_error(cmd, "pad-not-live", "pad not live");
+            };
+            match cmd {
+                "pad-disconnect" => ctl
+                    .disconnect
+                    .store(true, std::sync::atomic::Ordering::Relaxed),
+                "pad-identify" => ctl.enqueue(PdVerb::Identify),
+                "pad-rumble" => ctl.enqueue(PdVerb::Rumble {
+                    weak: m.weak.unwrap_or(160),
+                    strong: m.strong.unwrap_or(160),
+                }),
+                _ => unreachable!(),
+            }
+            poke_status();
+            pad_reply(cmd, &m.pad)
+        }
+        "pad-enable" => {
+            remove_ignored(&m.pad);
+            poke_status();
+            pad_reply(cmd, &m.pad)
+        }
+        "pad-color" | "pad-name" => {
+            if !crate::config::valid_pad_identity(&m.pad) {
+                return pad_error(cmd, "bad-pad", "invalid pad identity");
+            }
+            let (key, value) = if cmd == "pad-color" {
+                if !crate::config::valid_pad_color(&m.value) {
+                    return pad_error(cmd, "bad-value", "invalid color");
+                }
+                ("color", m.value.as_str())
+            } else {
+                if !crate::config::valid_pad_name(&m.value) {
+                    return pad_error(cmd, "bad-value", "invalid name");
+                }
+                ("name", m.value.as_str())
+            };
+            if let Err(e) = update_pad_config(&m.pad, key, value) {
+                return pad_error(cmd, "config", &e);
+            }
+            let r = (srv.reload.lock().unwrap())();
+            if !r.ok {
+                return pad_error(cmd, "config", &r.error);
+            }
+            pad_reply(cmd, &m.pad)
+        }
         other => out_error(&format!("unknown cmd: {other}")),
     }
+}
+
+// ----------------------------------------------------- pad config edits
+
+/// Path of the running config.toml (set once by the daemon).
+static CFG_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+pub fn set_config_path(path: &std::path::Path) {
+    *CFG_PATH.lock().unwrap() = Some(path.to_path_buf());
+}
+
+/// Format-preserving update of `[pads.pad."<identity>"] <key> = "<value>"`
+/// (appends the table when absent). The daemon has no toml_edit; this
+/// only touches the one line.
+pub fn upsert_pad_cfg_text(text: &str, identity: &str, key: &str, value: &str) -> String {
+    let header = format!("[pads.pad.\"{}\"]", identity);
+    let line = format!("{} = \"{}\"", key, value);
+    let mut lines: Vec<String> = text.lines().map(|s| s.to_string()).collect();
+    let found = lines.iter().position(|l| l.trim() == header);
+    if let Some(h) = found {
+        let mut end = lines.len();
+        for (i, l) in lines.iter().enumerate().skip(h + 1) {
+            if l.trim_start().starts_with('[') {
+                end = i;
+                break;
+            }
+        }
+        let mut replaced = false;
+        for l in lines.iter_mut().take(end).skip(h + 1) {
+            let t = l.trim_start();
+            if let Some(rest) = t.strip_prefix(key) {
+                if rest.trim_start().starts_with('=') {
+                    *l = line.clone();
+                    replaced = true;
+                    break;
+                }
+            }
+        }
+        if !replaced {
+            let mut ins = h + 1;
+            for i in (h + 1)..end {
+                if !lines[i].trim().is_empty() {
+                    ins = i + 1;
+                }
+            }
+            lines.insert(ins, line);
+        }
+    } else {
+        if lines.last().map(|l| !l.trim().is_empty()).unwrap_or(false) {
+            lines.push(String::new());
+        }
+        lines.push(header);
+        lines.push(line);
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+fn update_pad_config(identity: &str, key: &str, value: &str) -> Result<(), String> {
+    let path = CFG_PATH
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "config path unknown".to_string())?;
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let next = upsert_pad_cfg_text(&text, identity, key, value);
+    std::fs::write(&path, next).map_err(|e| e.to_string())
 }
 
 fn cleanup(c: &Arc<Client>) {
@@ -1095,6 +1491,8 @@ mod tests {
             volume: 64,
             muted: false,
             pads: Vec::new(),
+            ignored_pads: Vec::new(),
+            caps: Vec::new(),
         };
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v["transport"], "bt");
@@ -1249,6 +1647,7 @@ mod tests {
         *RUNNING_CFG.lock().unwrap() = Some(crate::config::Settings {
             pads: crate::config::PadsCfg {
                 p1: "dsusb".into(),
+                ..Default::default()
             },
             ..Default::default()
         });
@@ -1258,6 +1657,7 @@ mod tests {
         *RUNNING_CFG.lock().unwrap() = Some(crate::config::Settings {
             pads: crate::config::PadsCfg {
                 p1: "ghost".into(),
+                ..Default::default()
             },
             ..Default::default()
         });
@@ -1275,6 +1675,7 @@ mod tests {
         *RUNNING_CFG.lock().unwrap() = Some(crate::config::Settings {
             pads: crate::config::PadsCfg {
                 p1: "dsusb".into(),
+                ..Default::default()
             },
             ..Default::default()
         });
@@ -1287,5 +1688,31 @@ mod tests {
         pad_disconnected("ds4usb");
         pad_disconnected("dsbt");
         pad_disconnected("dsusb");
+    }
+
+    #[test]
+    fn pad_cfg_text_upsert_updates_or_appends_the_table() {
+        let base = "[pads]\np1 = ''\n\n[gui]\ncircle_confirm = true\n";
+        let a = upsert_pad_cfg_text(base, "abc", "name", "Couch");
+        assert!(a.contains("[pads.pad.\"abc\"]\nname = \"Couch\""));
+        let b = upsert_pad_cfg_text(&a, "abc", "color", "blue");
+        assert!(b.contains("[pads.pad.\"abc\"]\nname = \"Couch\"\ncolor = \"blue\""));
+        let c = upsert_pad_cfg_text(&b, "abc", "name", "Desk");
+        assert!(c.contains("name = \"Desk\""));
+        assert!(!c.contains("name = \"Couch\""));
+        // The result still parses as a full config.
+        let s: crate::config::Settings = toml::from_str(&c).unwrap();
+        assert_eq!(s.pads.pad["abc"].name, "Desk");
+        assert_eq!(s.pads.pad["abc"].color, "blue");
+        assert!(s.gui.circle_confirm);
+    }
+
+    #[test]
+    fn ignore_set_round_trips() {
+        add_ignored("pad-x");
+        assert!(is_ignored("pad-x"));
+        assert!(ignored_list().contains(&"pad-x".to_owned()));
+        assert!(remove_ignored("pad-x"));
+        assert!(!is_ignored("pad-x"));
     }
 }

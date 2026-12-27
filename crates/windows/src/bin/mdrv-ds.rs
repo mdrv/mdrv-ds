@@ -1194,6 +1194,7 @@ fn daemon() -> i32 {
         let reload_engine = engine.clone();
         let shot_path = cfg_path.clone();
         mdrv_ds::pipe::seed_baseline(&cfg);
+        mdrv_ds::pipe::set_config_path(&cfg_path);
         mdrv_ds::pipe::spawn(
             shared.clone(),
             Box::new(move || mdrv_ds::pipe::do_reload(&shared, &reload_path, &reload_engine)),
@@ -1290,7 +1291,7 @@ fn daemon() -> i32 {
     loop {
         let known = serviced.lock().unwrap().clone();
         for p in pad::find_pads() {
-            if known.contains(&p.identity) {
+            if known.contains(&p.identity) || mdrv_ds::pipe::is_ignored(&p.identity) {
                 continue;
             }
             serviced.lock().unwrap().push(p.identity.clone());
@@ -1325,8 +1326,26 @@ fn pad_reader(
     // smaller than InputReportByteLength (DS4 BT collections need
     // more than the old fixed 128 — os error 1784).
     let mut buf = vec![0u8; p.input_report_len.max(128) as usize];
-    let usb = mdrv_ds::bt::Transport::from_path(&p.path) == mdrv_ds::bt::Transport::Usb;
+    let transport = mdrv_ds::bt::Transport::from_path(&p.path);
+    let usb = transport == mdrv_ds::bt::Transport::Usb;
     mdrv_ds::pipe::pad_connected(&p.identity, p.model.name(), if usb { "usb" } else { "bt" });
+    let ctl = match mdrv_ds::pipe::PadCtl::open(
+        &p.identity,
+        p.model,
+        transport,
+        &p.path,
+        p.output_report_len as usize,
+        p.feature_report_len as usize,
+    ) {
+        Ok(c) => {
+            mdrv_ds::pipe::register_pad_ctl(c.clone());
+            Some(c)
+        }
+        Err(e) => {
+            mdrv_ds::logln(&format!("[daemon] pad ctl open failed: {e}"));
+            None
+        }
+    };
     mdrv_ds::logln(&format!(
         "[daemon] pad connected: {} [{} {}] ({})",
         p.model.name(),
@@ -1398,6 +1417,7 @@ fn pad_reader(
         }
     };
     let mut mode_check = Instant::now() - Duration::from_secs(1);
+    let mut style_hash: Option<u64> = None;
     let mut nav_was = false;
     let mut dash = mdrv_ds::dashnav::DashNav::default();
     let mut dash_was = false;
@@ -1457,6 +1477,18 @@ fn pad_reader(
                     audio = mdrv_ds::pipe::is_audio_pad(&p.identity);
                     cursor = mdrv_ds::pipe::cursor_owner().as_deref() == Some(p.identity.as_str());
                     routing.store(audio, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(c) = &ctl {
+                        if c.take_disconnect() {
+                            pad_disconnect(c, &p, usb);
+                            break;
+                        }
+                        let force = c.dirty.swap(false, std::sync::atomic::Ordering::Relaxed);
+                        apply_pad_style(c, &p.identity, &mut style_hash, force);
+                        for v in c.take_verbs() {
+                            let c2 = c.clone();
+                            std::thread::spawn(move || mdrv_ds::pipe::run_pad_verb(c2, v));
+                        }
+                    }
                 }
                 let fired = engine.lock().unwrap().step(&buf[..n], shape);
                 for (btn, action, is_repeat) in fired {
@@ -1547,7 +1579,99 @@ fn pad_reader(
         p.model.name()
     ));
     mdrv_ds::pipe::unregister_chord_engine(&engine);
+    mdrv_ds::pipe::unregister_pad_ctl(&p.identity);
     drop_pad(&p.identity, &routing, &serviced);
+}
+
+/// Writes the resolved lightbar/player-LED style when it changed (or
+/// when a verb asked for a re-assert). `style = "off"` / `color =
+/// "none"` write nothing.
+fn apply_pad_style(
+    ctl: &std::sync::Arc<mdrv_ds::pipe::PadCtl>,
+    identity: &str,
+    hash: &mut Option<u64>,
+    force: bool,
+) {
+    let Some(cfg) = mdrv_ds::pipe::touch_settings() else {
+        return;
+    };
+    let slot = mdrv_ds::pipe::player_slot(identity).max(1);
+    let rgb = cfg.pads.resolve_color(identity, slot);
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |h: &mut u64, b: u64| {
+        *h ^= b;
+        *h = h.wrapping_mul(0x100_0000_01b3);
+    };
+    match rgb {
+        Some((r, g, b)) => {
+            mix(&mut h, 1);
+            mix(&mut h, r as u64);
+            mix(&mut h, g as u64);
+            mix(&mut h, b as u64);
+        }
+        None => mix(&mut h, 0),
+    }
+    mix(&mut h, slot as u64);
+    mix(
+        &mut h,
+        match ctl.model {
+            pad::PadModel::DualSense => 1,
+            pad::PadModel::DualShock4 => 2,
+        },
+    );
+    if !force && *hash == Some(h) {
+        return;
+    }
+    *hash = Some(h);
+    let Some((r, g, b)) = rgb else {
+        return;
+    };
+    let res = match ctl.model {
+        pad::PadModel::DualSense => {
+            let mut st = mdrv_ds::bt::StateBlock::new();
+            st.color_only(r, g, b);
+            st.player_led_pattern(slot);
+            st.led_brightness(2);
+            ctl.writer.lock().unwrap().write_state(&st)
+        }
+        pad::PadModel::DualShock4 => {
+            let rep = mdrv_ds::bt::ds4_report(ctl.transport, ctl.output_len, 0, 0, (r, g, b), None);
+            ctl.writer.lock().unwrap().write_raw(&rep)
+        }
+    };
+    if let Err(e) = res {
+        mdrv_ds::logln(&format!("[daemon] pad lightbar write failed: {e}"));
+    }
+    *ctl.rgb.lock().unwrap() = (r, g, b);
+}
+
+/// Per-pad Disconnect. USB pads are soft-ignored (dropped and skipped by
+/// enumeration until Re-enable). Bluetooth DualSense gets the 0x08
+/// power-off feature report (IOCTL fallback); DS4 gets the Bluetooth
+/// disconnect IOCTL.
+fn pad_disconnect(ctl: &std::sync::Arc<mdrv_ds::pipe::PadCtl>, p: &pad::PadInfo, usb: bool) {
+    if usb {
+        mdrv_ds::pipe::add_ignored(&p.identity);
+        mdrv_ds::pipe::poke_status();
+        mdrv_ds::logln(&format!("[daemon] pad soft-disconnected: {}", p.identity));
+        return;
+    }
+    match p.model {
+        pad::PadModel::DualSense => {
+            let rep = mdrv_ds::bt::power_off_dualsense(ctl.feature_len);
+            let ok = ctl.writer.lock().unwrap().set_feature(&rep).is_ok();
+            if !ok {
+                mdrv_ds::logln("[daemon] DualSense power-off feature failed; trying BT disconnect");
+                let _ = mdrv_ds::bt::disconnect_bluetooth(&p.path);
+            }
+        }
+        pad::PadModel::DualShock4 => {
+            if !mdrv_ds::bt::disconnect_bluetooth(&p.path) {
+                mdrv_ds::logln("[daemon] DS4 Bluetooth disconnect failed");
+            }
+        }
+    }
+    mdrv_ds::logln(&format!("[daemon] pad disconnected: {}", p.identity));
 }
 
 /// Removes a dead pad everywhere: routing gate, registry, serviced

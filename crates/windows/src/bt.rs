@@ -41,6 +41,39 @@ pub fn crc32_seed(seed: u8, data: &[u8]) -> u32 {
     !crc
 }
 
+/// Extracts the 12-hex-digit Bluetooth MAC from a BTHENUM device path
+/// instance (display order, e.g. `a453854cdafd`).
+pub fn mac_from_path(path: &str) -> Option<u64> {
+    let bytes = path.as_bytes();
+    let is_hex = |b: u8| b.is_ascii_hexdigit();
+    let mut i = 0;
+    while i < bytes.len() {
+        if is_hex(bytes[i]) && (i == 0 || !is_hex(bytes[i - 1])) {
+            let mut j = i;
+            while j < bytes.len() && is_hex(bytes[j]) {
+                j += 1;
+            }
+            if j - i >= 12 && (j == bytes.len() || !is_hex(bytes[j])) {
+                let s = std::str::from_utf8(&bytes[i..i + 12]).ok()?;
+                return u64::from_str_radix(s, 16).ok();
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Drops a Bluetooth pad's link by its path MAC (DS4 power-off path and
+/// DualSense feature-report fallback).
+pub fn disconnect_bluetooth(path: &str) -> bool {
+    match mac_from_path(path) {
+        Some(addr) => crate::ffi::bt_disconnect_addr(addr),
+        None => false,
+    }
+}
+
 pub fn put_crc(report: &mut [u8]) {
     let n = report.len();
     let crc = crc32_seed(0xA2, &report[..n - 4]);
@@ -63,6 +96,87 @@ pub fn ds4_keepalive_report() -> Vec<u8> {
     r[1] = 0xC0;
     put_crc(&mut r);
     r
+}
+
+/// Output report length of the DualShock4 over USB (report 0x05).
+pub const DS4_REPORT_0X05_USB: usize = 32;
+
+/// One DualShock4 output report with the common 11-byte block (rumble,
+/// lightbar, blink). `transport` picks the envelope: USB 0x05 at [0]
+/// with the common block at [1..12]; BT 0x11 with [1]=0xC0 and the
+/// common block at [3..14], CRC-32 at the tail. `usb_len` is the
+/// collection's exact output report length (32 on DS4 v2; never padded
+/// to 48). `blink` is (on, off) in 2.5 ms units, or None for steady.
+pub fn ds4_report(
+    transport: Transport,
+    usb_len: usize,
+    weak: u8,
+    strong: u8,
+    rgb: (u8, u8, u8),
+    blink: Option<(u8, u8)>,
+) -> Vec<u8> {
+    let (mut r, base) = match transport {
+        Transport::Usb => (vec![0u8; usb_len.max(DS4_REPORT_0X05_USB)], 1usize),
+        Transport::Bt => {
+            let mut r = vec![0u8; DS4_REPORT_0X11];
+            r[1] = 0xC0;
+            (r, 3usize)
+        }
+    };
+    if transport == Transport::Usb {
+        r[0] = 0x05;
+    } else {
+        r[0] = 0x11;
+    }
+    let mut flag0 = 0x03u8; // rumble + LED
+    if blink.is_some() {
+        flag0 |= 0x04;
+    }
+    r[base] = flag0;
+    r[base + 2] = weak; // right motor (weak)
+    r[base + 3] = strong; // left motor (strong)
+    r[base + 4] = rgb.0;
+    r[base + 5] = rgb.1;
+    r[base + 6] = rgb.2;
+    if let Some((on, off)) = blink {
+        r[base + 7] = on;
+        r[base + 8] = off;
+    }
+    if transport == Transport::Bt {
+        put_crc(&mut r);
+    }
+    r
+}
+
+/// DualSense Bluetooth power-off feature report (0x08). 47 bytes at the
+/// pad's feature length: [0]=0x08, [1]=0x02, zero body, CRC-32 seed 0x53
+/// over everything before the 4-byte little-endian tail. USB pads never
+/// get this report (soft-disconnect instead).
+pub fn power_off_dualsense(feature_len: usize) -> Vec<u8> {
+    let n = feature_len.max(47);
+    let mut r = vec![0u8; n];
+    r[0] = 0x08;
+    r[1] = 0x02;
+    let crc = crc32_seed(0x53, &r[..n - 4]);
+    r[n - 4..].copy_from_slice(&crc.to_le_bytes());
+    r
+}
+
+/// Identify pulse: `frames` RGB triples that fade the lightbar from
+/// dim to full and back (25 Hz, ~2.5 s for 63 frames).
+pub fn identify_pulse_frames(rgb: (u8, u8, u8), frames: usize) -> Vec<(u8, u8, u8)> {
+    let n = frames.max(1);
+    (0..n)
+        .map(|i| {
+            let t = i as f32 / n as f32;
+            let s = 0.12 + 0.88 * (0.5 - 0.5 * (std::f32::consts::TAU * t).cos());
+            (
+                (rgb.0 as f32 * s) as u8,
+                (rgb.1 as f32 * s) as u8,
+                (rgb.2 as f32 * s) as u8,
+            )
+        })
+        .collect()
 }
 
 // ---- Transport -----------------------------------------------------------
@@ -124,8 +238,15 @@ pub const VF0_SPEAKER_VOLUME: u8 = 0x20;
 pub const VF0_MIC_VOLUME: u8 = 0x40;
 pub const VF0_AUDIO_CONTROL: u8 = 0x80;
 pub const VF1_PLAYER_LEDS: u8 = 0x10;
-pub const VF1_LED_COLOR: u8 = 0x40;
+/// Lightbar color enable (bit 2 of valid_flag1). Was wrongly 0x40, which
+/// is vibration attenuation: lightbar writes never took effect.
+pub const VF1_LED_COLOR: u8 = 0x04;
+/// Vibration attenuation enable (bit 6 of valid_flag1).
+pub const VF1_VIBRATION_ATTENUATION: u8 = 0x40;
 pub const VF1_AUDIO_CONTROL2: u8 = 0x80;
+pub const VF2_LED_BRIGHTNESS: u8 = 0x01;
+/// Player-LED bit patterns for player slots 1..=5 (off outside that).
+pub const PLAYER_LED_PATTERNS: [u8; 5] = [0x04, 0x0A, 0x15, 0x1B, 0x1F];
 
 /// Offsets inside the 47-byte common state block, per dualshock-tools'
 /// verified DS5OutputStruct.pack() and mdrv-ds volume_report.
@@ -140,6 +261,8 @@ const O_TRIGGER_R_MODE: usize = 22;
 const O_TRIGGER_L_PARAM: usize = 23;
 const O_TRIGGER_R_PARAM: usize = 33;
 const O_AUDIO_CONTROL2: usize = 37;
+const O_VALID_FLAG2: usize = 38;
+const O_LED_BRIGHTNESS: usize = 42;
 const O_PLAYER_LEDS: usize = 43;
 const O_LED_R: usize = 44;
 const O_LED_G: usize = 45;
@@ -177,6 +300,34 @@ impl StateBlock {
     pub fn player_leds(&mut self, bits: u8) -> &mut Self {
         self.0[O_PLAYER_LEDS] = bits;
         self.0[1] |= VF1_PLAYER_LEDS;
+        self
+    }
+
+    /// Player-LED pattern for a 1-based player slot (1..=5); 0 = off.
+    pub fn player_led_pattern(&mut self, slot: usize) -> &mut Self {
+        let bits = if (1..=5).contains(&slot) {
+            PLAYER_LED_PATTERNS[slot - 1]
+        } else {
+            0
+        };
+        self.player_leds(bits)
+    }
+
+    /// LED brightness 0 (dim) ..= 2 (bright).
+    pub fn led_brightness(&mut self, level: u8) -> &mut Self {
+        self.0[O_LED_BRIGHTNESS] = level.min(2);
+        self.0[O_VALID_FLAG2] |= VF2_LED_BRIGHTNESS;
+        self
+    }
+
+    /// Lightbar only (no rumble, no player LEDs): a color refresh that
+    /// leaves other outputs alone.
+    pub fn color_only(&mut self, r: u8, g: u8, b: u8) -> &mut Self {
+        self.0[0] = 0;
+        self.0[1] = VF1_LED_COLOR;
+        self.0[O_LED_R] = r;
+        self.0[O_LED_G] = g;
+        self.0[O_LED_B] = b;
         self
     }
 
@@ -382,10 +533,30 @@ impl PadWriter {
             .open(Path::new(path))?;
         Ok(PadWriter {
             transport: Transport::from_path(path),
-            out_len: out_len.max(48),
+            // Exact collection length: DS4 USB reports are 32 bytes and
+            // must not be padded to 48. Fall back to 48 only when the
+            // caps report nothing.
+            out_len: if out_len == 0 { 48 } else { out_len },
             file,
             seq: 0,
         })
+    }
+
+    /// Sends a HID feature report (HidD_SetFeature) on the same handle.
+    pub fn set_feature(&mut self, report: &[u8]) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        let ok = unsafe {
+            crate::ffi::HidD_SetFeature(
+                self.file.as_raw_handle() as isize,
+                report.as_ptr() as *mut std::ffi::c_void,
+                report.len() as u32,
+            )
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
     }
 
     pub fn report_len(&self) -> usize {

@@ -142,6 +142,126 @@ impl Default for DaemonCfg {
 #[serde(default)]
 pub struct PadsCfg {
     pub p1: String,
+    /// Per-pad preferences keyed by stable identity (quoted TOML keys).
+    pub pad: std::collections::HashMap<String, PadPadCfg>,
+    /// Global lightbar style: `auto` (player colors) or `off` (never
+    /// write LEDs).
+    pub style: PadStyle,
+}
+
+/// Global lightbar style ([pads] style).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PadStyle {
+    #[default]
+    Auto,
+    Off,
+}
+
+/// Per-pad preferences ([pads.pad."<identity>"]).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct PadPadCfg {
+    /// Friendly name shown on the dashboard (empty = default model name).
+    pub name: String,
+    /// `auto` (player color), `none`/`off` (leave the lightbar alone),
+    /// a preset name (`blue`/`red`/`green`/`pink`), or `#rrggbb`.
+    pub color: String,
+}
+
+impl Default for PadPadCfg {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            color: "auto".into(),
+        }
+    }
+}
+
+/// Sony player palette (vivid): P1 blue, P2 red, P3 green, P4 pink.
+pub const PLAYER_COLORS: [(u8, u8, u8); 4] = [
+    (0x00, 0x00, 0xFF),
+    (0xFF, 0x00, 0x00),
+    (0x00, 0xFF, 0x00),
+    (0x80, 0x00, 0x80),
+];
+
+/// Preset names accepted in `[pads.pad] color` (matching the dashboard's
+/// Light cycle).
+pub fn preset_color(name: &str) -> Option<(u8, u8, u8)> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "blue" => Some((0x00, 0x00, 0xFF)),
+        "red" => Some((0xFF, 0x00, 0x00)),
+        "green" => Some((0x00, 0xFF, 0x00)),
+        "pink" => Some((0x80, 0x00, 0x80)),
+        _ => None,
+    }
+}
+
+/// Parses `#rrggbb`.
+pub fn parse_hex_color(s: &str) -> Option<(u8, u8, u8)> {
+    let s = s.trim();
+    let h = s.strip_prefix('#')?;
+    if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+/// Validates a pad identity for use as a TOML table key.
+pub fn valid_pad_identity(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 48
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ' ' | ':' | '&'))
+}
+
+/// Validates a friendly pad name (≤ 24 chars, no control chars/`"`/`\`).
+pub fn valid_pad_name(name: &str) -> bool {
+    name.chars().count() <= 24
+        && !name
+            .chars()
+            .any(|c| c.is_control() || c == '"' || c == '\\')
+}
+
+/// Validates a `[pads.pad] color` value.
+pub fn valid_pad_color(color: &str) -> bool {
+    let c = color.trim().to_ascii_lowercase();
+    c == "auto"
+        || c == "none"
+        || c == "off"
+        || preset_color(&c).is_some()
+        || parse_hex_color(&c).is_some()
+}
+
+impl PadsCfg {
+    /// Resolved color for `identity`: (r, g, b) to write, `None` to leave
+    /// the lightbar alone. `slot` is the 1-based player slot (for auto).
+    pub fn resolve_color(&self, identity: &str, slot: usize) -> Option<(u8, u8, u8)> {
+        if self.style == PadStyle::Off {
+            return None;
+        }
+        let raw = self
+            .pad
+            .get(identity)
+            .map(|p| p.color.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "auto".into());
+        match raw.as_str() {
+            "" | "auto" => {
+                if (1..=PLAYER_COLORS.len()).contains(&slot) {
+                    Some(PLAYER_COLORS[slot - 1])
+                } else {
+                    None
+                }
+            }
+            "none" | "off" => None,
+            other => preset_color(other).or_else(|| parse_hex_color(other)),
+        }
+    }
 }
 
 /// BT audio output route. "auto" (default) follows the physical 3.5 mm
@@ -507,6 +627,18 @@ sound_file = ''
 toast_opacity = 50
 toast_pos = 'top-left'
 
+[pads]
+# Player 1 identity (stable pad id shown on the dashboard). Empty or
+# unknown = first connected pad.
+p1 = ''
+# Lightbar style: 'auto' (Sony player colors) or 'off' (never write LEDs).
+style = 'auto'
+
+# Per-pad preferences live in [pads.pad."<identity>"] tables:
+#   [pads.pad."a453854cdafd"]
+#   name = 'Couch'
+#   color = 'auto'        # 'auto' | 'none' | 'blue' | 'red' | 'green' | 'pink' | '#rrggbb'
+
 [gui]
 # The dashboard's pad layout. 'circle_confirm = true' (default) is the
 # PlayStation / Asian layout: Circle (○) selects, Cross (✕) goes back.
@@ -600,5 +732,34 @@ mod tests {
         assert_eq!(s.chords.map.get("r3").unwrap(), "mdrv:mouse-toggle");
         let e: Settings = toml::from_str("").unwrap();
         assert!(e.chords.map.is_empty());
+    }
+
+    #[test]
+    fn pads_cfg_parses_per_pad_tables_and_resolves_colors() {
+        let s: Settings = toml::from_str(
+            "[pads]\np1 = 'abc'\nstyle = 'auto'\n\n[pads.pad.\"abc\"]\nname = 'Couch'\ncolor = 'pink'\n\n[pads.pad.\"def\"]\ncolor = '#102030'\n",
+        )
+        .unwrap();
+        assert_eq!(s.pads.p1, "abc");
+        assert_eq!(s.pads.pad["abc"].name, "Couch");
+        assert_eq!(s.pads.resolve_color("abc", 1), Some((0x80, 0, 0x80)));
+        assert_eq!(s.pads.resolve_color("def", 2), Some((0x10, 0x20, 0x30)));
+        // Unknown pad follows the player slot.
+        assert_eq!(s.pads.resolve_color("xyz", 2), Some((0xFF, 0, 0)));
+        assert_eq!(s.pads.resolve_color("xyz", 9), None);
+        let off: Settings = toml::from_str("[pads]\nstyle = 'off'").unwrap();
+        assert_eq!(off.pads.resolve_color("abc", 1), None);
+        let none: Settings =
+            toml::from_str("[pads.pad.\"abc\"]\ncolor = 'none'").unwrap();
+        assert_eq!(none.pads.resolve_color("abc", 1), None);
+        assert_eq!(preset_color("blue"), Some((0, 0, 0xFF)));
+        assert!(valid_pad_identity("aa:bb cc&dd"));
+        assert!(!valid_pad_identity("bad\nid"));
+        assert!(valid_pad_name("Couch"));
+        assert!(!valid_pad_name("bad\"name"));
+        assert!(!valid_pad_name(&"x".repeat(25)));
+        assert!(valid_pad_color("auto"));
+        assert!(valid_pad_color("#00ffAA"));
+        assert!(!valid_pad_color("purple"));
     }
 }
