@@ -227,18 +227,23 @@ fn footer(ui: &Ui) -> View {
 fn hints(ui: &Ui) -> Vec<(&'static str, &'static str)> {
     let mut v = Vec::new();
     let pages = ui.nav.pages();
+    // PlayStation layout (the default): ○ selects, ✕ goes back. Off: the
+    // Xbox layout, ✕ selects and ○ goes back.
+    let circle_confirm = ui.knobs.get().circle_confirm;
+    let choose = if circle_confirm { "\u{25cb}" } else { "\u{2715}" };
+    let back = if circle_confirm { "\u{2715}" } else { "\u{25cb}" };
     if let Some(kind) = ui.nav.sheet().get() {
         if kind == Sheet::Value {
             v.push(("\u{23ce}", "Save"));
-            v.push(("\u{25cb}", "Cancel"));
+            v.push((back, "Cancel"));
             return v;
         }
         v.push(("\u{2191}\u{2193}\u{2190}\u{2192}", "Move"));
-        v.push(("\u{2715}", "Choose"));
+        v.push((choose, "Choose"));
         if pages > 1 {
             v.push(("L2 R2", "Page"));
         }
-        v.push(("\u{25cb}", "Close"));
+        v.push((back, "Close"));
         return v;
     }
     let cell = ui.nav.cell();
@@ -250,14 +255,14 @@ fn hints(ui: &Ui) -> Vec<(&'static str, &'static str)> {
     } else {
         v.push(("\u{2191}\u{2193}\u{2190}\u{2192}", "Move"));
         if cell.as_ref().is_some_and(|c| c.confirm.is_some()) {
-            v.push(("\u{2715}", "Select"));
+            v.push((choose, "Select"));
         }
     }
     if pages > 1 {
         v.push(("L2 R2", "Page"));
     }
     v.push((
-        "\u{25cb}",
+        back,
         if ui.nav.detail().get().is_some() {
             "Back"
         } else {
@@ -1202,7 +1207,7 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
     let Some(pad) = ui.pads().into_iter().find(|p| p.identity == id) else {
         ui.nav.set_screen_bands(page, b.take(), 1);
         return column().child(banner(
-            "That pad is gone. Circle returns to the list.",
+            "That pad is gone. Go back to the list.",
             true,
         ));
     };
@@ -1582,6 +1587,30 @@ fn main_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
                     2 => Appearance::Dark,
                     _ => Appearance::System,
                 });
+            }
+        },
+    ));
+    let band = b.band();
+    col = col.child(toggle(
+        ui,
+        b,
+        band,
+        "Circle to confirm",
+        "PlayStation style: ○ selects and ✕ goes back. Off: ✕ selects and ○ goes back. \
+         The keyboard never swaps: Enter confirms, Esc goes back.",
+        {
+            let k = ui.knobs.clone();
+            move || k.get().circle_confirm
+        },
+        {
+            let ui = ui.clone();
+            let k = ui.knobs.clone();
+            move || {
+                ui.edit(
+                    "gui",
+                    "circle_confirm",
+                    if k.get().circle_confirm { "false" } else { "true" },
+                );
             }
         },
     ));

@@ -49,6 +49,8 @@ pub struct Knobs {
     pub bt_gain: f64,
     pub toast_opacity: u8,
     pub toast_pos: String,
+    /// Circle selects and Cross goes back (PlayStation style, the default).
+    pub circle_confirm: bool,
 }
 
 impl Default for Knobs {
@@ -75,6 +77,7 @@ impl Default for Knobs {
             bt_gain: 1.0,
             toast_opacity: 50,
             toast_pos: "top-left".to_owned(),
+            circle_confirm: true,
         }
     }
 }
@@ -126,7 +129,22 @@ pub fn read_knobs(src: Option<&str>) -> Knobs {
     k.bt_gain = num("bt", "haptic_gain").unwrap_or(k.bt_gain);
     k.toast_opacity = read_capture_toast_opacity(src);
     k.toast_pos = read_capture_toast_pos(src);
+    k.circle_confirm = flag("gui", "circle_confirm").unwrap_or(k.circle_confirm);
     k
+}
+
+/// A pad button as the dashboard's Confirm / Circle (back). With the
+/// PlayStation layout (`circle_confirm`) Circle selects and Cross goes
+/// back, so the two swap; everything else passes through.
+pub fn pad_key(k: NavKey, circle_confirm: bool) -> NavKey {
+    if !circle_confirm {
+        return k;
+    }
+    match k {
+        NavKey::Confirm => NavKey::Circle,
+        NavKey::Circle => NavKey::Confirm,
+        other => other,
+    }
 }
 
 /// The state every screen reads and the ways back to the daemon.
@@ -274,9 +292,14 @@ impl Ui {
                 .to_owned(),
         );
         lines.push(
-            "Cross selects. Circle goes back, then hides the window. Options opens the \
-             menu. Share takes a screenshot. Triangle opens this help."
-                .to_owned(),
+            if self.knobs.get().circle_confirm {
+                "Circle selects. Cross goes back, then hides the window. Options opens the \
+                 menu. Share takes a screenshot. Triangle opens this help."
+            } else {
+                "Cross selects. Circle goes back, then hides the window. Options opens the \
+                 menu. Share takes a screenshot. Triangle opens this help."
+            }
+            .to_owned(),
         );
         lines.push(
             "Keyboard: the arrows, Enter, Esc, Tab and Shift+Tab (L1 / R1), [ and ] (L2 / R2), \
@@ -426,9 +449,10 @@ pub fn tick(ui: &Ui, seen: &Cell<u64>, focus_for: &Cell<u32>, nav_on: &Cell<bool
         ui.cell.lock().unwrap().nav_wanted = focus;
         ui.cmds.lock().unwrap().push_back(Cmd::Nav(focus));
     }
+    let circle_confirm = ui.knobs.get().circle_confirm;
     for code in keys {
         if let Some(k) = NavKey::parse(&code) {
-            ui.key(k);
+            ui.key(pad_key(k, circle_confirm));
         }
     }
     ui.nav.sync();
@@ -478,8 +502,37 @@ mod tests {
         assert!(k.bt_audio);
         assert_eq!(k.toast_opacity, 70);
         assert_eq!(k.toast_pos, "bottom-right");
+        assert!(k.circle_confirm, "circle selects by default");
         assert_eq!(read_knobs(None), Knobs::default());
         assert_eq!(read_knobs(Some("not toml")), Knobs::default());
+        assert!(!read_knobs(Some("[gui]\ncircle_confirm = false\n")).circle_confirm);
+        assert!(read_knobs(Some("[gui]\ncircle_confirm = true\n")).circle_confirm);
+    }
+
+    #[test]
+    fn circle_confirm_swaps_only_confirm_and_back() {
+        assert_eq!(pad_key(NavKey::Confirm, true), NavKey::Circle);
+        assert_eq!(pad_key(NavKey::Circle, true), NavKey::Confirm);
+        assert_eq!(pad_key(NavKey::Confirm, false), NavKey::Confirm);
+        assert_eq!(pad_key(NavKey::Circle, false), NavKey::Circle);
+        for k in [
+            NavKey::Up,
+            NavKey::Down,
+            NavKey::Left,
+            NavKey::Right,
+            NavKey::Triangle,
+            NavKey::Square,
+            NavKey::Options,
+            NavKey::Share,
+            NavKey::L1,
+            NavKey::R1,
+            NavKey::L2,
+            NavKey::R2,
+            NavKey::L3,
+            NavKey::R3,
+        ] {
+            assert_eq!(pad_key(k, true), k);
+        }
     }
 
     #[test]

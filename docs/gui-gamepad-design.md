@@ -397,12 +397,18 @@ band does nothing (clamp). This removes an entire scope and a whole class of
 
 ### 2.5 Cross / circle semantics and edge behavior
 
-- **Cross** = the cell's primary action (toggle, open picker, run action, Make P1,
-  enter sheet). **Circle** = back, one level at a time: inside a sheet it closes
-  the sheet; on the Pads detail it returns to the Pads list; on any root screen
-  it **hides the dashboard window** (the console idiom — ○ backs out of the
-  settings app; it mirrors the PS+Triangle toggle chord, and hiding never loses
-  state). Square: unused on root screens (reserved; chords claim PS+Square).
+**Circle-to-confirm is the default** (PlayStation / Asian layout, `[gui]
+circle_confirm = true` in `config.toml`): **○** is the cell's primary action
+(toggle, open picker, run action, Make P1, enter sheet) and **✕** is back, one
+level at a time: inside a sheet it closes the sheet; on the Pads detail it
+returns to the Pads list; on any root screen it **hides the dashboard window**
+(the console idiom — back out of the settings app; it mirrors the
+PS+Triangle toggle chord, and hiding never loses state). Setting
+`[gui] circle_confirm = false` (or the "Circle to confirm" toggle on the System
+tab) switches to the Xbox layout: ✕ selects and ○ goes back. The footer glyphs
+follow the setting (`○ Select` / `✕ Hide` or `✕ Select` / `○ Hide`); the
+keyboard never swaps — `Enter` always confirms and `Esc` always goes back.
+Square: unused on root screens (reserved; chords claim PS+Square).
 - **Options (≡)** opens the current tab's command sheet: the rare actions of that
   tab (e.g. Now: Restart daemon, Reload config, Open config file, Restore backup,
   Theme). This keeps bodies clean; the footer announces it.
@@ -474,8 +480,8 @@ or glyph-only.
 | D-pad / L-stick ←→ | move cell / adjust value | shown on adjustable cells: `←→ adjust` |
 | L1 / R1 | previous / next tab | `L1 ◀` / `▶ R1` strip glyphs |
 | L2 / R2 | coarse step (adjustable) / page ◀▶ (paged screens) | `L2 R2 ±5` or `L2 R2 page` |
-| ✕ (cross) | select / apply | `✕ Select` |
-| ○ (circle) | back; on root: hide window | `○ Hide` |
+| ○ (circle) | select / apply (default; `circle_confirm = false` swaps with ✕) | `○ Select` |
+| ✕ (cross) | back; on root: hide window (default; swapped when `circle_confirm = false`) | `✕ Hide` |
 | △ (triangle) | help sheet for focused cell | `△ Help` |
 | □ (square) | — (reserved; PS+□ pins the game) | not shown |
 | Options ≡ | tab command sheet | `≡ Menu` |
