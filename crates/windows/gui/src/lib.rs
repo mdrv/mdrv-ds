@@ -33,7 +33,8 @@ use nsh_core::geometry::{Points, Size};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
+use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -629,13 +630,42 @@ fn chord_set_and_reload(button: &str, action: Option<&str>, cmds: &CmdQ) -> Stri
 
 // --------------------------------------------------- pipe client
 
+// The GUI polls the pipe the way the daemon's session_loop does: a
+// blocking read would park the pipe's file object and stall the
+// command writes that share it.
+unsafe extern "system" {
+    fn PeekNamedPipe(
+        handle: *mut core::ffi::c_void,
+        buf: *mut u8,
+        len: u32,
+        read: *mut u32,
+        avail: *mut u32,
+        left: *mut u32,
+    ) -> i32;
+}
+
+/// The wire form of a queued command.
+fn cmd_line(cmd: &Cmd) -> String {
+    match cmd {
+        Cmd::Reload => format!("{{\"v\":{PROTO},\"cmd\":\"reload\"}}"),
+        Cmd::Shot => format!("{{\"v\":{PROTO},\"cmd\":\"shot\"}}"),
+        Cmd::Nav(true) => format!("{{\"v\":{PROTO},\"cmd\":\"nav-on\"}}"),
+        Cmd::Nav(false) => format!("{{\"v\":{PROTO},\"cmd\":\"nav-off\"}}"),
+        Cmd::Pad { verb, pad, value } => format!(
+            "{{\"v\":{PROTO},\"cmd\":\"pad-{verb}\",\"pad\":{},\"value\":{}}}",
+            serde_json::to_string(&pad).unwrap_or_default(),
+            serde_json::to_string(&value).unwrap_or_default()
+        ),
+    }
+}
+
 fn pipe_loop(cell: CellRef, cmds: CmdQ) {
     loop {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(PIPE_NAME);
-        let Ok(file) = file else {
+        let Ok(mut file) = file else {
             let mut c = cell.lock().unwrap();
             c.connected = false;
             drop(c);
@@ -659,181 +689,214 @@ fn pipe_loop(cell: CellRef, cmds: CmdQ) {
             );
             let _ = writeln!(w0, "{line}").and_then(|_| w0.flush());
         }
-        // Command pump: dies silently when the pipe breaks; a fresh one
-        // is spawned on the next connect. The cadence is one tick: the
-        // daemon learns that the focus moved before the next key of the
-        // pad can be read.
-        if let Ok(mut writer) = file.try_clone() {
-            let cmds = cmds.clone();
-            std::thread::spawn(move || {
-                loop {
-                    std::thread::sleep(Duration::from_millis(16));
-                    let line = {
-                        let mut q = cmds.lock().unwrap();
-                        match q.pop_front() {
-                            Some(cmd) => match cmd {
-                                Cmd::Reload => format!("{{\"v\":{PROTO},\"cmd\":\"reload\"}}"),
-                                Cmd::Shot => format!("{{\"v\":{PROTO},\"cmd\":\"shot\"}}"),
-                                Cmd::Nav(true) => format!("{{\"v\":{PROTO},\"cmd\":\"nav-on\"}}"),
-                                Cmd::Nav(false) => format!("{{\"v\":{PROTO},\"cmd\":\"nav-off\"}}"),
-                                Cmd::Pad { verb, pad, value } => format!(
-                                    "{{\"v\":{PROTO},\"cmd\":\"pad-{verb}\",\"pad\":{},\"value\":{}}}",
-                                    serde_json::to_string(&pad).unwrap_or_default(),
-                                    serde_json::to_string(&value).unwrap_or_default()
-                                ),
-                            },
-                            None => continue,
-                        }
-                    };
-                    if writeln!(writer, "{line}")
-                        .and_then(|_| writer.flush())
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            });
-        }
-        let reader = BufReader::new(file);
+        // One thread does all of the pipe's I/O, and a write never
+        // runs while a read is in flight. Duplicated handles share
+        // one file object, and a synchronous read on it parks the
+        // object until data arrives: a write issued then waits behind
+        // it, so a command would go out only when a push happened to
+        // arrive — on a quiet dashboard, never. The daemon avoids the
+        // same trap by peeking before it reads (its session_loop
+        // documents the deadlock); this side now does too.
+        let Ok(mut writer) = file.try_clone() else {
+            cell.lock().unwrap().connected = false;
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        };
         // The daemon bumps shot_seq on every Share-button shot; 0 is
         // "no shot yet", so a fresh daemon's first shot (seq 1) always
         // differs from the tracker no matter where it restarts from.
         let mut last_shot = 0u64;
         let mut last_vol_seq = 0u64;
-        for line in reader.lines() {
-            let Ok(line) = line else { break };
-            let Ok(p) = serde_json::from_str::<Pushed>(&line) else {
+        let mut acc: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        'io: loop {
+            // Commands go out first: they must not wait on a push
+            // that may never come. Draining the queue on each pass
+            // keeps the tick cadence: the daemon learns that the
+            // focus moved before the next key of the pad is read.
+            loop {
+                let line = {
+                    let mut q = cmds.lock().unwrap();
+                    match q.pop_front() {
+                        Some(cmd) => cmd_line(&cmd),
+                        None => break,
+                    }
+                };
+                if writeln!(writer, "{line}")
+                    .and_then(|_| writer.flush())
+                    .is_err()
+                {
+                    break 'io;
+                }
+            }
+            // Incoming: only what has already arrived, never a blind
+            // blocking read.
+            let mut avail = 0u32;
+            let ok = unsafe {
+                PeekNamedPipe(
+                    file.as_raw_handle(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut avail,
+                    std::ptr::null_mut(),
+                )
+            } == 1;
+            if !ok {
+                break 'io; // client gone / broken pipe
+            }
+            if avail == 0 {
+                std::thread::sleep(Duration::from_millis(16));
                 continue;
-            };
-            let mut c = cell.lock().unwrap();
-            match p.event.as_str() {
-                "status" => {
-                    if let Some(s) = p.status {
-                        if s.shot_seq != 0 && s.shot_seq != last_shot {
-                            last_shot = s.shot_seq;
-                            let name = std::path::Path::new(&s.shot_path)
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| s.shot_path.clone());
-                            let ok = s.shot_err.is_empty();
-                            // Native overlay toast: its own thread, its
-                            // own window; the GUI keeps scrolling either
-                            // way. Opacity + position come from the
-                            // config's [capture] section, read per shot
-                            // so edits apply to the very next shot.
-                            let cfg_src =
-                                config_path().and_then(|p| std::fs::read_to_string(p).ok());
-                            let pct = cfg_src
-                                .as_deref()
-                                .map(read_capture_toast_opacity)
-                                .unwrap_or(50);
-                            let pos = cfg_src
-                                .as_deref()
-                                .map(read_capture_toast_pos)
-                                .unwrap_or_else(|| "top-left".to_owned());
-                            let alpha0 = ((pct as u32) * 255 / 100) as u8;
-                            toast::show(
-                                ok,
-                                if ok { name } else { s.shot_err.clone() },
-                                alpha0,
-                                pos,
-                            );
+            }
+            let want = avail.min(buf.len() as u32) as usize;
+            let n = file.read(&mut buf[..want]).unwrap_or(0);
+            if n == 0 {
+                break 'io;
+            }
+            acc.extend_from_slice(&buf[..n]);
+            while let Some(pos) = acc.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = acc.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&line[..line.len() - 1]);
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let Ok(p) = serde_json::from_str::<Pushed>(&line) else {
+                    continue;
+                };
+                let mut c = cell.lock().unwrap();
+                match p.event.as_str() {
+                    "status" => {
+                        if let Some(s) = p.status {
+                            if s.shot_seq != 0 && s.shot_seq != last_shot {
+                                last_shot = s.shot_seq;
+                                let name = std::path::Path::new(&s.shot_path)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| s.shot_path.clone());
+                                let ok = s.shot_err.is_empty();
+                                // Native overlay toast: its own thread, its
+                                // own window; the GUI keeps scrolling either
+                                // way. Opacity + position come from the
+                                // config's [capture] section, read per shot
+                                // so edits apply to the very next shot.
+                                let cfg_src =
+                                    config_path().and_then(|p| std::fs::read_to_string(p).ok());
+                                let pct = cfg_src
+                                    .as_deref()
+                                    .map(read_capture_toast_opacity)
+                                    .unwrap_or(50);
+                                let pos = cfg_src
+                                    .as_deref()
+                                    .map(read_capture_toast_pos)
+                                    .unwrap_or_else(|| "top-left".to_owned());
+                                let alpha0 = ((pct as u32) * 255 / 100) as u8;
+                                toast::show(
+                                    ok,
+                                    if ok { name } else { s.shot_err.clone() },
+                                    alpha0,
+                                    pos,
+                                );
+                            }
+                            // Master-volume card: the daemon bumps
+                            // volume_seq on every step (even no-op steps
+                            // at the 0/100 boundary), so the card re-shows
+                            // while a trigger is held.
+                            if s.volume_seq != 0 && s.volume_seq != last_vol_seq {
+                                last_vol_seq = s.volume_seq;
+                                let vpos = config_path()
+                                    .and_then(|p| std::fs::read_to_string(p).ok())
+                                    .as_deref()
+                                    .map(read_capture_toast_pos)
+                                    .unwrap_or_else(|| "top-left".to_owned());
+                                volume_card::show(s.volume, s.muted, vpos);
+                            }
+                            c.status = s;
                         }
-                        // Master-volume card: the daemon bumps
-                        // volume_seq on every step (even no-op steps
-                        // at the 0/100 boundary), so the card re-shows
-                        // while a trigger is held.
-                        if s.volume_seq != 0 && s.volume_seq != last_vol_seq {
-                            last_vol_seq = s.volume_seq;
-                            let vpos = config_path()
-                                .and_then(|p| std::fs::read_to_string(p).ok())
-                                .as_deref()
-                                .map(read_capture_toast_pos)
-                                .unwrap_or_else(|| "top-left".to_owned());
-                            volume_card::show(s.volume, s.muted, vpos);
+                        if let Some(log) = p.log {
+                            c.log = log.join("\n");
                         }
-                        c.status = s;
                     }
-                    if let Some(log) = p.log {
-                        c.log = log.join("\n");
-                    }
-                }
-                "reload" => {
-                    let applied = p.applied.unwrap_or_default();
-                    let pending = p.pending.unwrap_or_default();
-                    c.reload_msg = if p.ok == Some(false) {
-                        format!("reload failed: {}", p.error.unwrap_or_default())
-                    } else if applied.is_empty() && pending.is_empty() {
-                        "reloaded: nothing changed".to_owned()
-                    } else if pending.is_empty() {
-                        format!("applied: {}", applied.join(", "))
-                    } else if applied.is_empty() {
-                        format!("restart the daemon for: {}", pending.join(", "))
-                    } else {
-                        format!(
-                            "applied: {}; restart the daemon for: {}",
-                            applied.join(", "),
-                            pending.join(", ")
-                        )
-                    };
-                }
-                "error" => {
-                    let detail = match p.what.as_deref() {
-                        Some("pad-not-live") => "that pad is no longer connected".to_owned(),
-                        _ => p.msg.unwrap_or_default(),
-                    };
-                    c.reload_msg = format!("error: {detail}");
-                }
-                ev if ev.starts_with("pad-") => {
-                    if p.ok == Some(true) {
-                        let verb = ev.trim_start_matches("pad-");
-                        c.reload_msg = match verb {
-                            "disconnect" => "pad disconnected".to_owned(),
-                            "enable" => "pad enabled".to_owned(),
-                            "identify" => "pad light blinking".to_owned(),
-                            "rumble" => "pad rumbling".to_owned(),
-                            "color" => "pad light updated".to_owned(),
-                            "name" => "pad name updated".to_owned(),
-                            "brightness" => "pad brightness updated".to_owned(),
-                            "pattern" => "pad player LEDs updated".to_owned(),
-                            other => format!("pad {other} ok"),
+                    "reload" => {
+                        let applied = p.applied.unwrap_or_default();
+                        let pending = p.pending.unwrap_or_default();
+                        c.reload_msg = if p.ok == Some(false) {
+                            format!("reload failed: {}", p.error.unwrap_or_default())
+                        } else if applied.is_empty() && pending.is_empty() {
+                            "reloaded: nothing changed".to_owned()
+                        } else if pending.is_empty() {
+                            format!("applied: {}", applied.join(", "))
+                        } else if applied.is_empty() {
+                            format!("restart the daemon for: {}", pending.join(", "))
+                        } else {
+                            format!(
+                                "applied: {}; restart the daemon for: {}",
+                                applied.join(", "),
+                                pending.join(", ")
+                            )
                         };
                     }
-                }
-                // The pad's keys (P1's, while this window has the focus).
-                "nav" => {
-                    if let Some(k) = p.k {
-                        if c.nav.len() < 32 {
-                            c.nav.push_back(k);
+                    "error" => {
+                        let detail = match p.what.as_deref() {
+                            Some("pad-not-live") => "that pad is no longer connected".to_owned(),
+                            _ => p.msg.unwrap_or_default(),
+                        };
+                        c.reload_msg = format!("error: {detail}");
+                    }
+                    ev if ev.starts_with("pad-") => {
+                        if p.ok == Some(true) {
+                            let verb = ev.trim_start_matches("pad-");
+                            c.reload_msg = match verb {
+                                "disconnect" => "pad disconnected".to_owned(),
+                                "enable" => "pad enabled".to_owned(),
+                                "identify" => "pad light blinking".to_owned(),
+                                "rumble" => "pad rumbling".to_owned(),
+                                "color" => "pad light updated".to_owned(),
+                                "name" => "pad name updated".to_owned(),
+                                "brightness" => "pad brightness updated".to_owned(),
+                                "pattern" => "pad player LEDs updated".to_owned(),
+                                other => format!("pad {other} ok"),
+                            };
                         }
                     }
+                    // The pad's keys (P1's, while this window has the focus).
+                    "nav" => {
+                        if let Some(k) = p.k {
+                            if c.nav.len() < 32 {
+                                c.nav.push_back(k);
+                            }
+                        }
+                    }
+                    // A chord's state-change popup (touchpad mouse, pin,
+                    // launcher, DanteTL): native card, even with the
+                    // dashboard hidden.
+                    "notify" => {
+                        let cfg_src = config_path().and_then(|p| std::fs::read_to_string(p).ok());
+                        let pct = cfg_src
+                            .as_deref()
+                            .map(read_capture_toast_opacity)
+                            .unwrap_or(50);
+                        let pos = cfg_src
+                            .as_deref()
+                            .map(read_capture_toast_pos)
+                            .unwrap_or_else(|| "top-left".to_owned());
+                        let alpha0 = ((pct as u32) * 255 / 100).max(24) as u8;
+                        notice::show(
+                            p.title.unwrap_or_default(),
+                            p.detail.unwrap_or_default(),
+                            p.kind.unwrap_or_else(|| "info".to_owned()),
+                            alpha0,
+                            pos,
+                            p.hold_ms.unwrap_or(2400),
+                        );
+                    }
+                    // The `mdrv:dashboard` chord: show the window, or hide it.
+                    "toggle" => c.toggle += 1,
+                    _ => {}
                 }
-                // A chord's state-change popup (touchpad mouse, pin,
-                // launcher, DanteTL): native card, even with the
-                // dashboard hidden.
-                "notify" => {
-                    let cfg_src = config_path().and_then(|p| std::fs::read_to_string(p).ok());
-                    let pct = cfg_src
-                        .as_deref()
-                        .map(read_capture_toast_opacity)
-                        .unwrap_or(50);
-                    let pos = cfg_src
-                        .as_deref()
-                        .map(read_capture_toast_pos)
-                        .unwrap_or_else(|| "top-left".to_owned());
-                    let alpha0 = ((pct as u32) * 255 / 100).max(24) as u8;
-                    notice::show(
-                        p.title.unwrap_or_default(),
-                        p.detail.unwrap_or_default(),
-                        p.kind.unwrap_or_else(|| "info".to_owned()),
-                        alpha0,
-                        pos,
-                        p.hold_ms.unwrap_or(2400),
-                    );
-                }
-                // The `mdrv:dashboard` chord: show the window, or hide it.
-                "toggle" => c.toggle += 1,
-                _ => {}
+            }
+            if acc.len() > 64 * 1024 {
+                break 'io; // runaway line, drop the connection
             }
         }
         cell.lock().unwrap().connected = false;

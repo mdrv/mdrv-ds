@@ -377,11 +377,34 @@ impl Model {
     /// The screen on `page` shows these bands and spans `pages` pages.
     /// (A screen is built again for each page.)
     pub fn screen_bands(&mut self, page: usize, bands: Vec<Band>, pages: usize) {
+        let fresh = std::mem::take(&mut self.pending);
         self.screen_bands = bands;
         self.page_count = pages.max(1);
         self.page = page;
         self.pending = false;
         self.clamp();
+        // The ring comes to rest where it can act: a freshly opened screen
+        // whose resting place takes nothing (an unavailable row) moves it
+        // to the next band that does. A screen that is rebuilt under a
+        // resting ring keeps the ring where the user left it.
+        if fresh && self.sheet.is_none() {
+            let dead = self.cell().map_or(true, |c| c.confirm.is_none());
+            let n = self.screen_bands.len();
+            if dead && n > 0 {
+                for step in 1..=n {
+                    let band = (self.path.band + step) % n;
+                    if self.screen_bands[band]
+                        .cells
+                        .iter()
+                        .any(|c| c.confirm.is_some())
+                    {
+                        self.path.band = band;
+                        self.path.cell = 0;
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     /// The open panel on `page` shows these bands and spans `pages`
@@ -951,6 +974,57 @@ mod tests {
         key(&mut m, NavKey::Right);
         key(&mut m, NavKey::Down);
         assert_eq!(place(&m), (0, 1, 0));
+    }
+
+    #[test]
+    fn a_fresh_screen_rests_the_ring_where_it_can_act() {
+        let mut m = Model::new();
+        m.open_detail("p1".to_owned());
+        m.screen_bands(
+            0,
+            vec![
+                Band {
+                    cells: vec![CellSpec::plain("Player 1")],
+                },
+                Band {
+                    cells: vec![CellSpec::action("Identify", || ())],
+                },
+            ],
+            1,
+        );
+        assert_eq!(
+            place(&m),
+            (0, 1, 0),
+            "the ring skips a first row that takes nothing"
+        );
+        let (_, run) = m.handle(NavKey::Confirm);
+        assert!(run.is_some(), "Enter acts where the ring rests");
+    }
+
+    #[test]
+    fn a_rebuilt_screen_keeps_a_ring_parked_on_a_quiet_row() {
+        let mut m = Model::new();
+        let bands = || -> Vec<Band> {
+            vec![
+                Band {
+                    cells: vec![CellSpec::plain("Player 1")],
+                },
+                Band {
+                    cells: vec![CellSpec::action("Identify", || ())],
+                },
+            ]
+        };
+        m.open_detail("p1".to_owned());
+        m.screen_bands(0, bands(), 1);
+        assert_eq!(place(&m), (0, 1, 0));
+        key(&mut m, NavKey::Up);
+        assert_eq!(place(&m), (0, 0, 0), "the ring may rest on a quiet row");
+        m.screen_bands(0, bands(), 1);
+        assert_eq!(
+            place(&m),
+            (0, 0, 0),
+            "a rebuild does not move a ring the user parked"
+        );
     }
 
     #[test]
