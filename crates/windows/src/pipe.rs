@@ -1041,6 +1041,8 @@ struct In {
     weak: Option<u8>,
     #[serde(default)]
     strong: Option<u8>,
+    #[serde(default)]
+    spec: String,
 }
 
 fn out_hello() -> serde_json::Value {
@@ -1237,6 +1239,83 @@ pub fn toggle_gui() -> String {
     }
 }
 
+// ---------------------------------------------------------- chord legend
+
+/// The chord legend popup's live state: the held-bit snapshot it
+/// appeared with (a press of any button that was UP then closes it)
+/// and the generation it belongs to, so a newer show invalidates an
+/// older timeout thread.
+struct LegendState {
+    held: u64,
+    gen: u64,
+}
+
+static LEGEND: Mutex<Option<LegendState>> = Mutex::new(None);
+static LEGEND_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Shows the chord legend (a topmost GUI popup listing every
+/// `[chords]` binding): pushes the rows plus how long to keep them,
+/// then arms the timeout that closes it. A press of a button that was
+/// not down when it appeared ([`legend_activity`]) closes it early.
+/// Returns how many GUIs received the push.
+pub fn show_legend(cfg: &crate::config::ChordsCfg, held_bits: u64) -> usize {
+    let rows = crate::chords::legend_rows(cfg);
+    let hold_ms = cfg.legend_ms.clamp(2_000, 60_000);
+    let gen = LEGEND_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    *LEGEND.lock().unwrap() = Some(LegendState {
+        held: held_bits,
+        gen,
+    });
+    let n = push_event(serde_json::json!({
+        "event": "legend",
+        "rows": rows,
+        "hold_ms": hold_ms,
+    }));
+    let hold_ms = u64::from(hold_ms);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(hold_ms));
+        // Close only if nothing newer (another show or a press) took
+        // the legend over in the meantime.
+        let mut st = LEGEND.lock().unwrap();
+        if st.as_ref().is_some_and(|s| s.gen == gen) {
+            *st = None;
+            LEGEND_GEN.fetch_add(1, Ordering::Relaxed);
+            drop(st);
+            push_event(serde_json::json!({ "event": "legend-close" }));
+        }
+    });
+    n
+}
+
+/// Pad report held bits while the legend is up: the first press of a
+/// button that was UP when the legend appeared closes it — the popup
+/// lists bindings, so the next press is the user acting on one.
+pub fn legend_activity(bits: u64) {
+    let closed = {
+        let mut st = LEGEND.lock().unwrap();
+        legend_press(&mut st, bits)
+    };
+    if closed {
+        push_event(serde_json::json!({ "event": "legend-close" }));
+    }
+}
+
+/// Pure state transition behind [`legend_activity`]: true when this
+/// press closes the legend (one showing, and `bits` holds a button the
+/// legend did not open with). Clears the state and invalidates the
+/// generation so the timeout thread stays quiet.
+fn legend_press(state: &mut Option<LegendState>, bits: u64) -> bool {
+    let Some(s) = state else {
+        return false;
+    };
+    if bits & !s.held == 0 {
+        return false;
+    }
+    *state = None;
+    LEGEND_GEN.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
 /// Starts a dashboard GUI: next to this executable (where the installer
 /// puts both), then the two install directories a self-deployed daemon
 /// may sit apart from it.
@@ -1273,10 +1352,15 @@ fn start_gui() -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// A `[chords]` binding fired via the pipe `action` verb (the GUI's
+/// chord-legend button rides it).
+type ActionCb = Box<dyn Fn(&crate::chords::Action) + Send>;
+
 struct Srv {
     shared: Arc<Shared>,
     reload: Mutex<Box<dyn Fn() -> ReloadReport + Send>>,
     shot: Mutex<Box<dyn Fn() + Send>>,
+    action: Mutex<ActionCb>,
 }
 
 /// Spawns the accept loop + status pusher; returns immediately.
@@ -1284,11 +1368,13 @@ pub fn spawn(
     shared: Arc<Shared>,
     reload: Box<dyn Fn() -> ReloadReport + Send>,
     shot: Box<dyn Fn() + Send>,
+    action: ActionCb,
 ) {
     let srv = Arc::new(Srv {
         shared,
         reload: Mutex::new(reload),
         shot: Mutex::new(shot),
+        action: Mutex::new(action),
     });
     std::thread::spawn(accept_loop(srv.clone()));
     std::thread::spawn(pusher_loop(srv));
@@ -1441,6 +1527,20 @@ fn dispatch(srv: &Srv, m: &In) -> serde_json::Value {
             // arm): capture, save, shutter, set_last_shot -> status push.
             (srv.shot.lock().unwrap())();
             serde_json::json!({ "event": "shot" })
+        }
+        // `{"v":2,"cmd":"action","spec":"mdrv:legend"}`: fire any
+        // `[chords]` binding through the daemon (the GUI's chord-legend
+        // button rides this). Unknown spec -> error reply.
+        "action" => {
+            let Some((a, rep)) = crate::chords::parse_binding(&m.spec) else {
+                return pad_error(cmd, "bad-value", &format!("unknown binding: {}", m.spec));
+            };
+            (srv.action.lock().unwrap())(&a);
+            serde_json::json!({
+                "event": "action",
+                "ok": true,
+                "spec": crate::chords::binding_spec(&a, rep)
+            })
         }
         "ping" => serde_json::json!({ "event": "pong" }),
         "nav-on" | "nav-off" => {
@@ -1678,6 +1778,24 @@ mod tests {
         assert_eq!(m.cmd, "get-status");
         assert!(serde_json::from_str::<In>(r#"{"v":2,"cmd":"x"}"#).is_ok()); // version checked at dispatch
         assert!(serde_json::from_str::<In>(r#"{"cmd":"x"}"#).is_err()); // missing v
+    }
+
+    #[test]
+    fn legend_press_transition() {
+        // Press of a button the legend opened with: stays up.
+        let mut st = Some(LegendState {
+            held: 1 << 12,
+            gen: 1,
+        });
+        assert!(!legend_press(&mut st, 1 << 12));
+        assert!(st.is_some());
+        // A NEW button (up when the legend appeared): closes it.
+        assert!(legend_press(&mut st, (1 << 12) | (1 << 1)));
+        assert!(st.is_none());
+        // Nothing showing: no-op, never "closes".
+        let mut none = None;
+        assert!(!legend_press(&mut none, u64::MAX));
+        assert!(none.is_none());
     }
 
     #[test]

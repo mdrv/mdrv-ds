@@ -80,7 +80,8 @@ Deployed and verified end-to-end:
 
 `%APPDATA%\mdrv-ds\config.toml` (Windows Roaming profile).
 Sections: `[ps]`, `[chords]` (button → `shell:` / `mdrv:mouse-toggle`, plus
-`stream` for streamed-game chords),
+`stream` for streamed-game chords and `legend_ms` for the chord-legend
+popup),
 `[input]` (inner_dz/outer_dz/curve), `[calibration]` (12×u16 NVS block),
 `[daemon]`, `[bt]` (audio/jack/volume/bitrate/no_mic). Shim resolution:
 game-dir `mdrv-ds.toml` override → home config → defaults. Read once per

@@ -152,6 +152,14 @@ directory offset, the RVA math, and the NtReadFile bypass.
   Default folder %USERPROFILE%\Pictures\Screenshots, name
   `YYYY-MM-DD_HH-MM-SS.png` ([capture] dir overrides). Failures surface
   in the toast, the daemon log and `status` (`shot_path`/`shot_err`).
+- `mdrv:legend` (aliases `mdrv:chord-legend`/`mdrv:chords`/`mdrv:help`)
+  shows the chord legend: a topmost GUI popup listing every `[chords]`
+  binding (button + human label, combos like `Win+Shift+S`); it closes on
+  the first new button press (one that was up when it appeared) or after
+  `[chords] legend_ms` (default 10000 ms, clamped 2000-60000). The pipe
+  `action` verb (`{"v":2,"cmd":"action","spec":"mdrv:legend"}`) fires any
+  `[chords]` binding through the daemon (`{"event":"action","ok":true,
+  "spec":...}` back), so the GUI can open the legend itself.
 - The daemon does NOT transform game input — masking happens only in the
   shim (in-process). The daemon acts on the same chords via its own
   shared read (HID multicasts to all handles).

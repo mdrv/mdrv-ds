@@ -37,6 +37,25 @@ pub enum Btn {
 }
 
 impl Btn {
+    /// Canonical button order: the state dump's listing order and the
+    /// bit positions `chords::pressed_bits` reports (legend bit i = ALL[i]).
+    pub const ALL: [Btn; 14] = [
+        Btn::Square,
+        Btn::Cross,
+        Btn::Circle,
+        Btn::Triangle,
+        Btn::Create,
+        Btn::Options,
+        Btn::L1,
+        Btn::R1,
+        Btn::L2,
+        Btn::R2,
+        Btn::L3,
+        Btn::R3,
+        Btn::Ps,
+        Btn::Touchpad,
+    ];
+
     pub fn parse(name: &str) -> Option<Btn> {
         Some(match name.to_ascii_lowercase().as_str() {
             "south" | "cross" | "x" => Btn::Cross,
@@ -395,23 +414,7 @@ pub fn mask(buf: &mut [u8], shape: Shape, buttons: &[Btn]) {
 
 /// Human-readable button state line (daemon/CLI live dump).
 pub fn dump(buf: &[u8], shape: Shape) -> String {
-    const ALL: [Btn; 14] = [
-        Btn::Square,
-        Btn::Cross,
-        Btn::Circle,
-        Btn::Triangle,
-        Btn::Create,
-        Btn::Options,
-        Btn::L1,
-        Btn::R1,
-        Btn::L2,
-        Btn::R2,
-        Btn::L3,
-        Btn::R3,
-        Btn::Ps,
-        Btn::Touchpad,
-    ];
-    let held: Vec<&str> = ALL
+    let held: Vec<&str> = Btn::ALL
         .iter()
         .copied()
         .filter(|b| down(buf, shape, *b))

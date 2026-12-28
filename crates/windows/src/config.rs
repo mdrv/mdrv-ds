@@ -43,6 +43,10 @@ pub struct ChordsCfg {
     /// streamed games (chords only, no output reaches the pad).
     /// Restart the daemon to apply.
     pub stream: bool,
+    /// How long the chord legend popup (GUI) stays up without a new
+    /// button press, in milliseconds (clamped 2_000..=60_000 where
+    /// used).
+    pub legend_ms: u32,
 }
 
 impl Default for ChordsCfg {
@@ -51,6 +55,7 @@ impl Default for ChordsCfg {
             map: Default::default(),
             trigger_threshold: 25,
             stream: true,
+            legend_ms: 10_000,
         }
     }
 }
@@ -730,6 +735,7 @@ mode = 'pass'
 #   streamed games (chords only: no LEDs, no rumble; the game never
 #   sees us). Default on. Restart the daemon to apply.
 # stream = true
+# legend_ms = 10000   # chord legend: auto-close after this long without a button press
 
 [launcher]
 # The fullscreen game launcher. While it is open the daemon drives it
@@ -897,6 +903,20 @@ mod tests {
         // flattened binding map (an entry there would be parsed as a
         // chord button name and silently dropped).
         assert!(!s.chords.map.contains_key("stream"));
+        assert_eq!(s.chords.map.len(), 1);
+    }
+
+    #[test]
+    fn chords_legend_ms_defaults_and_overrides() {
+        let d: Settings = toml::from_str("").unwrap();
+        assert_eq!(d.chords.legend_ms, 10_000);
+        let s: Settings =
+            toml::from_str("[chords]\nlegend_ms = 3000\nr3 = 'mdrv:mouse-toggle'\n").unwrap();
+        assert_eq!(s.chords.legend_ms, 3000);
+        // Named field, so it must not leak into the flattened binding
+        // map (an entry there would parse as a chord button name and
+        // silently drop).
+        assert!(!s.chords.map.contains_key("legend_ms"));
         assert_eq!(s.chords.map.len(), 1);
     }
 

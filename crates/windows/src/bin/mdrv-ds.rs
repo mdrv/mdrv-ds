@@ -793,7 +793,7 @@ fn monitor() -> i32 {
     }
 }
 
-fn run_action(action: &chords::Action, cfg_path: &std::path::Path) {
+fn run_action(action: &chords::Action, cfg_path: &std::path::Path, held_bits: u64) {
     match action {
         chords::Action::MouseToggle => {
             let now = !mouse_mode_on();
@@ -834,6 +834,17 @@ fn run_action(action: &chords::Action, cfg_path: &std::path::Path) {
         chords::Action::Dashboard => {
             let msg = mdrv_ds::pipe::toggle_gui();
             mdrv_ds::logln(&msg);
+        }
+        chords::Action::Legend => {
+            // The chord legend popup: rows from the live config, held
+            // bits from the report that fired it (so the GUI closes on
+            // the first NEW button press).
+            let cfg = mdrv_ds::config::Settings::load_or_default(cfg_path);
+            let rows = chords::legend_rows(&cfg.chords).len();
+            let n = mdrv_ds::pipe::show_legend(&cfg.chords, held_bits);
+            mdrv_ds::logln(&format!(
+                "[daemon] chord legend shown ({rows} rows, {n} gui)"
+            ));
         }
         chords::Action::Capture => {
             // Capture, encode and sound run on a side thread: BitBlt can
@@ -1247,12 +1258,14 @@ fn daemon() -> i32 {
         let reload_path = cfg_path.clone();
         let reload_engine = engine.clone();
         let shot_path = cfg_path.clone();
+        let action_path = cfg_path.clone();
         mdrv_ds::pipe::seed_baseline(&cfg);
         mdrv_ds::pipe::set_config_path(&cfg_path);
         mdrv_ds::pipe::spawn(
             shared.clone(),
             Box::new(move || mdrv_ds::pipe::do_reload(&shared, &reload_path, &reload_engine)),
-            Box::new(move || run_action(&mdrv_ds::chords::Action::Capture, &shot_path)),
+            Box::new(move || run_action(&mdrv_ds::chords::Action::Capture, &shot_path, 0)),
+            Box::new(move |a| run_action(a, &action_path, 0)),
         );
     }
     if cfg.bt.audio {
@@ -1569,13 +1582,21 @@ fn pad_reader(
                         }
                     }
                 }
-                let fired = engine.lock().unwrap().step(&buf[..n], shape);
+                let (fired, held_bits) = {
+                    let mut e = engine.lock().unwrap();
+                    let fired = e.step(&buf[..n], shape);
+                    // Same report the engine just saw, same threshold:
+                    // the chord legend closes on the first NEW press.
+                    let bits = chords::pressed_bits(&buf[..n], shape, e.trigger_at());
+                    (fired, bits)
+                };
                 for (btn, action, is_repeat) in fired {
                     if !is_repeat {
                         println!("[daemon] chord PS+{} fired", btn.name());
                     }
-                    run_action(&action, &cfg_path);
+                    run_action(&action, &cfg_path, held_bits);
                 }
+                mdrv_ds::pipe::legend_activity(held_bits);
                 // Launcher nav: while the launcher is open (its guard
                 // mutex exists) the pad is the grid's controller. The
                 // probe is cached inside `nav`; taps go out on side
@@ -1729,13 +1750,20 @@ fn stream_reader(
             continue;
         };
         stream::xusb_to_dualsense(frame, &mut ds);
-        let fired = engine.lock().unwrap().step(&ds, buttons::Shape::Usb);
+        let (fired, held_bits) = {
+            let mut e = engine.lock().unwrap();
+            let fired = e.step(&ds, buttons::Shape::Usb);
+            // Same translated frame the engine just saw, same threshold.
+            let bits = chords::pressed_bits(&ds, buttons::Shape::Usb, e.trigger_at());
+            (fired, bits)
+        };
         for (btn, action, is_repeat) in fired {
             if !is_repeat {
                 println!("[daemon] stream chord PS+{} fired", btn.name());
             }
-            run_action(&action, &cfg_path);
+            run_action(&action, &cfg_path, held_bits);
         }
+        mdrv_ds::pipe::legend_activity(held_bits);
     }
     mdrv_ds::logln("[daemon] stream pad disconnected (stream ended?)");
     clean_exit();
