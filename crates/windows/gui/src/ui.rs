@@ -17,7 +17,7 @@ use nsh_core::prelude::*;
 
 use crate::nav::{Handled, Nav, NavKey, Sheet, SheetData};
 use crate::{
-    CellRef, Cmd, CmdQ, Status, edit_and_reload, read_capture_toast_opacity,
+    CellRef, Cmd, CmdQ, LegendMsg, Status, edit_and_reload, read_capture_toast_opacity,
     read_capture_toast_pos, read_chords, read_ps_mode,
 };
 
@@ -217,6 +217,15 @@ pub(crate) struct Ui {
     pub cell: CellRef,
     /// The dashboard window, once it is built.
     pub win: Arc<OnceLock<WindowRef>>,
+    /// The chord legend's card (see `legend.rs`): what the `mdrv:legend`
+    /// chord shows, and when it was shown (`legend_seen` counts the
+    /// shows, `legend_at` stamps the one the card carries — the safety
+    /// timer's road).
+    pub legend_rows: Signal<Vec<(SharedString, SharedString)>>,
+    pub legend_hold_ms: Signal<u32>,
+    pub legend_open: Signal<bool>,
+    pub legend_seen: Cell<u64>,
+    pub legend_at: Cell<Option<Instant>>,
     /// The text field of the panel that takes typing.
     pub value_input: ElementRef,
 }
@@ -490,6 +499,33 @@ pub fn tick(ui: &Ui, seen: &Cell<u64>, focus_for: &Cell<u32>, nav_on: &Cell<bool
     if toggle != seen.get() {
         seen.set(toggle);
         ui.toggle_visibility();
+    }
+    // The chord legend's shows and closes, in order (a `legend` while
+    // the card is up swaps its rows and restarts its hold).
+    let legends = {
+        let mut c = ui.cell.lock().unwrap();
+        std::mem::take(&mut c.legend)
+    };
+    for msg in legends {
+        match msg {
+            LegendMsg::Show { rows, hold_ms, at } => {
+                ui.legend_rows.set(
+                    rows.into_iter()
+                        .map(|(button, what)| {
+                            (SharedString::from(button), SharedString::from(what))
+                        })
+                        .collect(),
+                );
+                ui.legend_hold_ms.set(hold_ms);
+                ui.legend_seen.set(ui.legend_seen.get() + 1);
+                ui.legend_at.set(Some(at));
+                ui.legend_open.set(true);
+            }
+            LegendMsg::Close => {
+                ui.legend_at.set(None);
+                ui.legend_open.set(false);
+            }
+        }
     }
     if !note.is_empty() {
         ui.report(note);

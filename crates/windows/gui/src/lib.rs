@@ -37,11 +37,12 @@ use std::io::{Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use toml_edit::DocumentMut;
 
 pub mod background;
 pub mod launcher;
+mod legend;
 mod nav;
 pub mod notice;
 mod screens;
@@ -200,6 +201,9 @@ struct Pushed {
     /// How long a notice stays visible (`[notify].hold_ms`).
     #[serde(default)]
     hold_ms: Option<u32>,
+    /// A `legend` event's rows: `[button, what]` pairs.
+    #[serde(default)]
+    rows: Option<Vec<Vec<String>>>,
 }
 
 /// Everything the tick syncs. The pipe thread produces, the engine's
@@ -221,6 +225,23 @@ struct Cell {
     /// Whether the dashboard window has the focus now: the pad drives it
     /// only then (`nav-on` / `nav-off`).
     nav_wanted: bool,
+    /// The legend card's shows and closes, waiting for the tick
+    /// (bounded like the pad's keys).
+    legend: VecDeque<LegendMsg>,
+}
+
+/// A `legend` / `legend-close` event, waiting for the tick: the card's
+/// window is driven from the engine's thread, the pipe thread only
+/// posts. `Show` carries the moment it arrived — the safety timer runs
+/// from it, so a daemon that dies mid-legend cannot leave the card up.
+#[derive(Debug)]
+enum LegendMsg {
+    Show {
+        rows: Vec<(String, String)>,
+        hold_ms: u32,
+        at: Instant,
+    },
+    Close,
 }
 
 /// UI -> pipe-thread command queue. Never fails and survives
@@ -892,6 +913,23 @@ fn pipe_loop(cell: CellRef, cmds: CmdQ) {
                     }
                     // The `mdrv:dashboard` chord: show the window, or hide it.
                     "toggle" => c.toggle += 1,
+                    // The `mdrv:legend` chord: the card goes up (its
+                    // window is topmost and never takes the focus). The
+                    // bounds keep the queue short (a tick always drains
+                    // it, so more than a few means no one is reading).
+                    "legend" if c.legend.len() < 8 => {
+                        let (rows, hold_ms) = legend::legend_from_wire(p.rows, p.hold_ms);
+                        c.legend.push_back(LegendMsg::Show {
+                            rows,
+                            hold_ms,
+                            at: Instant::now(),
+                        });
+                    }
+                    // The daemon put the card away (a button that was
+                    // not held went down, or the hold ran out).
+                    "legend-close" if c.legend.len() < 8 => {
+                        c.legend.push_back(LegendMsg::Close);
+                    }
                     _ => {}
                 }
             }
@@ -1208,6 +1246,15 @@ pub fn App() -> impl IntoElement {
         // The dashboard window's ref, filled when its content first
         // builds; the tray's Open and the show-or-hide chord use it.
         win: Arc::new(OnceLock::new()),
+        // The chord legend's card (see `legend.rs`): what the
+        // `mdrv:legend` chord shows, and when it was shown (the safety
+        // timer's road: `seen` counts the shows, `at` stamps the one
+        // the card carries).
+        legend_rows: signal(Vec::<(SharedString, SharedString)>::new()),
+        legend_hold_ms: signal(10_000u32),
+        legend_open: signal(false),
+        legend_seen: std::cell::Cell::new(0u64),
+        legend_at: std::cell::Cell::new(None),
         value_input: element_ref(),
     };
 
@@ -1259,6 +1306,29 @@ pub fn App() -> impl IntoElement {
             ui::tick(&ui, &seen, &focus_for, &nav_on)
         });
     }
+
+    // The legend's safety net: the daemon closes the card when a button
+    // that was not held goes down, but if it dies mid-legend nothing
+    // would — the GUI closes the card itself, a grace past the hold.
+    {
+        let ui = ui.clone();
+        set_interval(Duration::from_millis(500), move || {
+            if !ui.legend_open.get() {
+                return;
+            }
+            let (generation, at) = (ui.legend_seen.get(), ui.legend_at.get());
+            let grace = Duration::from_millis(ui.legend_hold_ms.get() as u64 + 1_500);
+            let over = match at {
+                Some(at) => at.elapsed() >= grace,
+                // Open with nothing stamped: a show already ticked away.
+                None => generation > 0,
+            };
+            if over {
+                log::warn!("legend: safety timer closes the card (generation={generation})");
+                ui.legend_open.set(false);
+            }
+        });
+    }
     ui::bind_keys(&ui);
 
     // Model v2: the dashboard is a declared window, not the host - only a
@@ -1279,7 +1349,7 @@ pub fn App() -> impl IntoElement {
         width: Points(WIN_MIN_W),
         height: Points(WIN_MIN_H),
     }));
-    window()
+    let dashboard = window()
         .id("dashboard")
         .kind(WindowKind::Normal)
         .default_size(Size {
@@ -1302,7 +1372,14 @@ pub fn App() -> impl IntoElement {
                 }
                 screens::dashboard(ui.clone())
             }
-        })
+        });
+
+    // Both windows in the app's root: the dashboard, and beside it the
+    // chord legend's, which opens while `legend_open` holds. Each
+    // window's content works on its own window (`current_window` inside
+    // a window's content is that window); the dashboard's slot above is
+    // the dashboard only, so the tray and the chords keep driving it.
+    view().child(dashboard).child(legend::legend_window(&ui))
 }
 
 // ------------------------------------------------------------- tests

@@ -179,6 +179,32 @@ default 2) and player-LED override steppers (auto = slot pattern, or
 0 off / 1-5 standard patterns / 6-7 alternate patterns); both write
 `[pads.pad."id"]` keys of the same names and ride the 500 ms style tick.
 
+## Chord legend
+
+The `mdrv:legend` chord shows what the chords are: bind it with e.g.
+`share = 'mdrv:legend'` under `[chords]`, hold PS, press share, and the GUI
+raises a card listing every bound chord - one row per `PS + button`, the
+button in an accent pill and what it does beside it (from the same table
+the Chords tab shows). The event (`legend`) carries those rows and
+`hold_ms`; an unbound config (or one whose chords all failed to read)
+shows a "No chords bound - add entries under [chords] in config.toml"
+note instead.
+
+The card lives in its own window (`chord-legend`, a frameless popup beside
+the dashboard in the app's root), sized to its rows and centered: 520 pt
+wide, at most 720 tall - longer legends are cut at 15 rows. It is always
+topmost (`WindowLevel::Floating`, which is `HWND_TOPMOST` and lands above
+other topmost windows, a game pinned always-on-top included) on every
+workspace, without a taskbar button, and it never activates or takes the
+focus, so the keyboard keeps going to the game while it is up. The daemon
+closes it with `legend-close` when a button that was not held at show time
+goes down (so it works while a game owns the keyboard) or when the hold
+runs out; keyboard keys are not watched (the daemon installs no keyboard
+hook), so with no pad in hand the hold is what closes it. The card itself
+also closes on a pointer press, and the GUI keeps a 500 ms safety timer
+that closes it 1.5 s past the hold in case the daemon dies mid-legend. A
+`legend` while the card is up swaps the rows and restarts the hold.
+
 ## Game launcher
 
 The fullscreen grid launcher (`mdrv-ds-launcher.exe`, same workspace) reads
