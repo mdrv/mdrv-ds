@@ -1485,10 +1485,17 @@ fn dispatch(srv: &Srv, m: &In) -> serde_json::Value {
             }
             let (key, value) = match cmd {
                 "pad-color" => {
-                    if !crate::config::valid_pad_color(&m.value) {
+                    // The wire sends "" for auto (snapshot_color's
+                    // convention); store the config file's own spelling.
+                    let v = if m.value.trim().is_empty() {
+                        "auto"
+                    } else {
+                        m.value.as_str()
+                    };
+                    if !crate::config::valid_pad_color(v) {
                         return pad_error(cmd, "bad-value", "invalid color");
                     }
-                    ("color", m.value.as_str())
+                    ("color", v)
                 }
                 "pad-name" => {
                     if !crate::config::valid_pad_name(&m.value) {
