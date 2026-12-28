@@ -1652,6 +1652,13 @@ fn apply_pad_style(
     let slot = mdrv_ds::pipe::player_slot(identity).max(1);
     let rgb = cfg.pads.resolve_color(identity, slot);
     let pc = cfg.pads.pad.get(identity);
+    // The pad's own "off"/"none" blanks the lightbar (a black write);
+    // the other None cases (global style off, auto with no free player
+    // slot) keep leaving the lightbar alone.
+    let blank = pc
+        .map(|p| matches!(p.color.trim().to_ascii_lowercase().as_str(), "off" | "none"))
+        .unwrap_or(false);
+    let rgb = rgb.or_else(|| blank.then_some((0, 0, 0)));
     let brightness = pc.map_or(2, |x| x.brightness);
     let pattern = pc.and_then(|x| x.pattern);
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -1667,6 +1674,9 @@ fn apply_pad_style(
             mix(&mut h, b as u64);
         }
         None => mix(&mut h, 0),
+    }
+    if blank {
+        mix(&mut h, 2);
     }
     mix(&mut h, slot as u64);
     mix(&mut h, brightness as u64);

@@ -861,12 +861,13 @@ pub fn collect_status(cfg_path: &std::path::Path) -> Status {
     }
 }
 
-/// Snapshot color: "" for auto/none, the preset name, or lowercase
-/// `#rrggbb`.
+/// Snapshot color: "" for auto/none, `off`, the preset name, or
+/// lowercase `#rrggbb`.
 fn snapshot_color(raw: &str) -> String {
     let c = raw.trim().to_ascii_lowercase();
     match c.as_str() {
         "" | "auto" | "none" => String::new(),
+        "off" => "off".to_owned(),
         other => {
             if crate::config::preset_color(other).is_some()
                 || crate::config::parse_hex_color(other).is_some()
@@ -1761,6 +1762,17 @@ mod tests {
         .unwrap();
         assert_eq!(old.brightness, None);
         assert_eq!(old.pattern, None);
+    }
+
+    #[test]
+    fn snapshot_color_keeps_off_distinct() {
+        assert_eq!(snapshot_color(""), "");
+        assert_eq!(snapshot_color("auto"), "");
+        assert_eq!(snapshot_color("none"), "");
+        assert_eq!(snapshot_color("off"), "off");
+        assert_eq!(snapshot_color("Blue"), "blue");
+        assert_eq!(snapshot_color("#00FFAA"), "#00ffaa");
+        assert_eq!(snapshot_color("purple"), "");
     }
 
     #[test]
