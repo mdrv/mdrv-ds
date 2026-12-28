@@ -248,6 +248,18 @@ pub const VF2_LED_BRIGHTNESS: u8 = 0x01;
 /// Player-LED bit patterns for player slots 1..=5 (off outside that).
 pub const PLAYER_LED_PATTERNS: [u8; 5] = [0x04, 0x0A, 0x15, 0x1B, 0x1F];
 
+/// Player-LED bit patterns for explicit override values 0..=7
+/// (dualsensectl numbering: 0 = off, 1..=5 the standard player patterns,
+/// 6/7 the non-standard 0x11 / 0x0E shapes; from the kernel's player_ids
+/// table).
+pub const PLAYER_LED_PATTERN_BITS: [u8; 8] = [0x00, 0x04, 0x0A, 0x15, 0x1B, 0x1F, 0x11, 0x0E];
+
+/// Bit pattern for an explicit player-LED override value (clamped to
+/// 0..=7; see [`PLAYER_LED_PATTERN_BITS`]).
+pub fn player_led_pattern_bits(v: u8) -> u8 {
+    PLAYER_LED_PATTERN_BITS[(v as usize).min(7)]
+}
+
 /// Offsets inside the 47-byte common state block, per dualshock-tools'
 /// verified DS5OutputStruct.pack() and mdrv-ds volume_report.
 const O_RUMBLE_R: usize = 2;
@@ -761,5 +773,28 @@ mod tests {
         assert_eq!(st.0[1] & VF1_LED_COLOR, VF1_LED_COLOR);
         assert_eq!((st.0[O_LED_R], st.0[O_LED_G], st.0[O_LED_B]), (1, 2, 3));
         assert_eq!(st.0[1] & VF1_PLAYER_LEDS, VF1_PLAYER_LEDS);
+    }
+
+    #[test]
+    fn led_brightness_and_pattern_bits() {
+        let mut st = StateBlock::new();
+        st.led_brightness(2);
+        assert_eq!(st.0[O_LED_BRIGHTNESS], 2);
+        assert_eq!(st.0[O_VALID_FLAG2] & VF2_LED_BRIGHTNESS, VF2_LED_BRIGHTNESS);
+        st.led_brightness(9);
+        assert_eq!(st.0[O_LED_BRIGHTNESS], 2, "brightness clamps to 2");
+        st.led_brightness(0);
+        assert_eq!(st.0[O_LED_BRIGHTNESS], 0);
+        for slot in 1..=5usize {
+            assert_eq!(
+                PLAYER_LED_PATTERN_BITS[slot],
+                PLAYER_LED_PATTERNS[slot - 1],
+                "override {slot} is the slot {slot} pattern"
+            );
+        }
+        assert_eq!(player_led_pattern_bits(0), 0x00);
+        assert_eq!(player_led_pattern_bits(6), 0x11);
+        assert_eq!(player_led_pattern_bits(7), 0x0E);
+        assert_eq!(player_led_pattern_bits(9), 0x0E, "override clamps to 7");
     }
 }

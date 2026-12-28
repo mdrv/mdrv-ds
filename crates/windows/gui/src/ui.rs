@@ -240,6 +240,10 @@ pub fn pads_sig(s: &Status) -> String {
         sig.push_str(&p.ignored.to_string());
         sig.push('|');
         sig.push_str(&p.identifying.to_string());
+        sig.push('|');
+        sig.push_str(&p.brightness.map(|v| v.to_string()).unwrap_or_default());
+        sig.push('|');
+        sig.push_str(&p.pattern.map(|v| v.to_string()).unwrap_or_default());
         sig.push(';');
     }
     sig.push_str(&s.ignored_pads.join(","));
@@ -268,6 +272,8 @@ impl Ui {
             p1: true,
             ignored: false,
             identifying: false,
+            brightness: None,
+            pattern: None,
         }]
     }
 
@@ -600,9 +606,7 @@ mod tests {
         assert!(k.notify_pin);
         assert_eq!(k.notify_battery_low, 15);
         assert_eq!(k.notify_hold_ms, 3000);
-        let clamped = read_knobs(Some(
-            "[notify]\nbattery_low = 500\nhold_ms = 50\n",
-        ));
+        let clamped = read_knobs(Some("[notify]\nbattery_low = 500\nhold_ms = 50\n"));
         assert_eq!(clamped.notify_battery_low, 100);
         assert_eq!(clamped.notify_hold_ms, 600);
     }
@@ -650,6 +654,11 @@ mod tests {
         a.pads[0].battery = Some(50);
         a.pads[0].charging = Some("charging".into());
         assert_eq!(pads_sig(&a), sig, "a battery tick is not a new list");
+        a.pads[0].brightness = Some(1);
+        assert_ne!(pads_sig(&a), sig, "a brightness step is");
+        a.pads[0].brightness = None;
+        a.pads[0].pattern = Some(3);
+        assert_ne!(pads_sig(&a), sig, "a pattern step is");
         a.pads[0].p1 = false;
         assert_ne!(pads_sig(&a), sig, "the player order is");
     }

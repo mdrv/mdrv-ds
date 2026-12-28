@@ -28,7 +28,7 @@ const INSTANCES: u32 = 8;
 
 /// One connected pad, in player order (P1 first). Part of the status
 /// object; additive for older GUIs (serde default on the vector).
-#[derive(Debug, Clone, PartialEq, Serialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PadSnapshot {
     /// Stable pad identity (HID serial, else path instance).
     pub identity: String,
@@ -55,6 +55,14 @@ pub struct PadSnapshot {
     /// True while an identify pulse is running.
     #[serde(default)]
     pub identifying: bool,
+    /// LED brightness 0-2 from config (DualSense small LEDs); absent on
+    /// older daemons.
+    #[serde(default)]
+    pub brightness: Option<u8>,
+    /// Player-LED pattern: -1 = auto (follow the player slot), 0-7 =
+    /// explicit; absent on older daemons.
+    #[serde(default)]
+    pub pattern: Option<i8>,
 }
 
 /// Live snapshot of everything the GUI dashboard shows. Serialized as
@@ -362,7 +370,11 @@ pub fn run_pad_verb(ctl: Arc<PadCtl>, verb: PdVerb) {
     match verb {
         PdVerb::Identify => {
             let rgb = *ctl.rgb.lock().unwrap();
-            let rgb = if rgb == (0, 0, 0) { (255, 255, 255) } else { rgb };
+            let rgb = if rgb == (0, 0, 0) {
+                (255, 255, 255)
+            } else {
+                rgb
+            };
             let frames = crate::bt::identify_pulse_frames(rgb, 63);
             for (r, g, b) in frames {
                 let res = match ctl.model {
@@ -409,7 +421,14 @@ pub fn run_pad_verb(ctl: Arc<PadCtl>, verb: PdVerb) {
                 }
                 crate::pad::PadModel::DualShock4 => {
                     let mut w = ctl.writer.lock().unwrap();
-                    let on = crate::bt::ds4_report(ctl.transport, ctl.output_len, weak, strong, rgb, None);
+                    let on = crate::bt::ds4_report(
+                        ctl.transport,
+                        ctl.output_len,
+                        weak,
+                        strong,
+                        rgb,
+                        None,
+                    );
                     let a = w.write_raw(&on);
                     std::thread::sleep(Duration::from_millis(300));
                     let off = crate::bt::ds4_report(ctl.transport, ctl.output_len, 0, 0, rgb, None);
@@ -488,7 +507,12 @@ pub fn pad_disconnected(identity: &str) {
         (None, false) => format!("{identity} disconnected"),
     };
     let kind = if ignored { "warn" } else { "info" };
-    notify(NotifyTopic::PadDisconnect, "Pad disconnected", &detail, kind);
+    notify(
+        NotifyTopic::PadDisconnect,
+        "Pad disconnected",
+        &detail,
+        kind,
+    );
 }
 
 /// Records a pad's newest battery reading (cheap mutex on purpose -
@@ -563,7 +587,10 @@ pub fn player_slot(identity: &str) -> usize {
         let e = ids.remove(i);
         ids.insert(0, e);
     }
-    ids.iter().position(|x| *x == identity).map(|i| i + 1).unwrap_or(0)
+    ids.iter()
+        .position(|x| *x == identity)
+        .map(|i| i + 1)
+        .unwrap_or(0)
 }
 
 /// True when this pad is the USB audio pad (the first live DualSense
@@ -722,10 +749,7 @@ pub fn register_chord_engine(e: Arc<Mutex<crate::chords::Engine>>) {
 
 /// Removes a chord engine (the pad reader dropped its connection).
 pub fn unregister_chord_engine(e: &Arc<Mutex<crate::chords::Engine>>) {
-    CHORD_ENGINES
-        .lock()
-        .unwrap()
-        .retain(|x| !Arc::ptr_eq(x, e));
+    CHORD_ENGINES.lock().unwrap().retain(|x| !Arc::ptr_eq(x, e));
 }
 
 /// enumeration runs only every third tick (the pad presence /
@@ -756,6 +780,8 @@ pub fn collect_status(cfg_path: &std::path::Path) -> Status {
                     color: snapshot_color(pc.map(|x| x.color.as_str()).unwrap_or("auto")),
                     ignored: false,
                     identifying: pad_identifying(&p.identity),
+                    brightness: Some(pc.map_or(2, |x| x.brightness)),
+                    pattern: Some(pc.and_then(|x| x.pattern).map_or(-1, |p| p as i8)),
                 }
             })
             .collect();
@@ -778,6 +804,8 @@ pub fn collect_status(cfg_path: &std::path::Path) -> Status {
                     color: String::new(),
                     ignored: false,
                     identifying: false,
+                    brightness: None,
+                    pattern: None,
                 });
             }
         }
@@ -840,7 +868,9 @@ fn snapshot_color(raw: &str) -> String {
     match c.as_str() {
         "" | "auto" | "none" => String::new(),
         other => {
-            if crate::config::preset_color(other).is_some() || crate::config::parse_hex_color(other).is_some() {
+            if crate::config::preset_color(other).is_some()
+                || crate::config::parse_hex_color(other).is_some()
+            {
                 other.to_owned()
             } else {
                 String::new()
@@ -1220,7 +1250,12 @@ fn start_gui() -> Result<(), String> {
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let local = std::path::PathBuf::from(local);
         candidates.push(local.join("mdrv-ds").join("mdrv-ds-gui.exe"));
-        candidates.push(local.join("Programs").join("mdrv-ds").join("mdrv-ds-gui.exe"));
+        candidates.push(
+            local
+                .join("Programs")
+                .join("mdrv-ds")
+                .join("mdrv-ds-gui.exe"),
+        );
     }
     let exe = candidates
         .into_iter()
@@ -1444,20 +1479,35 @@ fn dispatch(srv: &Srv, m: &In) -> serde_json::Value {
             poke_status();
             pad_reply(cmd, &m.pad)
         }
-        "pad-color" | "pad-name" => {
+        "pad-color" | "pad-name" | "pad-brightness" | "pad-pattern" => {
             if !crate::config::valid_pad_identity(&m.pad) {
                 return pad_error(cmd, "bad-pad", "invalid pad identity");
             }
-            let (key, value) = if cmd == "pad-color" {
-                if !crate::config::valid_pad_color(&m.value) {
-                    return pad_error(cmd, "bad-value", "invalid color");
+            let (key, value) = match cmd {
+                "pad-color" => {
+                    if !crate::config::valid_pad_color(&m.value) {
+                        return pad_error(cmd, "bad-value", "invalid color");
+                    }
+                    ("color", m.value.as_str())
                 }
-                ("color", m.value.as_str())
-            } else {
-                if !crate::config::valid_pad_name(&m.value) {
-                    return pad_error(cmd, "bad-value", "invalid name");
+                "pad-name" => {
+                    if !crate::config::valid_pad_name(&m.value) {
+                        return pad_error(cmd, "bad-value", "invalid name");
+                    }
+                    ("name", m.value.as_str())
                 }
-                ("name", m.value.as_str())
+                "pad-brightness" => {
+                    if !crate::config::valid_pad_brightness(&m.value) {
+                        return pad_error(cmd, "bad-value", "invalid brightness");
+                    }
+                    ("brightness", m.value.as_str())
+                }
+                _ => {
+                    if !crate::config::valid_pad_pattern(&m.value) {
+                        return pad_error(cmd, "bad-value", "invalid pattern");
+                    }
+                    ("pattern", m.value.as_str())
+                }
             };
             if let Err(e) = update_pad_config(&m.pad, key, value) {
                 return pad_error(cmd, "config", &e);
@@ -1682,6 +1732,28 @@ mod tests {
         };
         let e = serde_json::to_value(&empty).unwrap();
         assert!(e["battery"].is_null() && e["charging"].is_null());
+    }
+
+    #[test]
+    fn pad_snapshot_carries_light_settings() {
+        let p = PadSnapshot {
+            identity: "a".into(),
+            model: "dualsense".into(),
+            transport: "usb".into(),
+            brightness: Some(1),
+            pattern: Some(-1),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["brightness"], 1);
+        assert_eq!(v["pattern"], -1);
+        // Older daemons send neither field: defaults keep old GUIs whole.
+        let old: PadSnapshot = serde_json::from_str(
+            r#"{"identity":"a","model":"dualsense","transport":"usb","p1":true}"#,
+        )
+        .unwrap();
+        assert_eq!(old.brightness, None);
+        assert_eq!(old.pattern, None);
     }
 
     #[test]

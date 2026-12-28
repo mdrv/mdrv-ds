@@ -1,7 +1,7 @@
 # Pads panel plan — per-pad Disconnect, color, and a complete Pads screen
 
-Status: implemented (§5 Must 1–5 and Nice 6–7 shipped, 8 partial; §9 hardware pass
-and Nice 9–10 remain). Scope: `mdrv-ds` daemon + nsh GUI dashboard.
+Status: implemented (§5 Must 1–5 and Nice 6–9 shipped, 8 partial; §9 hardware pass
+and Nice 10 remain). Scope: `mdrv-ds` daemon + nsh GUI dashboard.
 Audience: implementer. Protocol claims marked **[HW]** need one DualSense + one DS4 on
 real hardware to confirm before shipping the verb; everything else is verified against
 the sources listed at the end.
@@ -327,6 +327,7 @@ command the daemon doesn't know.
 8. Ignored-pads management card polish (rename ignored identities, "port id" badges).
    *(partial: the "Ignored pads" list section with Re-enable shipped)*
 9. DualSense LED brightness presets (0/1/2) + player-LED pattern override (0–7).
+   *(shipped)*
 10. External-owner badge (DS4Windows/HidHide detection) + global `style = "off"` UI.
 
 **Later:** fw version via feature 0x20; per-pad volume/mic-mute widgets; trigger test;
@@ -476,8 +477,12 @@ latency. Capture before/after `nsh test examples/counter/App.tsx --trace` is una
 - **Notices:** pad connect / disconnect / re-enable plus one low-battery warning per
   dip push from the daemon under the `[notify]` section, configured live from the
   dashboard's System tab; see `crates/windows/docs/70-gui.md` ("State-change notices").
+- **Lightbar tuning:** per-pad DualSense LED brightness (0 dim / 1 medium /
+  2 bright, default 2) and player-LED override (auto = slot pattern, or 0–7)
+  steppers on the Pads detail; they write the `[pads.pad."id"]` keys
+  `brightness` / `pattern` and ride the 500 ms style tick.
 - **Still open:** §9 hardware pass (one DualSense + one DS4), item 8 remainder,
-  items 9–10, the Later list.
+  item 10, the Later list.
 
 ---
 

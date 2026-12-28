@@ -42,9 +42,9 @@ use toml_edit::DocumentMut;
 pub mod background;
 pub mod launcher;
 mod nav;
+pub mod notice;
 mod screens;
 mod sheets;
-pub mod notice;
 pub mod toast;
 mod ui;
 pub mod volume_card;
@@ -154,6 +154,14 @@ pub struct PadSnapshot {
     /// True while an identify pulse is running.
     #[serde(default)]
     pub identifying: bool,
+    /// LED brightness 0-2 (DualSense small LEDs); absent on older
+    /// daemons.
+    #[serde(default)]
+    pub brightness: Option<u8>,
+    /// Player-LED pattern: -1 = auto, 0-7 explicit; absent on older
+    /// daemons.
+    #[serde(default)]
+    pub pattern: Option<i8>,
 }
 
 #[derive(Deserialize)]
@@ -786,6 +794,8 @@ fn pipe_loop(cell: CellRef, cmds: CmdQ) {
                             "rumble" => "pad rumbling".to_owned(),
                             "color" => "pad light updated".to_owned(),
                             "name" => "pad name updated".to_owned(),
+                            "brightness" => "pad brightness updated".to_owned(),
+                            "pattern" => "pad player LEDs updated".to_owned(),
                             other => format!("pad {other} ok"),
                         };
                     }
@@ -1384,14 +1394,17 @@ fn log_dump_path_is_named_gui_log() {
 
 #[test]
 fn pads_survive_the_wire() {
-    let js = r#"{"pad":true,"jack":false,"bt_volume":0,"usb_volume":0,"forward":false,"haptics":false,"haptic_gain":1.0,"config_valid":true,"pads":[{"identity":"a","model":"dualsense","transport":"usb","battery":80,"charging":"charging","p1":true},{"identity":"b","model":"dualshock4","transport":"usb","battery":null,"charging":null,"p1":false}]}"#;
+    let js = r#"{"pad":true,"jack":false,"bt_volume":0,"usb_volume":0,"forward":false,"haptics":false,"haptic_gain":1.0,"config_valid":true,"pads":[{"identity":"a","model":"dualsense","transport":"usb","battery":80,"charging":"charging","p1":true,"brightness":1,"pattern":-1},{"identity":"b","model":"dualshock4","transport":"usb","battery":null,"charging":null,"p1":false}]}"#;
     let s: Status = serde_json::from_str(js).unwrap();
     assert_eq!(s.pads.len(), 2);
     assert!(s.pads[0].p1);
     assert_eq!(s.pads[0].model, "dualsense");
     assert_eq!(s.pads[0].battery, Some(80));
+    assert_eq!(s.pads[0].brightness, Some(1));
+    assert_eq!(s.pads[0].pattern, Some(-1));
     assert_eq!(s.pads[1].model, "dualshock4");
     assert_eq!(s.pads[1].battery, None);
+    assert_eq!(s.pads[1].brightness, None);
     assert!(!s.pads[1].p1);
     // Older daemons (protocol v1) send no pads at all.
     let old: Status = serde_json::from_str(

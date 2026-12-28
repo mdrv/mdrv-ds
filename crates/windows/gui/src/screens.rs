@@ -14,8 +14,8 @@ use crate::nav::{CellSpec, Sheet, Tab};
 use crate::sheets;
 use crate::ui::Ui;
 use crate::widgets::{
-    Bands, Ctx, ERROR, OK, WARN, action, banner, colored, cycle, item, keycap, label, meter, stepper,
-    swatch, themed, tile, title_button, toggle, unavailable,
+    Bands, Ctx, ERROR, OK, WARN, action, banner, colored, cycle, item, keycap, label, meter,
+    stepper, swatch, themed, tile, title_button, toggle, unavailable,
 };
 use crate::{CHORD_BUTTONS, Cmd, PadSnapshot, Status, restart_daemon, toast_set_and_reload};
 use nsh_base::theme;
@@ -230,8 +230,16 @@ fn hints(ui: &Ui) -> Vec<(&'static str, &'static str)> {
     // PlayStation layout (the default): ○ selects, ✕ goes back. Off: the
     // Xbox layout, ✕ selects and ○ goes back.
     let circle_confirm = ui.knobs.get().circle_confirm;
-    let choose = if circle_confirm { "\u{25cb}" } else { "\u{2715}" };
-    let back = if circle_confirm { "\u{2715}" } else { "\u{25cb}" };
+    let choose = if circle_confirm {
+        "\u{25cb}"
+    } else {
+        "\u{2715}"
+    };
+    let back = if circle_confirm {
+        "\u{2715}"
+    } else {
+        "\u{25cb}"
+    };
     if let Some(kind) = ui.nav.sheet().get() {
         if kind == Sheet::Value {
             v.push(("\u{23ce}", "Save"));
@@ -1247,6 +1255,29 @@ fn pad_field(ui: &Ui, id: &str, read: fn(&PadSnapshot) -> &str) -> String {
         .to_owned()
 }
 
+/// This pad's configured brightness (2 when absent or unreported).
+fn pad_brightness(ui: &Ui, id: &str) -> i64 {
+    ui.status
+        .get()
+        .pads
+        .iter()
+        .find(|p| p.identity == id)
+        .and_then(|p| p.brightness)
+        .unwrap_or(2) as i64
+}
+
+/// This pad's player-LED pattern (-1 = auto, as on the wire).
+fn pad_pattern(ui: &Ui, id: &str) -> i64 {
+    ui.status
+        .get()
+        .pads
+        .iter()
+        .find(|p| p.identity == id)
+        .and_then(|p| p.pattern)
+        .map(i64::from)
+        .unwrap_or(-1)
+}
+
 fn pad_line(pad: &PadSnapshot) -> String {
     let mut line = transport_title(&pad.transport).to_owned();
     let battery = crate::pad_battery_label(pad);
@@ -1362,8 +1393,7 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
             ));
         }
         ui.nav.set_screen_bands(page, b.take(), 1);
-        let extra = pads.len().saturating_sub(shown)
-            + ignored.len().saturating_sub(ignored_shown);
+        let extra = pads.len().saturating_sub(shown) + ignored.len().saturating_sub(ignored_shown);
         if extra > 0 {
             col = col.child(banner(
                 format!("{extra} more pad(s) are connected or ignored."),
@@ -1384,10 +1414,7 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
     };
     let Some(pad) = ui.pads().into_iter().find(|p| p.identity == id) else {
         ui.nav.set_screen_bands(page, b.take(), 1);
-        return column().child(banner(
-            "That pad is gone. Go back to the list.",
-            true,
-        ));
+        return column().child(banner("That pad is gone. Go back to the list.", true));
     };
     let title = if pad.name.is_empty() {
         model_title(&pad.model).to_owned()
@@ -1401,7 +1428,10 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
     };
     let mut col = column().child(banner(format!("{}  {}", who, pad_line(&pad)), false));
     if pad.identifying {
-        col = col.child(banner("Blinking the light so you can find this pad…", false));
+        col = col.child(banner(
+            "Blinking the light so you can find this pad…",
+            false,
+        ));
     }
     // The daemon answers per-pad commands from the build that says so
     // (`caps`); before it, the rows say what they will do.
@@ -1507,8 +1537,8 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
                                 if !s.starts_with('#') {
                                     s.insert(0, '#');
                                 }
-                                let ok = s.len() == 7
-                                    && s[1..].bytes().all(|c| c.is_ascii_hexdigit());
+                                let ok =
+                                    s.len() == 7 && s[1..].bytes().all(|c| c.is_ascii_hexdigit());
                                 if !ok {
                                     return "Use #rrggbb, like #ff8800.".to_owned();
                                 }
@@ -1541,6 +1571,73 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
             "This pad's lightbar color",
             "This pad's lightbar color. Auto follows the player number.",
             "Auto",
+        ));
+    }
+    // LED brightness and the player-LED pattern (DualSense only): the
+    // small lights next to the touchpad. Older daemons leave the values
+    // off the wire, so the rows stay hidden until one answers.
+    if live && pad.model == "dualsense" && pad.brightness.is_some() {
+        let band = b.band();
+        col = col.child(stepper(
+            ui,
+            &mut b,
+            band,
+            "LED brightness",
+            "How bright this pad's small lights are: 0 dim, 2 bright.",
+            {
+                let ui = ui.clone();
+                let id = id.to_owned();
+                move || SharedString::from(pad_brightness(&ui, &id).to_string())
+            },
+            {
+                let ui = ui.clone();
+                let id = id.to_owned();
+                move |d: i32| {
+                    let now = pad_brightness(&ui, &id);
+                    let next = (now + d as i64).clamp(0, 2);
+                    if next != now {
+                        pad_cmd(&ui, "brightness", &id, &next.to_string());
+                    }
+                }
+            },
+        ));
+    }
+    if live && pad.model == "dualsense" && pad.pattern.is_some() {
+        let band = b.band();
+        col = col.child(stepper(
+            ui,
+            &mut b,
+            band,
+            "Player LEDs",
+            "The little lights under the touchpad: Auto follows the player number, 0 hides them, 1-7 pick a shape.",
+            {
+                let ui = ui.clone();
+                let id = id.to_owned();
+                move || {
+                    let v = pad_pattern(&ui, &id);
+                    SharedString::from(if v < 0 {
+                        "Auto".to_owned()
+                    } else {
+                        v.to_string()
+                    })
+                }
+            },
+            {
+                let ui = ui.clone();
+                let id = id.to_owned();
+                move |d: i32| {
+                    let now = pad_pattern(&ui, &id);
+                    let next = (now + d as i64).clamp(-1, 7);
+                    if next != now {
+                        let v = if next < 0 {
+                            "auto".to_owned()
+                        } else {
+                            next.to_string()
+                        };
+                        pad_cmd(&ui, "pattern", &id, &v);
+                    }
+                }
+            },
         ));
     }
     let band = b.band();
@@ -1886,7 +1983,11 @@ fn main_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
                 ui.edit(
                     "gui",
                     "circle_confirm",
-                    if k.get().circle_confirm { "false" } else { "true" },
+                    if k.get().circle_confirm {
+                        "false"
+                    } else {
+                        "true"
+                    },
                 );
             }
         },
@@ -2128,7 +2229,12 @@ fn notify_toggle(
 fn notices_page(ui: &Ui, b: &mut Bands, page: usize, part: usize) -> View {
     if part == 0 {
         let mut col = column();
-        let items: [(&'static str, &'static str, &'static str, fn(&crate::ui::Knobs) -> bool); 7] = [
+        let items: [(
+            &'static str,
+            &'static str,
+            &'static str,
+            fn(&crate::ui::Knobs) -> bool,
+        ); 7] = [
             (
                 "Notices",
                 "Master switch for every state-change popup. Off silences them all.",
@@ -2216,9 +2322,13 @@ fn notices_page(ui: &Ui, b: &mut Bands, page: usize, part: usize) -> View {
         |ui, v| ui.edit("notify", "hold_ms", &v.to_string()),
     );
     ui.nav.set_screen_bands(page, b.take(), 5);
-    column().child(battery).child(threshold).child(hold).child(banner(
-        "Notices use the shot toast's corner and opacity (System, Toast). \
+    column()
+        .child(battery)
+        .child(threshold)
+        .child(hold)
+        .child(banner(
+            "Notices use the shot toast's corner and opacity (System, Toast). \
          The switches live in [notify] in the config file.",
-        false,
-    ))
+            false,
+        ))
 }

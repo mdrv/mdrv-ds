@@ -824,7 +824,12 @@ fn run_action(action: &chords::Action, cfg_path: &std::path::Path) {
             } else {
                 "info"
             };
-            mdrv_ds::pipe::notify(mdrv_ds::pipe::NotifyTopic::Pin, "Always on top", detail, kind);
+            mdrv_ds::pipe::notify(
+                mdrv_ds::pipe::NotifyTopic::Pin,
+                "Always on top",
+                detail,
+                kind,
+            );
         }
         chords::Action::Dashboard => {
             let msg = mdrv_ds::pipe::toggle_gui();
@@ -1490,9 +1495,7 @@ fn pad_reader(
                 // offsets are IMU data (plan invariant: DS4 parse
                 // yields no jack bits).
                 if p.model == pad::PadModel::DualSense && audio {
-                    if let Some(j) =
-                        mdrv_ds::jack::feed_report(&mut latch, &buf[..n], shape, now)
-                    {
+                    if let Some(j) = mdrv_ds::jack::feed_report(&mut latch, &buf[..n], shape, now) {
                         mdrv_ds::logln(&format!("[daemon] jack: latch -> {j}"));
                         mdrv_ds::jack::JACK_STATE.store(j, std::sync::atomic::Ordering::Relaxed);
                         if let Some(tx) = &jack_tx {
@@ -1634,7 +1637,9 @@ fn pad_reader(
 
 /// Writes the resolved lightbar/player-LED style when it changed (or
 /// when a verb asked for a re-assert). `style = "off"` / `color =
-/// "none"` write nothing.
+/// "none"` write nothing. Brightness and the player-LED pattern
+/// (`brightness` / `pattern` in the pad's config) ride along on
+/// DualSense writes only.
 fn apply_pad_style(
     ctl: &std::sync::Arc<mdrv_ds::pipe::PadCtl>,
     identity: &str,
@@ -1646,6 +1651,9 @@ fn apply_pad_style(
     };
     let slot = mdrv_ds::pipe::player_slot(identity).max(1);
     let rgb = cfg.pads.resolve_color(identity, slot);
+    let pc = cfg.pads.pad.get(identity);
+    let brightness = pc.map_or(2, |x| x.brightness);
+    let pattern = pc.and_then(|x| x.pattern);
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let mix = |h: &mut u64, b: u64| {
         *h ^= b;
@@ -1661,6 +1669,8 @@ fn apply_pad_style(
         None => mix(&mut h, 0),
     }
     mix(&mut h, slot as u64);
+    mix(&mut h, brightness as u64);
+    mix(&mut h, pattern.map_or(-1i64, |p| p as i64) as u64);
     mix(
         &mut h,
         match ctl.model {
@@ -1679,8 +1689,17 @@ fn apply_pad_style(
         pad::PadModel::DualSense => {
             let mut st = mdrv_ds::bt::StateBlock::new();
             st.color_only(r, g, b);
-            st.player_led_pattern(slot);
-            st.led_brightness(2);
+            match pattern {
+                // Explicit override (0 hides the lights); auto follows
+                // the player slot, clamped so a sixth pad lights all five.
+                Some(p) => {
+                    st.player_leds(mdrv_ds::bt::player_led_pattern_bits(p));
+                }
+                None => {
+                    st.player_led_pattern(slot.min(5));
+                }
+            }
+            st.led_brightness(brightness);
             ctl.writer.lock().unwrap().write_state(&st)
         }
         pad::PadModel::DualShock4 => {

@@ -167,6 +167,15 @@ pub struct PadPadCfg {
     /// `auto` (player color), `none`/`off` (leave the lightbar alone),
     /// a preset name (`blue`/`red`/`green`/`pink`), or `#rrggbb`.
     pub color: String,
+    /// DualSense player/microphone LED brightness 0 (low) ..= 2
+    /// (bright). A TOML integer or the digit string the dashboard's
+    /// one-line updater stores.
+    #[serde(deserialize_with = "de_pad_number")]
+    pub brightness: u8,
+    /// DualSense player-LED pattern: absent/`auto` follows the player
+    /// slot, 0 hides them, 1..=7 pick a fixed pattern.
+    #[serde(deserialize_with = "de_pad_pattern")]
+    pub pattern: Option<u8>,
 }
 
 impl Default for PadPadCfg {
@@ -174,6 +183,8 @@ impl Default for PadPadCfg {
         Self {
             name: String::new(),
             color: "auto".into(),
+            brightness: 2,
+            pattern: None,
         }
     }
 }
@@ -237,6 +248,69 @@ pub fn valid_pad_color(color: &str) -> bool {
         || c == "off"
         || preset_color(&c).is_some()
         || parse_hex_color(&c).is_some()
+}
+
+/// Validates a `[pads.pad] brightness` value (0-2).
+pub fn valid_pad_brightness(v: &str) -> bool {
+    matches!(v.trim(), "0" | "1" | "2")
+}
+
+/// Validates a `[pads.pad] pattern` value (`auto`, or 0-7).
+pub fn valid_pad_pattern(v: &str) -> bool {
+    let v = v.trim();
+    v.eq_ignore_ascii_case("auto") || matches!(v.parse::<u8>(), Ok(p) if p <= 7)
+}
+
+/// Reads a per-pad number written either as a TOML integer or as the
+/// digit string the dashboard's one-line updater stores.
+fn de_pad_number<'de, D>(d: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = de_toml_string(d)?;
+    raw.trim()
+        .parse::<u8>()
+        .map_err(|_| serde::de::Error::custom("expected a number"))
+}
+
+/// Reads a per-pad pattern written as a TOML integer or string:
+/// `auto`/empty = `None`, digits = the value.
+fn de_pad_pattern<'de, D>(d: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = de_toml_string(d)?;
+    let t = raw.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    t.parse::<u8>()
+        .map(Some)
+        .map_err(|_| serde::de::Error::custom("expected auto or a number"))
+}
+
+/// Accepts any TOML scalar as its text (integers arrive as digits).
+fn de_toml_string<'de, D>(d: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct V;
+    impl serde::de::Visitor<'_> for V {
+        type Value = String;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a number or a string")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<String, E> {
+            Ok(v.to_owned())
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<String, E> {
+            Ok(v.to_string())
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<String, E> {
+            Ok(v.to_string())
+        }
+    }
+    d.deserialize_any(V)
 }
 
 impl PadsCfg {
@@ -685,6 +759,8 @@ style = 'auto'
 #   [pads.pad."a453854cdafd"]
 #   name = 'Couch'
 #   color = 'auto'        # 'auto' | 'none' | 'blue' | 'red' | 'green' | 'pink' | '#rrggbb'
+#   brightness = 2        # DualSense small LEDs: 0 low, 2 bright
+#   pattern = 'auto'      # DualSense player LEDs: 'auto' | 0 (off) | 1-7
 
 [gui]
 # The dashboard's pad layout. 'circle_confirm = true' (default) is the
@@ -813,8 +889,7 @@ mod tests {
         assert_eq!(s.pads.resolve_color("xyz", 9), None);
         let off: Settings = toml::from_str("[pads]\nstyle = 'off'").unwrap();
         assert_eq!(off.pads.resolve_color("abc", 1), None);
-        let none: Settings =
-            toml::from_str("[pads.pad.\"abc\"]\ncolor = 'none'").unwrap();
+        let none: Settings = toml::from_str("[pads.pad.\"abc\"]\ncolor = 'none'").unwrap();
         assert_eq!(none.pads.resolve_color("abc", 1), None);
         assert_eq!(preset_color("blue"), Some((0, 0, 0xFF)));
         assert!(valid_pad_identity("aa:bb cc&dd"));
@@ -825,6 +900,25 @@ mod tests {
         assert!(valid_pad_color("auto"));
         assert!(valid_pad_color("#00ffAA"));
         assert!(!valid_pad_color("purple"));
+    }
+
+    #[test]
+    fn pad_brightness_and_pattern_parse_lax_and_strict() {
+        let int: PadPadCfg = toml::from_str("brightness = 1\npattern = 3").unwrap();
+        assert_eq!((int.brightness, int.pattern), (1, Some(3)));
+        let quoted: PadPadCfg = toml::from_str("brightness = '2'\npattern = 'auto'").unwrap();
+        assert_eq!((quoted.brightness, quoted.pattern), (2, None));
+        let none: PadPadCfg = toml::from_str("color = 'pink'").unwrap();
+        assert_eq!(none.brightness, 2);
+        assert_eq!(none.pattern, None);
+        assert!(valid_pad_brightness("1"));
+        assert!(!valid_pad_brightness("3"));
+        assert!(!valid_pad_brightness("x"));
+        assert!(valid_pad_pattern("auto"));
+        assert!(valid_pad_pattern("7"));
+        assert!(!valid_pad_pattern("8"));
+        assert!(!valid_pad_pattern(""));
+        assert!(!valid_pad_pattern("bright"));
     }
 
     #[test]

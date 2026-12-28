@@ -173,7 +173,11 @@ blinking badges plus the lightbar color dot) from an "Ignored pads"
 section for soft-disconnected USB pads; the Now screen shows P1's
 lightbar color as an accent strip under the tiles. The Pads detail adds
 lightbar swatches (including White and Custom hex entry), a Rename value
-sheet and an in-place two-step Disconnect that reverts after 5 s.
+sheet and an in-place two-step Disconnect that reverts after 5 s. For
+DualSense pads it also shows LED brightness (0 dim / 1 medium / 2 bright,
+default 2) and player-LED override steppers (auto = slot pattern, or
+0 off / 1-5 standard patterns / 6-7 alternate patterns); both write
+`[pads.pad."id"]` keys of the same names and ride the 500 ms style tick.
 
 ## Icon pipeline
 

@@ -89,7 +89,7 @@ player ever needs mid-game.**
 | 2 | **Audio** | route (+ jack suffix), BT volume, USB volume, haptics, haptic gain, forward status |
 | 3 | **Chords** | 13 chord rows (glyph + name + action summary), trigger threshold, action picker with repeat presets |
 | 4 | **Input** | mouse mode, touch sensitivity, focus guard |
-| 5 | **Pads** | the pads manager: list of connected pads plus an "Ignored pads" section (Re-enable), per-pad detail (Make P1, Identify, Rumble test, Disconnect, lightbar color, name, battery bar, badges) — §1.4 |
+| 5 | **Pads** | the pads manager: list of connected pads plus an "Ignored pads" section (Re-enable), per-pad detail (Make P1, Identify, Rumble test, Disconnect, lightbar color + brightness + player-LED override, name, battery bar, badges) — §1.4 |
 | 6 | **System** | daemon row (restart, reload), config row (open, restore backup), theme; pages 2–5 = paginated daemon log, shot toast opacity/position, `[notify]` event switches, low-battery threshold + notice-hold steppers |
 
 Volume rows appear on both Now and Audio deliberately (Now = the mid-game subset;
