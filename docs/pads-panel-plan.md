@@ -1,6 +1,7 @@
 # Pads panel plan — per-pad Disconnect, color, and a complete Pads screen
 
-Status: plan (final decisions, no options). Scope: `mdrv-ds` daemon + nsh GUI dashboard.
+Status: implemented (§5 Must 1–5 and Nice 6–7 shipped, 8 partial; §9 hardware pass
+and Nice 9–10 remain). Scope: `mdrv-ds` daemon + nsh GUI dashboard.
 Audience: implementer. Protocol claims marked **[HW]** need one DualSense + one DS4 on
 real hardware to confirm before shipping the verb; everything else is verified against
 the sources listed at the end.
@@ -311,7 +312,7 @@ command the daemon doesn't know.
 
 ## 5. Feature list (Pads panel)
 
-**Must (this work):**
+**Must (shipped):**
 1. **Disconnect** per pad with two-step confirm (§4), incl. USB soft-disconnect + Re-enable.
 2. **Color** per pad: auto (Sony palette by slot) / none / custom `#rrggbb`; DualSense
    auto also drives player-LED patterns; applied live on the 500 ms tick.
@@ -320,10 +321,11 @@ command the daemon doesn't know.
 4. **Make P1** (exists) kept, moved into the selected-pad action row.
 5. **Battery** bar + charging badge per card (data already on the wire; render it).
 
-**Nice (next):**
-6. **Rename** (`[pads.pad."id"] name`, shows in card + status pusher).
-7. **Rumble test** (DualSense flag0 0x03 + motors; DS4 flag0 0x01 + motors; 300 ms).
+**Nice:**
+6. **Rename** (`[pads.pad."id"] name`, shows in card + status pusher). *(shipped)*
+7. **Rumble test** (DualSense flag0 0x03 + motors; DS4 flag0 0x01 + motors; 300 ms). *(shipped)*
 8. Ignored-pads management card polish (rename ignored identities, "port id" badges).
+   *(partial: the "Ignored pads" list section with Re-enable shipped)*
 9. DualSense LED brightness presets (0/1/2) + player-LED pattern override (0–7).
 10. External-owner badge (DS4Windows/HidHide detection) + global `style = "off"` UI.
 
@@ -461,7 +463,25 @@ latency. Capture before/after `nsh test examples/counter/App.tsx --trace` is una
 5. DualSense `led_brightness` scope (player+mic) and values 0/1/2.
 6. DS4 USB 32-B output writes accepted (post `max(48)` fix).
 
-## 10. Sources
+## 10. What shipped
+
+- **Wire (§3):** all four `pad-*` commands, the additive `PadSnapshot` fields and
+  `Status.ignored_pads`; `pipe::PAD_CTLS` / `pipe::IGNORED` registries; no PROTO bump.
+- **Panel:** list cards with lightbar color dot, transport / charge / blinking badges
+  and battery meter; a separate "Ignored pads" section with Re-enable; per-pad detail
+  with Make P1, Identify, Rumble, Rename (value sheet, 24 chars) and lightbar swatches
+  (Auto / Blue / Red / Green / Pink / White / Off + Custom hex); two-step Disconnect
+  (arms 5 s, Keep cancels). The Now screen shows P1's lightbar color as an accent
+  strip under the tiles.
+- **Notices:** pad connect / disconnect / re-enable plus one low-battery warning per
+  dip push from the daemon under the `[notify]` section, configured live from the
+  dashboard's System tab; see `crates/windows/docs/70-gui.md` ("State-change notices").
+- **Still open:** §9 hardware pass (one DualSense + one DS4), item 8 remainder,
+  items 9–10, the Later list.
+
+---
+
+## 11. Sources
 
 - Linux `hid-playstation.c` (DualSense + DS4 structs, flags, CRC, player LEDs/patterns,
   DS4 blink units, DS4 default player colors, hw_control semantics):

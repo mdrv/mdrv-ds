@@ -63,6 +63,7 @@ daemon applies within ~2 s of `reload`; "pending" = needs a daemon restart;
 | 4 | Restore config backup | `config.toml.bak` | — | action row (confirm; destructive) |
 | 4 | Daemon log (200-line ring) | `Status` push `log` | push | paginated log page |
 | 4 | Shot toast opacity / position | `[capture].toast_opacity/toast_pos` | live | stepper (5) / cycle |
+| 4 | State-change notices | `[notify]` master + per-event switches, `battery_low`, `hold_ms` | live | two Notifications pages (toggles + steppers) |
 | 5 | Theme system→light→dark | GUI-only (`theme_mode`) | instant | cycle |
 | 5 | PS mode pass/swallow | `[ps].mode` | shim | cycle + "next game load" note |
 | 5 | Touch sensitivity | `[daemon].touch_sens` | live | stepper (0.25) |
@@ -88,8 +89,8 @@ player ever needs mid-game.**
 | 2 | **Audio** | route (+ jack suffix), BT volume, USB volume, haptics, haptic gain, forward status |
 | 3 | **Chords** | 13 chord rows (glyph + name + action summary), trigger threshold, action picker with repeat presets |
 | 4 | **Input** | mouse mode, touch sensitivity, focus guard |
-| 5 | **Pads** | the pads manager: list of connected + remembered pads, per-pad detail (Make P1, Identify, Rumble test, Disconnect, lightbar color, name, battery bar, badges) — §1.4 |
-| 6 | **System** | daemon row (restart, reload), config row (open, restore backup), theme, shot toast opacity/position; page 2 = paginated daemon log |
+| 5 | **Pads** | the pads manager: list of connected pads plus an "Ignored pads" section (Re-enable), per-pad detail (Make P1, Identify, Rumble test, Disconnect, lightbar color, name, battery bar, badges) — §1.4 |
+| 6 | **System** | daemon row (restart, reload), config row (open, restore backup), theme; pages 2–5 = paginated daemon log, shot toast opacity/position, `[notify]` event switches, low-battery threshold + notice-hold steppers |
 
 Volume rows appear on both Now and Audio deliberately (Now = the mid-game subset;
 Audio = complete). They are the same cells, same ids — no state to sync.
@@ -305,8 +306,12 @@ confirms the pad left the connected list.
 ```
 
 Log controls: Pause, Copy, Save are cells in the log header band (40 px), not a
-separate row. **System, page 2**: shot toast opacity stepper, shot toast position
-cycle, plus a read-only "shot folder" line. (Old "Appearance" tab dissolves here.)
+separate row. As shipped the sketch's page 1 splits in two and two Notifications
+pages join it, for five System pages: 1 daemon/config/theme, 2 the paginated
+daemon log, 3 shot toast opacity stepper, shot toast position cycle plus a
+read-only "shot folder" line, 4 the `[notify]` master switch and one toggle per
+event, 5 the low-battery toggle, threshold stepper (1–100 %, step 5) and notice
+hold (600–10000 ms, step 200). (Old "Appearance" tab dissolves here.)
 
 ### 1.5 Modals (sheets)
 
