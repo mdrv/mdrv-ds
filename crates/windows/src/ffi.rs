@@ -121,10 +121,8 @@ struct BluetoothFindRadioParams {
 
 #[link(name = "bthprops")]
 extern "system" {
-    fn BluetoothFindFirstRadio(
-        params: *const BluetoothFindRadioParams,
-        radio: *mut isize,
-    ) -> isize;
+    fn BluetoothFindFirstRadio(params: *const BluetoothFindRadioParams, radio: *mut isize)
+        -> isize;
     fn BluetoothFindRadioClose(handle: isize) -> i32;
 }
 

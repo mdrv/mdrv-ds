@@ -195,14 +195,7 @@ static TICK: AtomicU64 = AtomicU64::new(0);
 /// Shows or replaces the notice card. `kind` is "ok", "warn" or anything
 /// else for the neutral accent. `pos` uses the toast corner grammar
 /// ("top|bottom left|center|right").
-pub fn show(
-    title: String,
-    detail: String,
-    kind: String,
-    alpha0: u8,
-    pos: String,
-    hold_ms: u32,
-) {
+pub fn show(title: String, detail: String, kind: String, alpha0: u8, pos: String, hold_ms: u32) {
     init();
     *STATE.lock().unwrap() = Notice {
         title,

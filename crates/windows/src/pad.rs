@@ -259,7 +259,10 @@ unsafe fn probe_caps(path: &str) -> Option<(HidpCaps, String)> {
         (serial_w.len() as u32) * 2,
     ) != 0
     {
-        let len = serial_w.iter().position(|&c| c == 0).unwrap_or(serial_w.len());
+        let len = serial_w
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(serial_w.len());
         String::from_utf16_lossy(&serial_w[..len])
     } else {
         String::new()
@@ -396,8 +399,14 @@ mod tests {
             Some(PadModel::DualShock4)
         );
         // Unknown Sony and non-Sony devices never match (no blind writes).
-        assert_eq!(model_from_path(r"\\?\hid#vid_054c&pid_05c4&mi_00#{g}"), None);
-        assert_eq!(model_from_path(r"\\?\hid#vid_0461&pid_4002&mi_00#{g}"), None);
+        assert_eq!(
+            model_from_path(r"\\?\hid#vid_054c&pid_05c4&mi_00#{g}"),
+            None
+        );
+        assert_eq!(
+            model_from_path(r"\\?\hid#vid_0461&pid_4002&mi_00#{g}"),
+            None
+        );
     }
 
     /// The shim predicate must stay DualSense-only: widening it would

@@ -133,9 +133,7 @@ pub fn spawn_watcher(cfg_path: &Path) {
         }
         // A minimized game stays minimized: the user chose to leave it.
         // SAFETY: plain calls.
-        let interrupted = unsafe {
-            GetForegroundWindow() != hwnd && IsIconic(hwnd) == 0
-        };
+        let interrupted = unsafe { GetForegroundWindow() != hwnd && IsIconic(hwnd) == 0 };
         if interrupted {
             force_foreground(hwnd);
         }

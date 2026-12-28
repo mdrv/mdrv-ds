@@ -483,7 +483,11 @@ pub fn touch0(buf: &[u8], shape: Shape) -> Option<(bool, u16, u16)> {
         // finger state (kernel / ebiten read the last slot); BT
         // carries 4 packets, USB 3.
         Shape::Ds4Usb | Shape::Ds4Bt => {
-            let (count_off, max) = if shape == Shape::Ds4Bt { (35, 4) } else { (33, 3) };
+            let (count_off, max) = if shape == Shape::Ds4Bt {
+                (35, 4)
+            } else {
+                (33, 3)
+            };
             let count = (*buf.get(count_off)? as usize).min(max);
             if count == 0 {
                 return Some((false, 0, 0));
@@ -778,7 +782,10 @@ mod tests {
         assert_eq!(b.percent, 55);
         assert_eq!(b.charge, Charge::Discharging);
         buf[31] = 0x15; // level 5 + cable bit
-        assert_eq!(battery(&buf, Shape::Ds4Usb).unwrap().charge, Charge::Charging);
+        assert_eq!(
+            battery(&buf, Shape::Ds4Usb).unwrap().charge,
+            Charge::Charging
+        );
         buf[31] = 0x0B; // level 11 = full
         assert_eq!(
             battery(&buf, Shape::Ds4Usb).unwrap(),
