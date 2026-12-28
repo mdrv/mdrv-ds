@@ -15,6 +15,7 @@
 //! arrows, cross Enter, circle Escape).
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -108,15 +109,232 @@ pub fn hold_single_instance() {
         // ERROR_ALREADY_EXISTS: another launcher owns it.
         std::process::exit(0);
     }
-    // The handle is the presence signal: never closed, the OS mutex
-    // dies with the process.
-    let _ = handle;
+    // The handle is the presence signal: kept for a release before the
+    // post-UI game guard, otherwise never closed (the OS mutex dies
+    // with the process).
+    LAUNCHER_MUTEX.store(handle, Ordering::SeqCst);
 }
+
+#[cfg(windows)]
+static LAUNCHER_MUTEX: AtomicIsize = AtomicIsize::new(0);
 
 /// No-op off Windows (the nav bridge is Windows-side; the Linux port
 /// will grow its own summon path).
 #[cfg(not(windows))]
 pub fn hold_single_instance() {}
+
+/// Drops the guard mutex before the game guard settles in.
+/// The daemon reads the mutex's absence as "the launcher is closed"
+/// and stops driving the pad into it, so a pinning launcher must let
+/// it go while it keeps watching the game.
+#[cfg(windows)]
+fn release_single_instance() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    let handle = LAUNCHER_MUTEX.swap(0, Ordering::SeqCst);
+    if handle != 0 {
+        unsafe { CloseHandle(handle) };
+    }
+}
+
+/// No-op off Windows.
+#[cfg(not(windows))]
+pub fn release_single_instance() {}
+
+#[cfg(windows)]
+static PIN_TREE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+#[cfg(windows)]
+static PIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+/// After the UI quits: watch the launched game for its first visible
+/// window, raise it above everything, and keep re-asserting topmost
+/// while the game's process tree lives. Games recreate windows on
+/// fullscreen toggles and updates, and wrapper exes hand off to child
+/// processes — so the guard re-walks both the tree and the windows
+/// every tick instead of pinning one hwnd once.
+#[cfg(windows)]
+fn pin_guard(pid: u32) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetWindowPos(
+            hwnd: isize,
+            after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        fn EnumWindows(
+            cb: Option<unsafe extern "system" fn(hwnd: isize, lparam: isize) -> i32>,
+            lparam: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
+        fn Process32FirstW(snapshot: isize, entry: *mut ProcessEntry) -> i32;
+        fn Process32NextW(snapshot: isize, entry: *mut ProcessEntry) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    const SNAP_PROCESS: u32 = 0x2;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    // Mirrors PROCESSENTRY32W.
+    #[repr(C)]
+    struct ProcessEntry {
+        size: u32,
+        usage: u32,
+        pid: u32,
+        heap: usize,
+        module: u32,
+        threads: u32,
+        parent: u32,
+        base: i32,
+        flags: u32,
+        exe: [u16; 260],
+    }
+    const HWND_TOPMOST: isize = -1;
+    const SWP_NOSIZE: u32 = 0x1;
+    const SWP_NOMOVE: u32 = 0x2;
+    const SWP_NOACTIVATE: u32 = 0x10;
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOPMOST: isize = 0x0000_0008;
+
+    unsafe extern "system" fn pin_find(hwnd: isize, _lparam: isize) -> i32 {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        let in_tree = PIN_TREE.lock().unwrap().contains(&pid);
+        if in_tree && unsafe { IsWindowVisible(hwnd) } != 0 {
+            PIN_WINDOW.store(hwnd, Ordering::SeqCst);
+            return 0; // found one, stop enumerating
+        }
+        1
+    }
+
+    // Every pid in the launched process's tree (the root's pid stays
+    // the ancestor key even after a stub exits: Windows keeps the
+    // recorded parent pid).
+    let tree = |root: u32| -> Vec<u32> {
+        let mut all: Vec<(u32, u32)> = Vec::new();
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(SNAP_PROCESS, 0);
+            if snapshot != INVALID_HANDLE_VALUE && snapshot != 0 {
+                let mut entry = ProcessEntry {
+                    size: std::mem::size_of::<ProcessEntry>() as u32,
+                    usage: 0,
+                    pid: 0,
+                    heap: 0,
+                    module: 0,
+                    threads: 0,
+                    parent: 0,
+                    base: 0,
+                    flags: 0,
+                    exe: [0; 260],
+                };
+                if Process32FirstW(snapshot, &mut entry) != 0 {
+                    loop {
+                        all.push((entry.pid, entry.parent));
+                        if Process32NextW(snapshot, &mut entry) == 0 {
+                            break;
+                        }
+                    }
+                }
+                CloseHandle(snapshot);
+            }
+        }
+        let mut ids = vec![root];
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for (pid, parent) in &all {
+                if ids.contains(parent) && !ids.contains(pid) {
+                    ids.push(*pid);
+                    grew = true;
+                }
+            }
+        }
+        // The root itself may have exited (wrapper exes hand off to a
+        // child and die); it counts as alive only while a real entry —
+        // the root or a linked descendant — is still in the snapshot.
+        if ids.len() == 1 && !all.iter().any(|(pid, _)| *pid == root) {
+            return Vec::new();
+        }
+        ids
+    };
+    // True while some process of the tree still shows in the snapshot.
+    let alive = |root: u32| -> bool { !tree(root).is_empty() };
+    let find_window = |tree: &[u32]| -> isize {
+        *PIN_TREE.lock().unwrap() = tree.to_vec();
+        PIN_WINDOW.store(0, Ordering::SeqCst);
+        unsafe { EnumWindows(Some(pin_find), 0) };
+        PIN_WINDOW.load(Ordering::SeqCst)
+    };
+    let raise = |hwnd: isize, why: &str| {
+        let top = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST != 0;
+        if !top {
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+                );
+            }
+            log::info!("launcher: {why} window {hwnd:#x} pinned above everything");
+        }
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut hwnd = 0isize;
+    while hwnd == 0 {
+        if !alive(pid) {
+            log::info!("launcher: game exited before opening a window; no pin");
+            return;
+        }
+        let ids = tree(pid);
+        hwnd = find_window(&ids);
+        if Instant::now() >= deadline {
+            break;
+        }
+        if hwnd == 0 {
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    }
+    if hwnd == 0 {
+        log::warn!("launcher: no game window in 90 s; pin skipped");
+        return;
+    }
+    raise(hwnd, "game");
+    unsafe { SetForegroundWindow(hwnd) };
+    // Keep it there: re-check the tree's current window every couple of
+    // seconds for as long as the game lives.
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        if !alive(pid) {
+            log::info!("launcher: game closed; pin guard ends");
+            return;
+        }
+        let ids = tree(pid);
+        let cur = find_window(&ids);
+        if cur != 0 {
+            raise(cur, "game");
+        }
+    }
+}
+
+/// No-op off Windows.
+#[cfg(not(windows))]
+pub fn pin_guard(_pid: u32) {}
 
 /// Reads `games.toml`; an unreadable or invalid file is an empty list
 /// (the launcher still opens and says so).
@@ -213,10 +431,25 @@ fn launch(game: &Game) {
         return;
     }
     match command_for(game).spawn() {
-        Ok(_) => log::info!("launcher: started {}", game.title),
+        Ok(child) => {
+            log::info!("launcher: started {}", game.title);
+            // The guard pins the game and ends this process when done.
+            // Quitting here would kill us before any watch could start
+            // (the Windows platform exits run_app with process::exit),
+            // and DesktopCommand::Quit queued from a foreign thread
+            // never flushes — the message loop is parked with no input
+            // — so the window just hides and the guard exits directly
+            // when the game is over, which is what the platform does
+            // anyway.
+            std::thread::spawn(move || {
+                release_single_instance();
+                pin_guard(child.id());
+                std::process::exit(0);
+            });
+        }
         Err(e) => log::warn!("launcher: {}: {e}", game.title),
     }
-    quit();
+    current_window().hide();
 }
 
 #[cfg(test)]

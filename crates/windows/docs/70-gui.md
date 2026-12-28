@@ -179,6 +179,30 @@ default 2) and player-LED override steppers (auto = slot pattern, or
 0 off / 1-5 standard patterns / 6-7 alternate patterns); both write
 `[pads.pad."id"]` keys of the same names and ride the 500 ms style tick.
 
+## Game launcher
+
+The fullscreen grid launcher (`mdrv-ds-launcher.exe`, same workspace) reads
+`%USERPROFILE%\.config\mdrv-ds\games.toml` (legacy `%APPDATA%\mdrv-ds`
+fallback): one `[[game]]` per cover with `title`, `exe` and optional `dir`,
+`args`, `cover`, `background`. The daemon spawns it (the `mdrv:launcher`
+chord) and drives the pad into it while its `Local\mdrv-ds-launcher` mutex
+exists; escape and the corner X quit it. Picking a cover spawns the game
+detached and hides the launcher window.
+
+Because a game must stay above everything else (the dashboard, the notice
+popup), the launcher then drops its mutex (the daemon goes back to driving
+the pad into the dashboard) and a guard thread in the launcher process
+watches the game: it walks the process tree with `CreateToolhelp32Snapshot`
+(wrapper exes hand off to children and die, so the recorded parent pid stays
+the ancestor key), finds the first visible top-level window of that tree
+with `EnumWindows`, raises it with `SetWindowPos(HWND_TOPMOST)` plus one
+`SetForegroundWindow`, and re-walks tree and windows every 2 s — games
+recreate windows on fullscreen toggles, so nothing is pinned once. It waits
+up to 90 s for a window, and when the tree dies it ends the process
+directly (`process::exit`: the Windows platform leaves `run_app` that way
+too, and a `DesktopCommand::Quit` queued from a foreign thread never
+flushes — the message loop is parked with no input).
+
 ## Icon pipeline
 
 - `gui/icon.svg` — source of truth (user artwork: pink→purple gradient,
