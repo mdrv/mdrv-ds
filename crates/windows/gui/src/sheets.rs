@@ -335,13 +335,15 @@ fn confirm(ui: &Ui) -> AnyElement {
     );
     let cancel_row = ctx
         .shell(true, 40.0)
+        .flex_1()
         .justify_center()
         .child(label("Cancel", 13.0, false));
     let ctx = Ctx::in_sheet(ui, &mut b, band, CellSpec::pressable(note.clone(), run));
-    let go_row =
-        ctx.shell(true, 40.0)
-            .justify_center()
-            .child(colored(verb, 13.0, themed(|_| ERROR)));
+    let go_row = ctx
+        .shell(true, 40.0)
+        .flex_1()
+        .justify_center()
+        .child(colored(verb, 13.0, themed(|_| ERROR)));
     ui.nav.set_sheet_bands(0, b.take(), 1);
     frame()
         .child(heading(verb))
@@ -391,6 +393,7 @@ fn value(ui: &Ui) -> AnyElement {
     );
     let save_row = ctx
         .shell(true, 40.0)
+        .flex_1()
         .justify_center()
         .child(label("Save", 13.0, false));
     let cancel: Arc<dyn Fn()> = {
@@ -405,6 +408,7 @@ fn value(ui: &Ui) -> AnyElement {
     );
     let cancel_row = ctx
         .shell(true, 40.0)
+        .flex_1()
         .justify_center()
         .child(label("Cancel", 13.0, false));
     ui.nav.set_sheet_bands(0, b.take(), 1);
