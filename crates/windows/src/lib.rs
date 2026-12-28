@@ -18,6 +18,7 @@ pub mod pin;
 pub mod pipe;
 pub mod resample;
 pub mod sink;
+pub mod stream;
 pub mod volume;
 pub mod wasapi;
 

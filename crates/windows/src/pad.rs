@@ -179,7 +179,9 @@ pub fn find_pads() -> Vec<PadInfo> {
     out
 }
 
-unsafe fn interface_path(set: isize, did: &SpDeviceInterfaceData) -> Option<String> {
+/// Interface path for one enumerated device interface. Shared with
+/// the stream module's ViGEmBus virtual-pad enumeration.
+pub(crate) unsafe fn interface_path(set: isize, did: &SpDeviceInterfaceData) -> Option<String> {
     let mut required = 0u32;
     let mut buf: Vec<u8>;
     if SetupDiGetDeviceInterfaceDetailW(
@@ -217,7 +219,9 @@ unsafe fn interface_path(set: isize, did: &SpDeviceInterfaceData) -> Option<Stri
     Some(String::from_utf16_lossy(wide))
 }
 
-unsafe fn probe_caps(path: &str) -> Option<(HidpCaps, String)> {
+/// Caps + HID serial for one device path. Shared with the stream
+/// module's ViGEmBus virtual-pad enumeration.
+pub(crate) unsafe fn probe_caps(path: &str) -> Option<(HidpCaps, String)> {
     let wide = wide0(path);
     let mut handle = CreateFileW(
         wide.as_ptr(),

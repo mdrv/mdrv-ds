@@ -106,6 +106,22 @@ directory offset, the RVA math, and the NtReadFile bypass.
   releases never surface as fresh presses. Analog L2/R2 chords fire
   past `[chords] trigger_threshold` (percent of full pull, default 25)
   with 0x30 release hysteresis.
+- Streamed games get the same chords (`[chords] stream = true`, the
+  default; restart applies). While a Moonlight/Sunshine stream is up
+  the host's ViGEmBus driver creates a virtual Xbox 360 pad
+  (`vid_045e&pid_028e&ig_*`); the daemon's 2 s discovery loop opens its
+  gamepad interface, and a chords-only reader translates each XUSB
+  report into a DualSense USB frame for the unchanged chord engine —
+  guide is PS, A/B/X/Y are Cross/Circle/Square/Triangle, Back/Start are
+  Create/Options, LB/RB are L1/R1. Triggers and sticks stay unmapped
+  (streamed games hold them constantly; a mapped RT would fire a bound
+  R2 chord the moment Guide is pressed). Nothing is ever written to the
+  virtual pad and it stays out of the Pads panel; the swallow masks are
+  void there too, since the game reads ViGEm directly — a chord button
+  pressed during a streamed chord also reaches the game. The frame is
+  located by its `00 14` header (bare or behind hidclass's report-id
+  byte); a virtual pad that does not match is logged once with a
+  `MDRV_PAD_DEBUG=1` hint instead of failing silently.
 - Chord actions: `shell:<command>` spawns powershell;
   `mdrv:mouse-toggle` flips touchpad-as-mouse; `mdrv:shot` = the
   daemon's own capture; the `mdrv:*` combo names

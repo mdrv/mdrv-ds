@@ -37,6 +37,12 @@ pub struct ChordsCfg {
     /// Analog pull (percent) L2/R2 chords fire past; everything else
     /// keeps the same threshold for down vs up.
     pub trigger_threshold: u8,
+    /// Keep the virtual-pad chords reader enabled: while a
+    /// Moonlight/Sunshine stream is up, the daemon also reads the
+    /// ViGEmBus virtual Xbox 360 pad so PS-led chords fire in
+    /// streamed games (chords only, no output reaches the pad).
+    /// Restart the daemon to apply.
+    pub stream: bool,
 }
 
 impl Default for ChordsCfg {
@@ -44,6 +50,7 @@ impl Default for ChordsCfg {
         Self {
             map: Default::default(),
             trigger_threshold: 25,
+            stream: true,
         }
     }
 }
@@ -718,6 +725,11 @@ mode = 'pass'
 # touchpad = 'mdrv:mouse-toggle'
 # r3 = 'mdrv:mouse-toggle'
 # options = 'mdrv:launcher'   (PS+Options opens the game launcher)
+# 'stream' = also read the virtual Xbox 360 pad ViGEmBus creates while
+#   a Moonlight/Sunshine stream is up, so PS-led chords work in
+#   streamed games (chords only: no LEDs, no rumble; the game never
+#   sees us). Default on. Restart the daemon to apply.
+# stream = true
 
 [launcher]
 # The fullscreen game launcher. While it is open the daemon drives it
@@ -872,6 +884,20 @@ mod tests {
         assert_eq!(s.chords.map.get("r3").unwrap(), "mdrv:mouse-toggle");
         let e: Settings = toml::from_str("").unwrap();
         assert!(e.chords.map.is_empty());
+    }
+
+    #[test]
+    fn chords_stream_reader_flag_defaults_on() {
+        let d: Settings = toml::from_str("").unwrap();
+        assert!(d.chords.stream);
+        let s: Settings =
+            toml::from_str("[chords]\nstream = false\nr3 = 'mdrv:mouse-toggle'\n").unwrap();
+        assert!(!s.chords.stream);
+        // The knob is a named field, so it must not leak into the
+        // flattened binding map (an entry there would be parsed as a
+        // chord button name and silently dropped).
+        assert!(!s.chords.map.contains_key("stream"));
+        assert_eq!(s.chords.map.len(), 1);
     }
 
     #[test]

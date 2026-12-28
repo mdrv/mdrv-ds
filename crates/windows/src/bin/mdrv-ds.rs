@@ -1,4 +1,4 @@
-use mdrv_ds::{buttons, calibration, chords, config, deadzone, ffi, pad};
+use mdrv_ds::{buttons, calibration, chords, config, deadzone, ffi, pad, stream};
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -1342,6 +1342,10 @@ fn daemon() -> i32 {
     // keep it that way).
     let serviced: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    // Said once per run if a ViGEm pad shows up that the stream reader
+    // cannot read, so a layout drift on a future bus driver is visible
+    // in the log instead of a silently dead feature.
+    let mut stream_unreadable_warned = false;
     loop {
         let known = serviced.lock().unwrap().clone();
         for p in pad::find_pads() {
@@ -1353,6 +1357,29 @@ fn daemon() -> i32 {
             let cfg_path = cfg_path.clone();
             let serviced = serviced.clone();
             std::thread::spawn(move || pad_reader(p, cfg, cfg_path, serviced));
+        }
+        // Streamed-game chords: the virtual Xbox 360 pad ViGEmBus
+        // creates while a Moonlight/Sunshine stream is up, re-armed on
+        // this same 2 s cadence as the Sony pads above. The marker in
+        // `serviced` gates a second spawn while the reader is alive;
+        // the reader removes it when its connection dies so the next
+        // tick picks up the next stream.
+        if cfg.chords.stream && !known.contains(&stream::STREAM_IDENTITY.to_string()) {
+            if let Some(sp) = stream::find_stream_pad() {
+                serviced
+                    .lock()
+                    .unwrap()
+                    .push(stream::STREAM_IDENTITY.to_string());
+                let cfg = cfg.clone();
+                let cfg_path = cfg_path.clone();
+                let serviced = serviced.clone();
+                std::thread::spawn(move || stream_reader(sp, cfg, cfg_path, serviced));
+            } else if !stream_unreadable_warned && stream::stream_pad_present() {
+                stream_unreadable_warned = true;
+                mdrv_ds::logln(
+                    "[daemon] a ViGEm virtual pad is present but none of its interfaces has the XUSB gamepad layout - streamed chords off (MDRV_PAD_DEBUG=1 lists the caps)",
+                );
+            }
         }
         std::thread::sleep(Duration::from_secs(2));
     }
@@ -1633,6 +1660,85 @@ fn pad_reader(
     mdrv_ds::pipe::unregister_chord_engine(&engine);
     mdrv_ds::pipe::unregister_pad_ctl(&p.identity);
     drop_pad(&p.identity, &routing, &serviced);
+}
+
+/// The streamed-game chords reader: opens the ViGEmBus virtual Xbox
+/// 360 pad found by `stream::find_stream_pad`, translates each XUSB
+/// report into a DualSense USB frame (`stream::xusb_to_dualsense`)
+/// and feeds the UNCHANGED chord engine, so the same [chords]
+/// bindings fire while a Moonlight/Sunshine stream runs. Chords
+/// only — no output reports ever reach the virtual pad and it never
+/// enters the PADS registry. The engine's swallow masks are
+/// meaningless here too (the game reads the ViGEm pad directly, not
+/// our copy), so fired actions run straight through `run_action`
+/// like a physical pad's. One reader per stream: a blocking read
+/// errors out when the host ends the stream and ViGEmBus destroys
+/// the pad; the engine is unregistered and the serviced marker
+/// released so the discovery loop re-arms on the next stream.
+fn stream_reader(
+    p: stream::StreamPad,
+    cfg: mdrv_ds::config::Settings,
+    cfg_path: std::path::PathBuf,
+    serviced: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    // Per-stream engine, registered so config reloads rebuild it in
+    // place (CHORD_ENGINES) like every pad reader's.
+    let engine = std::sync::Arc::new(std::sync::Mutex::new(chords::Engine::new(&cfg.chords)));
+    mdrv_ds::pipe::register_chord_engine(engine.clone());
+    mdrv_ds::logln(&format!(
+        "[daemon] stream pad connected (ViGEm virtual Xbox 360 pad, chords only; {}-byte HID input report)",
+        p.input_report_len
+    ));
+    let clean_exit = || {
+        mdrv_ds::pipe::unregister_chord_engine(&engine);
+        serviced
+            .lock()
+            .unwrap()
+            .retain(|s| s != stream::STREAM_IDENTITY);
+    };
+    let mut file = match std::fs::File::open(&p.path) {
+        Ok(f) => f,
+        Err(e) => {
+            mdrv_ds::logln(&format!("[daemon] stream pad open failed: {e}"));
+            clean_exit();
+            return;
+        }
+    };
+    // Read buffers follow the pad's caps, same rule as pad_reader:
+    // hidclass rejects a buffer smaller than InputReportByteLength.
+    let mut buf = vec![0u8; p.input_report_len.max(128) as usize];
+    // Caps were confirmed at discovery; per report the `00 14` header
+    // is located (offset 0 bare, 1 behind hidclass's report-id byte).
+    // One warning per device (this reader's lifetime is one device) so
+    // a layout mismatch is diagnosable without spam.
+    let mut warned_layout = false;
+    let mut ds = [0u8; 64];
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        let Some(frame) = stream::xusb_frame(&buf[..n]) else {
+            if !warned_layout {
+                warned_layout = true;
+                mdrv_ds::logln(&format!(
+                    "[daemon] stream pad report carries no XUSB `00 14` header ({n} bytes read) - reports skipped"
+                ));
+            }
+            continue;
+        };
+        stream::xusb_to_dualsense(frame, &mut ds);
+        let fired = engine.lock().unwrap().step(&ds, buttons::Shape::Usb);
+        for (btn, action, is_repeat) in fired {
+            if !is_repeat {
+                println!("[daemon] stream chord PS+{} fired", btn.name());
+            }
+            run_action(&action, &cfg_path);
+        }
+    }
+    mdrv_ds::logln("[daemon] stream pad disconnected (stream ended?)");
+    clean_exit();
 }
 
 /// Writes the resolved lightbar/player-LED style when it changed (or
