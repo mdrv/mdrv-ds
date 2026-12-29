@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use mdrv_ds_kit::sheets::{choice, closed, closer, confirm, frame, heading, help, value};
+use mdrv_ds_kit::sheets::{Choice, Closer, closed, confirm, frame, heading, help, value};
 use nsh_core::element::desktop::quit;
 use nsh_core::prelude::*;
 
@@ -143,10 +143,15 @@ fn menu(ui: &Ui) -> AnyElement {
     ];
     let mut list = Vec::new();
     for (text, help, run) in items {
-        let band = b.band();
-        list.push(choice(&ui.nav, &mut b, band, text, help, 40.0, run));
+        list.push(
+            Choice::new(text)
+                .help(help)
+                .height(40.0)
+                .run(run)
+                .mount(&ui.nav, &mut b),
+        );
     }
-    let close = closer(&ui.nav, &mut b);
+    let close = Closer::new().mount(&ui.nav, &mut b);
     ui.nav.set_sheet_bands(0, b.take(), 1);
     let mut col = frame().child(heading("Menu"));
     for row in list {
@@ -196,7 +201,6 @@ fn actions(ui: &Ui, page: usize, subject: &str) -> AnyElement {
     let mut b = Bands::new(page);
     let mut rows = Vec::new();
     for (text, spec) in entries.iter().skip(page * PER_PAGE).take(PER_PAGE) {
-        let band = b.band();
         let here = spec.as_deref() == Some(current.as_str());
         let run: Arc<dyn Fn()> = match spec {
             None => {
@@ -231,7 +235,13 @@ fn actions(ui: &Ui, page: usize, subject: &str) -> AnyElement {
             text.clone()
         };
         let help = format!("PS + {button}: {text}.");
-        rows.push(choice(&ui.nav, &mut b, band, shown, help, 34.0, run));
+        rows.push(
+            Choice::new(shown)
+                .help(help)
+                .height(34.0)
+                .run(run)
+                .mount(&ui.nav, &mut b),
+        );
     }
     ui.nav.set_sheet_bands(page, b.take(), pages);
     let mut col = frame().child(heading(format!("PS + {button}   {}/{}", page + 1, pages)));

@@ -1,5 +1,5 @@
 //! The chrome a panel is drawn with: the box (`frame`), its `heading`,
-//! the `choice` rows, the `closer`, and the help, question, value and
+//! the `Choice` rows, the `Closer`, and the help, question, value and
 //! closed panels. A panel traps the ring: its bands are the moment's
 //! until it closes (Circle), and the footer lists its keys. What a
 //! panel shows and what its rows run stay with the app: the chrome
@@ -33,36 +33,104 @@ pub fn heading(text: impl Into<SharedString>) -> impl IntoElement {
 }
 
 /// One choice of a panel: a row of `height` that Cross runs `run` on.
-pub fn choice(
-    nav: &Arc<Nav>,
-    b: &mut Bands,
-    band: usize,
-    text: impl Into<SharedString>,
-    help: impl Into<String>,
+///
+/// Build one with [`Choice::new`] and its setters, then [`Choice::mount`]
+/// puts its cell in a band and hands back the row.
+#[non_exhaustive]
+pub struct Choice {
+    text: SharedString,
+    help: String,
     height: f32,
     run: Arc<dyn Fn()>,
-) -> View {
-    let text: SharedString = text.into();
-    let ctx = Ctx::in_sheet(nav, b, band, CellSpec::pressable(help.into(), run));
-    ctx.shell(true, height)
-        .child(label(move || text.clone(), 13.0, false))
+    band: Option<usize>,
 }
 
-pub fn closer(nav: &Arc<Nav>, b: &mut Bands) -> View {
-    let band = b.band();
-    let run: Arc<dyn Fn()> = {
-        let nav = nav.clone();
-        Arc::new(move || nav.close())
-    };
-    let ctx = Ctx::in_sheet(
-        nav,
-        b,
-        band,
-        CellSpec::pressable("Closes the panel.".to_owned(), run),
-    );
-    ctx.shell(true, 40.0)
-        .justify_center()
-        .child(label("Close", 13.0, false))
+impl Choice {
+    /// A choice with `text` as its name, in a row of the usual height,
+    /// doing nothing until the setters say otherwise.
+    pub fn new(text: impl Into<SharedString>) -> Self {
+        Self {
+            text: text.into(),
+            help: String::new(),
+            height: 44.0,
+            run: Arc::new(|| {}),
+            band: None,
+        }
+    }
+
+    /// What the choice does, for the help panel.
+    pub fn help(mut self, help: impl Into<String>) -> Self {
+        self.help = help.into();
+        self
+    }
+
+    /// The row's height, in points (44 by default).
+    pub fn height(mut self, height: f32) -> Self {
+        self.height = height;
+        self
+    }
+
+    /// What the choice runs (Cross on the row, or a press on it).
+    pub fn run(mut self, run: Arc<dyn Fn()>) -> Self {
+        self.run = run;
+        self
+    }
+
+    /// Joins an existing band of `b` instead of starting one of its own
+    /// (the default): for the rows a panel shares.
+    pub fn band(mut self, band: usize) -> Self {
+        self.band = Some(band);
+        self
+    }
+
+    /// Adds the choice's cell to a band of `b` (a fresh one unless
+    /// [`Self::band`] named one) and hands back its row.
+    pub fn mount(self, nav: &Arc<Nav>, b: &mut Bands) -> View {
+        let Self {
+            text,
+            help,
+            height,
+            run,
+            band,
+        } = self;
+        let band = band.unwrap_or_else(|| b.band());
+        let ctx = Ctx::in_sheet(nav, b, band, CellSpec::pressable(help, run));
+        ctx.shell(true, height)
+            .child(label(move || text.clone(), 13.0, false))
+    }
+}
+
+/// The row that closes a panel: a centered `Close` at the end of it.
+///
+/// [`Closer::mount`] starts the row's own band and hands the row back.
+#[non_exhaustive]
+#[derive(Default)]
+pub struct Closer;
+
+impl Closer {
+    /// A `Close` row.
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Adds the closer's cell to a fresh band of `b` and hands back its
+    /// row.
+    pub fn mount(self, nav: &Arc<Nav>, b: &mut Bands) -> View {
+        let band = b.band();
+        let run: Arc<dyn Fn()> = {
+            let nav = nav.clone();
+            Arc::new(move || nav.close())
+        };
+        let ctx = Ctx::in_sheet(
+            nav,
+            b,
+            band,
+            CellSpec::pressable("Closes the panel.".to_owned(), run),
+        );
+        ctx.shell(true, 40.0)
+            .justify_center()
+            .child(label("Close", 13.0, false))
+    }
 }
 
 /// The help: what is focused and what the screen holds, then the keys
@@ -72,7 +140,7 @@ pub fn help(nav: &Arc<Nav>, page: usize) -> AnyElement {
         return closed(nav);
     };
     let mut b = Bands::new(page);
-    let close = closer(nav, &mut b);
+    let close = Closer::new().mount(nav, &mut b);
     nav.set_sheet_bands(page, b.take(), 2);
     let mut col = frame().child(heading(title.clone()));
     // Page 0: the control and the screen. Page 1: the keys.
@@ -230,7 +298,7 @@ pub fn value(
 /// The moment between a panel closing and the screen showing again.
 pub fn closed(nav: &Arc<Nav>) -> AnyElement {
     let mut b = Bands::new(0);
-    let close = closer(nav, &mut b);
+    let close = Closer::new().mount(nav, &mut b);
     nav.set_sheet_bands(0, b.take(), 1);
     frame()
         .child(heading("Nothing is open"))

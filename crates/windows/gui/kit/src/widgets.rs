@@ -361,292 +361,653 @@ fn step_zone(glyph: &'static str, press: impl Fn() + Clone + 'static) -> View {
 /// A row that steps a number: Left / Right one step, L2 / R2 five, Cross
 /// one up. The pill at its end steps under the pointer too (its minus
 /// and plus zones); a press on the row itself only moves the ring there.
-#[allow(clippy::too_many_arguments)]
-pub fn stepper(
-    nav: &Arc<Nav>,
-    bands: &mut Bands,
-    band: usize,
-    text: impl Into<SharedString>,
-    help: impl Into<String>,
-    shown: impl Fn() -> SharedString + Clone + 'static,
-    step: impl Fn(i32) + Clone + 'static,
-) -> View {
-    let title: SharedString = text.into();
-    let ctx = Ctx::new(nav, bands, band, CellSpec::adjust(help, step.clone()));
-    let focus = ctx.focus_press();
-    let minus = step_press(focus.clone(), step.clone(), -1);
-    let plus = step_press(focus.clone(), step, 1);
-    ctx.shell_with(true, 44.0, focus)
-        .child(name(move || title.clone()))
-        .child(
-            view()
-                .flex_none()
-                .flex_row()
-                .items_center()
-                .h(px(30.0))
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(card_border())
-                .overflow_hidden()
-                .child(step_zone("\u{2212}", minus))
-                .child(
-                    view()
-                        .flex_none()
-                        .w(px(84.0))
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .child(value(shown)),
-                )
-                .child(step_zone("+", plus)),
-        )
+///
+/// Build one with [`Stepper::new`] and its setters, then [`Stepper::mount`]
+/// puts its cell in a band and hands back the row.
+#[non_exhaustive]
+pub struct Stepper {
+    text: SharedString,
+    help: String,
+    shown: Arc<dyn Fn() -> SharedString>,
+    step: Arc<dyn Fn(i32)>,
+    band: Option<usize>,
+}
+
+impl Stepper {
+    /// A stepper with `text` as its name; the value shows nothing and a
+    /// step does nothing until the setters say otherwise.
+    pub fn new(text: impl Into<SharedString>) -> Self {
+        Self {
+            text: text.into(),
+            help: String::new(),
+            shown: Arc::new(|| SharedString::from("")),
+            step: Arc::new(|_| {}),
+            band: None,
+        }
+    }
+
+    /// What the stepper does, for the help panel.
+    pub fn help(mut self, help: impl Into<String>) -> Self {
+        self.help = help.into();
+        self
+    }
+
+    /// The value it shows beside its pill (a closure over the app's
+    /// state, so a step shows at once).
+    pub fn value(mut self, shown: impl Fn() -> SharedString + Clone + 'static) -> Self {
+        self.shown = Arc::new(shown);
+        self
+    }
+
+    /// What one step does: it takes `-1` from the minus zone (and Left),
+    /// `1` from the plus one (and Right; L2 / R2 five).
+    pub fn step(mut self, step: impl Fn(i32) + Clone + 'static) -> Self {
+        self.step = Arc::new(step);
+        self
+    }
+
+    /// Joins an existing band of `bands` instead of starting one of its
+    /// own (the default): for the controls a row shares.
+    pub fn band(mut self, band: usize) -> Self {
+        self.band = Some(band);
+        self
+    }
+
+    /// Adds the stepper's cell to a band of `bands` (a fresh one unless
+    /// [`Self::band`] named one) and hands back its row.
+    pub fn mount(self, nav: &Arc<Nav>, bands: &mut Bands) -> View {
+        let Self {
+            text,
+            help,
+            shown,
+            step,
+            band,
+        } = self;
+        let band = band.unwrap_or_else(|| bands.band());
+        let step_cell = {
+            let s = step.clone();
+            move |d: i32| s(d)
+        };
+        let ctx = Ctx::new(nav, bands, band, CellSpec::adjust(help, step_cell));
+        let focus = ctx.focus_press();
+        let minus = step_press(
+            focus.clone(),
+            {
+                let s = step.clone();
+                move |d: i32| s(d)
+            },
+            -1,
+        );
+        let plus = step_press(focus.clone(), move |d: i32| step(d), 1);
+        ctx.shell_with(true, 44.0, focus)
+            .child(name(move || text.clone()))
+            .child(
+                view()
+                    .flex_none()
+                    .flex_row()
+                    .items_center()
+                    .h(px(30.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(card_border())
+                    .overflow_hidden()
+                    .child(step_zone("\u{2212}", minus))
+                    .child(
+                        view()
+                            .flex_none()
+                            .w(px(84.0))
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .child(value(move || shown())),
+                    )
+                    .child(step_zone("+", plus)),
+            )
+    }
 }
 
 /// A row that switches something: Cross flips it, and the word says
 /// which way it is.
-pub fn toggle(
-    nav: &Arc<Nav>,
-    bands: &mut Bands,
-    band: usize,
-    text: impl Into<SharedString>,
-    help: impl Into<String>,
-    on: impl Fn() -> bool + Clone + 'static,
-    flip: impl Fn() + 'static,
-) -> View {
-    let title: SharedString = text.into();
-    let ctx = Ctx::new(nav, bands, band, CellSpec::action(help, flip));
-    let track = {
-        let on = on.clone();
-        move || {
-            if on() { theme().primary } else { theme().muted }
+///
+/// Build one with [`Toggle::new`] and its setters, then [`Toggle::mount`]
+/// puts its cell in a band and hands back the row.
+#[non_exhaustive]
+pub struct Toggle {
+    text: SharedString,
+    help: String,
+    at: Arc<dyn Fn() -> bool>,
+    flip: Arc<dyn Fn()>,
+    band: Option<usize>,
+}
+
+impl Toggle {
+    /// A toggle with `text` as its name; it reads as off and does
+    /// nothing until the setters say otherwise.
+    pub fn new(text: impl Into<SharedString>) -> Self {
+        Self {
+            text: text.into(),
+            help: String::new(),
+            at: Arc::new(|| false),
+            flip: Arc::new(|| {}),
+            band: None,
         }
-    };
-    let thumb_at = {
-        let on = on.clone();
-        move || {
-            if on() { px(20.0) } else { px(2.0) }
-        }
-    };
-    let thumb = {
-        let on = on.clone();
-        themed(move |t| {
-            if on() {
-                t.primary_foreground
-            } else {
-                t.foreground
+    }
+
+    /// What the toggle does, for the help panel.
+    pub fn help(mut self, help: impl Into<String>) -> Self {
+        self.help = help.into();
+        self
+    }
+
+    /// Whether it is on (a closure over the app's state, so a flip
+    /// shows at once).
+    pub fn at(mut self, at: impl Fn() -> bool + Clone + 'static) -> Self {
+        self.at = Arc::new(at);
+        self
+    }
+
+    /// What a flip does: Cross on the row, or a press on the track.
+    pub fn flip(mut self, flip: impl Fn() + 'static) -> Self {
+        self.flip = Arc::new(flip);
+        self
+    }
+
+    /// Joins an existing band of `bands` instead of starting one of its
+    /// own (the default): for the controls a row shares.
+    pub fn band(mut self, band: usize) -> Self {
+        self.band = Some(band);
+        self
+    }
+
+    /// Adds the toggle's cell to a band of `bands` (a fresh one unless
+    /// [`Self::band`] named one) and hands back its row.
+    pub fn mount(self, nav: &Arc<Nav>, bands: &mut Bands) -> View {
+        let Self {
+            text,
+            help,
+            at,
+            flip,
+            band,
+        } = self;
+        let band = band.unwrap_or_else(|| bands.band());
+        let ctx = Ctx::new(nav, bands, band, CellSpec::action(help, move || flip()));
+        let on = at;
+        let track = {
+            let on = on.clone();
+            move || {
+                if on() { theme().primary } else { theme().muted }
             }
-        })
-    };
-    ctx.shell(true, 44.0)
-        .child(name(move || title.clone()))
-        .child(
-            view()
-                .flex_none()
-                .relative()
-                .w(px(40.0))
-                .h(px(22.0))
-                .rounded(px(11.0))
-                .bg(track)
-                .transition_colors()
-                .child(
-                    view()
-                        .absolute()
-                        .w(px(18.0))
-                        .h(px(18.0))
-                        .top(px(2.0))
-                        .left(thumb_at)
-                        .rounded(px(9.0))
-                        .bg(thumb),
-                ),
-        )
-        .child(
-            view()
-                .flex_none()
-                .w(px(34.0))
-                .flex_row()
-                .items_center()
-                .child(label(
-                    move || {
-                        if on() {
-                            SharedString::from("On")
-                        } else {
-                            SharedString::from("Off")
-                        }
-                    },
-                    13.0,
-                    false,
-                )),
-        )
+        };
+        let thumb_at = {
+            let on = on.clone();
+            move || {
+                if on() { px(20.0) } else { px(2.0) }
+            }
+        };
+        let thumb = {
+            let on = on.clone();
+            themed(move |t| {
+                if on() {
+                    t.primary_foreground
+                } else {
+                    t.foreground
+                }
+            })
+        };
+        ctx.shell(true, 44.0)
+            .child(name(move || text.clone()))
+            .child(
+                view()
+                    .flex_none()
+                    .relative()
+                    .w(px(40.0))
+                    .h(px(22.0))
+                    .rounded(px(11.0))
+                    .bg(track)
+                    .transition_colors()
+                    .child(
+                        view()
+                            .absolute()
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .top(px(2.0))
+                            .left(thumb_at)
+                            .rounded(px(9.0))
+                            .bg(thumb),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_none()
+                    .w(px(34.0))
+                    .flex_row()
+                    .items_center()
+                    .child(label(
+                        move || {
+                            if on() {
+                                SharedString::from("On")
+                            } else {
+                                SharedString::from("Off")
+                            }
+                        },
+                        13.0,
+                        false,
+                    )),
+            )
+    }
 }
 
 /// A row that cycles through choices: Left / Right one way, Cross the
 /// other. `at` names the one shown.
-#[allow(clippy::too_many_arguments)]
-pub fn cycle(
-    nav: &Arc<Nav>,
-    bands: &mut Bands,
-    band: usize,
-    text: impl Into<SharedString>,
-    help: impl Into<String>,
+///
+/// Build one with [`Cycle::new`] and its setters, then [`Cycle::mount`]
+/// puts its cell in a band and hands back the row.
+#[non_exhaustive]
+pub struct Cycle {
+    text: SharedString,
+    help: String,
     choices: &'static [&'static str],
-    at: impl Fn() -> usize + Clone + 'static,
-    pick: impl Fn(usize) + Clone + 'static,
-) -> View {
-    let title: SharedString = text.into();
-    let step = {
-        let at = at.clone();
-        let pick = pick.clone();
-        move |d: i32| {
-            let n = choices.len() as i32;
-            let next = (at() as i32 + d).rem_euclid(n);
-            pick(next as usize);
+    at: Arc<dyn Fn() -> usize>,
+    pick: Arc<dyn Fn(usize)>,
+    band: Option<usize>,
+}
+
+impl Cycle {
+    /// A cycle with `text` as its name and no choices; the setters give
+    /// it the choices, where it stands and what a pick does.
+    pub fn new(text: impl Into<SharedString>) -> Self {
+        Self {
+            text: text.into(),
+            help: String::new(),
+            choices: &[],
+            at: Arc::new(|| 0),
+            pick: Arc::new(|_| {}),
+            band: None,
         }
-    };
-    let ctx = Ctx::new(nav, bands, band, CellSpec::adjust(help, step));
-    let shown = {
-        let at = at.clone();
-        move || SharedString::from(choices[at().min(choices.len() - 1)])
-    };
-    ctx.shell(true, 44.0)
-        .child(name(move || title.clone()))
-        .child(chevron(true))
-        .child(
-            view()
-                .flex_none()
-                .min_w(px(110.0))
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .child(value(shown)),
-        )
-        .child(chevron(false))
+    }
+
+    /// What the cycle does, for the help panel.
+    pub fn help(mut self, help: impl Into<String>) -> Self {
+        self.help = help.into();
+        self
+    }
+
+    /// What it cycles through.
+    pub fn choices(mut self, choices: &'static [&'static str]) -> Self {
+        self.choices = choices;
+        self
+    }
+
+    /// The choice it stands at (a closure over the app's state, so a
+    /// pick shows at once).
+    pub fn at(mut self, at: impl Fn() -> usize + Clone + 'static) -> Self {
+        self.at = Arc::new(at);
+        self
+    }
+
+    /// What picking does: it takes the index the cycle lands on.
+    pub fn pick(mut self, pick: impl Fn(usize) + Clone + 'static) -> Self {
+        self.pick = Arc::new(pick);
+        self
+    }
+
+    /// Joins an existing band of `bands` instead of starting one of its
+    /// own (the default): for the controls a row shares.
+    pub fn band(mut self, band: usize) -> Self {
+        self.band = Some(band);
+        self
+    }
+
+    /// Adds the cycle's cell to a band of `bands` (a fresh one unless
+    /// [`Self::band`] named one) and hands back its row.
+    pub fn mount(self, nav: &Arc<Nav>, bands: &mut Bands) -> View {
+        let Self {
+            text,
+            help,
+            choices,
+            at,
+            pick,
+            band,
+        } = self;
+        let band = band.unwrap_or_else(|| bands.band());
+        let step = {
+            let at = at.clone();
+            let pick = pick.clone();
+            move |d: i32| {
+                let n = choices.len() as i32;
+                if n > 0 {
+                    let next = (at() as i32 + d).rem_euclid(n);
+                    pick(next as usize);
+                }
+            }
+        };
+        let ctx = Ctx::new(nav, bands, band, CellSpec::adjust(help, step));
+        let shown = {
+            move || {
+                SharedString::from(
+                    choices
+                        .get(at().min(choices.len().saturating_sub(1)))
+                        .copied()
+                        .unwrap_or(""),
+                )
+            }
+        };
+        ctx.shell(true, 44.0)
+            .child(name(move || text.clone()))
+            .child(chevron(true))
+            .child(
+                view()
+                    .flex_none()
+                    .min_w(px(110.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .child(value(shown)),
+            )
+            .child(chevron(false))
+    }
 }
 
 /// A compact color choice in a row of swatches: Cross picks it. The
 /// border is the accent color when it is the selected one, and the usual
-/// focus ring when the ring rests on it.
-#[allow(clippy::too_many_arguments)]
-pub fn swatch(
-    nav: &Arc<Nav>,
-    bands: &mut Bands,
-    band: usize,
-    text: &'static str,
+/// focus ring when the ring rests on it. The swatches of one strip join
+/// one band ([`Self::band`]), so Left / Right walks them.
+///
+/// Build one with [`Swatch::new`] and its setters, then [`Swatch::mount`]
+/// puts its cell in a band and hands back the tile.
+#[non_exhaustive]
+pub struct Swatch {
+    text: SharedString,
     color: u32,
-    selected: impl Fn() -> bool + Clone + 'static,
-    help: impl Into<String>,
-    run: impl Fn() + 'static,
-) -> View {
-    let ctx = Ctx::new(nav, bands, band, CellSpec::action(help, run));
-    let look = ctx.look(true);
-    let look2 = look.clone();
-    let sel_border = selected.clone();
-    let enter = {
-        let nav = ctx.nav.clone();
-        let path = ctx.path;
-        move || nav.hover(path, false)
-    };
-    let leave = {
-        let nav = ctx.nav.clone();
-        let path = ctx.path;
-        move || nav.unhover(path)
-    };
-    view()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .flex_shrink(0.0)
-        .w(px(74.0))
-        .h(px(58.0))
-        .gap(px(4.0))
-        .rounded(px(8.0))
-        .border_1()
-        .bg(move || match look() {
-            Some(Look::Focus) => focus_bg(),
-            Some(Look::Hover) => hover_bg(),
-            _ => card_bg(),
-        })
-        .border_color(move || match look2() {
-            Some(Look::Focus) => theme().ring,
-            _ => {
-                if sel_border() {
-                    theme().primary
-                } else {
-                    card_border()
+    selected: Arc<dyn Fn() -> bool>,
+    help: String,
+    run: Arc<dyn Fn()>,
+    band: Option<usize>,
+}
+
+impl Swatch {
+    /// A swatch with `text` under it, in black; it reads as unselected
+    /// and does nothing until the setters say otherwise.
+    pub fn new(text: impl Into<SharedString>) -> Self {
+        Self {
+            text: text.into(),
+            color: 0x000000,
+            selected: Arc::new(|| false),
+            help: String::new(),
+            run: Arc::new(|| {}),
+            band: None,
+        }
+    }
+
+    /// The color it shows, as `0xRRGGBB`.
+    pub fn color(mut self, color: u32) -> Self {
+        self.color = color;
+        self
+    }
+
+    /// Whether it is the picked one of its strip (a closure over the
+    /// app's state).
+    pub fn selected(mut self, selected: impl Fn() -> bool + Clone + 'static) -> Self {
+        self.selected = Arc::new(selected);
+        self
+    }
+
+    /// What the swatch does, for the help panel.
+    pub fn help(mut self, help: impl Into<String>) -> Self {
+        self.help = help.into();
+        self
+    }
+
+    /// What a pick does: Cross on the swatch, or a press on it.
+    pub fn run(mut self, run: impl Fn() + 'static) -> Self {
+        self.run = Arc::new(run);
+        self
+    }
+
+    /// Joins the band an earlier [`Bands::band`] made: the strip the
+    /// swatches share, so Left / Right walks them. Without it a swatch
+    /// starts a band of its own.
+    pub fn band(mut self, band: usize) -> Self {
+        self.band = Some(band);
+        self
+    }
+
+    /// Adds the swatch's cell to a band of `bands` (a fresh one unless
+    /// [`Self::band`] named one) and hands back its tile.
+    pub fn mount(self, nav: &Arc<Nav>, bands: &mut Bands) -> View {
+        let Self {
+            text,
+            color,
+            selected,
+            help,
+            run,
+            band,
+        } = self;
+        let band = band.unwrap_or_else(|| bands.band());
+        let ctx = Ctx::new(nav, bands, band, CellSpec::action(help, move || run()));
+        let look = ctx.look(true);
+        let look2 = look.clone();
+        let sel_border = selected.clone();
+        let enter = {
+            let nav = ctx.nav.clone();
+            let path = ctx.path;
+            move || nav.hover(path, false)
+        };
+        let leave = {
+            let nav = ctx.nav.clone();
+            let path = ctx.path;
+            move || nav.unhover(path)
+        };
+        view()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .flex_shrink(0.0)
+            .w(px(74.0))
+            .h(px(58.0))
+            .gap(px(4.0))
+            .rounded(px(8.0))
+            .border_1()
+            .bg(move || match look() {
+                Some(Look::Focus) => focus_bg(),
+                Some(Look::Hover) => hover_bg(),
+                _ => card_bg(),
+            })
+            .border_color(move || match look2() {
+                Some(Look::Focus) => theme().ring,
+                _ => {
+                    if sel_border() {
+                        theme().primary
+                    } else {
+                        card_border()
+                    }
                 }
-            }
-        })
-        .transition_colors()
-        .cursor(Cursor::Pointer)
-        .on_mouse_enter(move |_: &MouseEvent| enter())
-        .on_mouse_leave(move |_: &MouseEvent| leave())
-        .on_press(ctx.press())
-        .focusable(false)
-        .child(
-            view()
-                .flex_none()
-                .w(px(26.0))
-                .h(px(26.0))
-                .rounded(px(13.0))
-                .border_1()
-                .border_color(themed(|t| t.border))
-                .bg(AdaptiveColor::rgb(color, color)),
-        )
-        .child(label(text, 11.0, false))
+            })
+            .transition_colors()
+            .cursor(Cursor::Pointer)
+            .on_mouse_enter(move |_: &MouseEvent| enter())
+            .on_mouse_leave(move |_: &MouseEvent| leave())
+            .on_press(ctx.press())
+            .focusable(false)
+            .child(
+                view()
+                    .flex_none()
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .rounded(px(13.0))
+                    .border_1()
+                    .border_color(themed(|t| t.border))
+                    .bg(AdaptiveColor::rgb(color, color)),
+            )
+            .child(label(move || text.clone(), 11.0, false))
+    }
 }
 
 /// A row that runs something: Cross, a press, or its chip is its verb.
 /// `sub` says what it does or how it stands (it may follow a signal).
-#[allow(clippy::too_many_arguments)]
-pub fn action(
-    nav: &Arc<Nav>,
-    bands: &mut Bands,
-    band: usize,
-    text: impl Into<SharedString>,
-    sub: impl Fn() -> SharedString + Clone + 'static,
-    help: impl Into<String>,
+///
+/// Build one with [`Action::new`] and its setters, then [`Action::mount`]
+/// puts its cell in a band and hands back the row.
+#[non_exhaustive]
+pub struct Action {
+    text: SharedString,
+    sub: Arc<dyn Fn() -> SharedString>,
+    help: String,
     verb: &'static str,
-    run: impl Fn() + 'static,
-) -> View {
-    let title: SharedString = text.into();
-    let ctx = Ctx::new(nav, bands, band, CellSpec::action(help, run));
-    ctx.shell(true, 44.0)
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex_col()
-                .justify_center()
-                .child(label(move || title.clone(), 14.0, false))
-                .child(label(sub, 12.0, true)),
-        )
-        .child(verb_chip(verb))
+    run: Arc<dyn Fn()>,
+    band: Option<usize>,
+}
+
+impl Action {
+    /// An action with `text` as its name; its subtitle says nothing, its
+    /// chip is empty and it does nothing until the setters say otherwise.
+    pub fn new(text: impl Into<SharedString>) -> Self {
+        Self {
+            text: text.into(),
+            sub: Arc::new(|| SharedString::from("")),
+            help: String::new(),
+            verb: "",
+            run: Arc::new(|| {}),
+            band: None,
+        }
+    }
+
+    /// What it says under its name (a closure over the app's state).
+    #[allow(clippy::should_implement_trait)]
+    pub fn sub(mut self, sub: impl Fn() -> SharedString + Clone + 'static) -> Self {
+        self.sub = Arc::new(sub);
+        self
+    }
+
+    /// What the action does, for the help panel.
+    pub fn help(mut self, help: impl Into<String>) -> Self {
+        self.help = help.into();
+        self
+    }
+
+    /// The chip's word at the end of the row.
+    pub fn verb(mut self, verb: &'static str) -> Self {
+        self.verb = verb;
+        self
+    }
+
+    /// What it runs (Cross on the row, or a press on it).
+    pub fn run(mut self, run: impl Fn() + 'static) -> Self {
+        self.run = Arc::new(run);
+        self
+    }
+
+    /// Joins an existing band of `bands` instead of starting one of its
+    /// own (the default): for the controls a row shares.
+    pub fn band(mut self, band: usize) -> Self {
+        self.band = Some(band);
+        self
+    }
+
+    /// Adds the action's cell to a band of `bands` (a fresh one unless
+    /// [`Self::band`] named one) and hands back its row.
+    pub fn mount(self, nav: &Arc<Nav>, bands: &mut Bands) -> View {
+        let Self {
+            text,
+            sub,
+            help,
+            verb,
+            run,
+            band,
+        } = self;
+        let band = band.unwrap_or_else(|| bands.band());
+        let ctx = Ctx::new(nav, bands, band, CellSpec::action(help, move || run()));
+        ctx.shell(true, 44.0)
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .justify_center()
+                    .child(label(move || text.clone(), 14.0, false))
+                    .child(label(move || sub(), 12.0, true)),
+            )
+            .child(verb_chip(verb))
+    }
 }
 
 /// A row that stands for something but cannot be used now: shown at
 /// 40 %, the ring may rest on it (its help says why), nothing presses it.
-#[allow(clippy::too_many_arguments)]
-pub fn unavailable(
-    nav: &Arc<Nav>,
-    bands: &mut Bands,
-    band: usize,
-    text: impl Into<SharedString>,
-    sub: impl Fn() -> SharedString + Clone + 'static,
-    help: impl Into<String>,
+///
+/// Build one with [`Unavailable::new`] and its setters, then
+/// [`Unavailable::mount`] puts its cell in a band and hands back the row.
+#[non_exhaustive]
+pub struct Unavailable {
+    text: SharedString,
+    sub: Arc<dyn Fn() -> SharedString>,
+    help: String,
     verb: &'static str,
-) -> View {
-    let title: SharedString = text.into();
-    let ctx = Ctx::new(nav, bands, band, CellSpec::plain(&help.into()));
-    ctx.shell(false, 44.0)
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex_col()
-                .justify_center()
-                .child(label(move || title.clone(), 14.0, false))
-                .child(label(sub, 12.0, true)),
-        )
-        .child(verb_chip(verb))
+    band: Option<usize>,
+}
+
+impl Unavailable {
+    /// An unavailable row with `text` as its name; its subtitle says
+    /// nothing and its chip is empty until the setters say otherwise.
+    pub fn new(text: impl Into<SharedString>) -> Self {
+        Self {
+            text: text.into(),
+            sub: Arc::new(|| SharedString::from("")),
+            help: String::new(),
+            verb: "",
+            band: None,
+        }
+    }
+
+    /// What it says under its name (a closure over the app's state).
+    #[allow(clippy::should_implement_trait)]
+    pub fn sub(mut self, sub: impl Fn() -> SharedString + Clone + 'static) -> Self {
+        self.sub = Arc::new(sub);
+        self
+    }
+
+    /// Why it cannot be used, for the help panel.
+    pub fn help(mut self, help: impl Into<String>) -> Self {
+        self.help = help.into();
+        self
+    }
+
+    /// The chip's word at the end of the row.
+    pub fn verb(mut self, verb: &'static str) -> Self {
+        self.verb = verb;
+        self
+    }
+
+    /// Joins an existing band of `bands` instead of starting one of its
+    /// own (the default): for the controls a row shares.
+    pub fn band(mut self, band: usize) -> Self {
+        self.band = Some(band);
+        self
+    }
+
+    /// Adds the row's cell to a band of `bands` (a fresh one unless
+    /// [`Self::band`] named one) and hands back the row.
+    pub fn mount(self, nav: &Arc<Nav>, bands: &mut Bands) -> View {
+        let Self {
+            text,
+            sub,
+            help,
+            verb,
+            band,
+        } = self;
+        let band = band.unwrap_or_else(|| bands.band());
+        let ctx = Ctx::new(nav, bands, band, CellSpec::plain(&help));
+        ctx.shell(false, 44.0)
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .justify_center()
+                    .child(label(move || text.clone(), 14.0, false))
+                    .child(label(move || sub(), 12.0, true)),
+            )
+            .child(verb_chip(verb))
+    }
 }
 
 /// The verb's chip at the end of an action row.
@@ -691,33 +1052,102 @@ pub fn press_bg() -> AdaptiveColor {
 
 /// A row that stands for something (a pad, a chord button): Cross opens
 /// it.
-#[allow(clippy::too_many_arguments)]
-pub fn item(
-    nav: &Arc<Nav>,
-    bands: &mut Bands,
-    band: usize,
-    text: impl IntoReactive<SharedString>,
-    sub: impl IntoReactive<SharedString>,
-    help: impl Into<String>,
+///
+/// Build one with [`Item::new`] and its setters, then [`Item::mount`]
+/// puts its cell in a band and hands back the row.
+#[non_exhaustive]
+pub struct Item {
+    text: SharedString,
+    sub: Arc<dyn Fn() -> SharedString>,
+    help: String,
     height: f32,
     trailing: Vec<AnyElement>,
-    open: impl Fn() + 'static,
-) -> View {
-    let ctx = Ctx::new(nav, bands, band, CellSpec::action(help, open));
-    let mut row = ctx.shell(true, height).child(
-        view()
-            .flex_1()
-            .min_w(px(0.0))
-            .flex_col()
-            .justify_center()
-            .gap(px(2.0))
-            .child(label(text, 14.0, false))
-            .child(label(sub, 12.0, true)),
-    );
-    for t in trailing {
-        row = row.child(t);
+    open: Arc<dyn Fn()>,
+    band: Option<usize>,
+}
+
+impl Item {
+    /// An item with `text` as its name; nothing under it, a row of the
+    /// usual height and nothing after it until the setters say otherwise.
+    pub fn new(text: impl Into<SharedString>) -> Self {
+        Self {
+            text: text.into(),
+            sub: Arc::new(|| SharedString::from("")),
+            help: String::new(),
+            height: 44.0,
+            trailing: Vec::new(),
+            open: Arc::new(|| {}),
+            band: None,
+        }
     }
-    row
+
+    /// What it says under its name (a closure over the app's state).
+    #[allow(clippy::should_implement_trait)]
+    pub fn sub(mut self, sub: impl Fn() -> SharedString + Clone + 'static) -> Self {
+        self.sub = Arc::new(sub);
+        self
+    }
+
+    /// What opening it is for, for the help panel.
+    pub fn help(mut self, help: impl Into<String>) -> Self {
+        self.help = help.into();
+        self
+    }
+
+    /// The row's height, in points (44 by default).
+    pub fn height(mut self, height: f32) -> Self {
+        self.height = height;
+        self
+    }
+
+    /// The elements after its text, at the row's end.
+    pub fn trailing(mut self, trailing: Vec<AnyElement>) -> Self {
+        self.trailing = trailing;
+        self
+    }
+
+    /// What opening it does (Cross on the row, or a press on it).
+    pub fn open(mut self, open: impl Fn() + 'static) -> Self {
+        self.open = Arc::new(open);
+        self
+    }
+
+    /// Joins an existing band of `bands` instead of starting one of its
+    /// own (the default): for the controls a row shares.
+    pub fn band(mut self, band: usize) -> Self {
+        self.band = Some(band);
+        self
+    }
+
+    /// Adds the item's cell to a band of `bands` (a fresh one unless
+    /// [`Self::band`] named one) and hands back its row.
+    pub fn mount(self, nav: &Arc<Nav>, bands: &mut Bands) -> View {
+        let Self {
+            text,
+            sub,
+            help,
+            height,
+            trailing,
+            open,
+            band,
+        } = self;
+        let band = band.unwrap_or_else(|| bands.band());
+        let ctx = Ctx::new(nav, bands, band, CellSpec::action(help, move || open()));
+        let mut row = ctx.shell(true, height).child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_col()
+                .justify_center()
+                .gap(px(2.0))
+                .child(label(move || text.clone(), 14.0, false))
+                .child(label(move || sub(), 12.0, true)),
+        );
+        for t in trailing {
+            row = row.child(t);
+        }
+        row
+    }
 }
 
 /// A status tile: read only, so the ring never stops on it. `state` is
