@@ -426,7 +426,10 @@ fn keyboard_card(kb: Rc<Keyboard>) -> View {
         .border_color(themed(|t| t.border))
         .focusable(false);
     card = card.child(grip());
-    for (band, row) in rows.iter().enumerate() {
+    for row in rows.iter() {
+        // Each row is a band of the keyboard's own ring, opened here
+        // (the keys add their cells to it).
+        let band = bands.band();
         let mut line = view().flex_none().h(px(KEY_H)).flex_row().gap(px(KEY_GAP));
         for key in row {
             line = line.child(key_cell(&kb, upper, &mut bands, band, key));
