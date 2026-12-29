@@ -1158,6 +1158,7 @@ fn apply_tray(
     connected: &Signal<bool>,
     cmds: &CmdQ,
     cell: &CellRef,
+    kb: &Rc<osk::Keyboard>,
 ) {
     log::warn!("tray: rebuilding the menu");
     let s = status.get();
@@ -1173,6 +1174,10 @@ fn apply_tray(
     let mode_cmds = cmds.clone();
     let restore_cmds = cmds.clone();
     let restore_cell = cell.clone();
+    // The keyboard is toggled here the way the chord and the pad's closers
+    // do it (one path: the daemon hears `osk-on` / `osk-off` too); the
+    // callbacks run on the engine's thread, like the signals they read.
+    let kb = kb.clone();
     let menu: Vec<MenuItem> = vec![
         MenuItem::new("Show dashboard").on_select({
             let win = win.clone();
@@ -1188,6 +1193,12 @@ fn apply_tray(
             }
         }),
         MenuItem::new("Open launcher").on_select(|| open_launcher()),
+        MenuItem::new("Keyboard")
+            .checked(kb.open.get())
+            .on_select(move || {
+                log::warn!("tray: action keyboard");
+                osk::set_open(&kb, !kb.open.get());
+            }),
         MenuItem::separator(),
         MenuItem::new("Haptics")
             .checked(s.haptics)
@@ -1325,7 +1336,14 @@ pub fn App() -> impl IntoElement {
         let ui = ui.clone();
         spawn(async move {
             prepare_window();
-            apply_tray(&ui.win, &ui.status, &ui.connected, &ui.cmds, &ui.cell);
+            apply_tray(
+                &ui.win,
+                &ui.status,
+                &ui.connected,
+                &ui.cmds,
+                &ui.cell,
+                &ui.kb,
+            );
         });
     }
 
@@ -1342,12 +1360,25 @@ pub fn App() -> impl IntoElement {
             let s = ui.status.get();
             let conn = ui.connected.get();
             let want = tray_label(conn, &s);
-            let sig = format!("{want}|{:?}|{}|{}", s.battery, s.haptics, s.touch_mode);
+            let sig = format!(
+                "{want}|{:?}|{}|{}|{}",
+                s.battery,
+                s.haptics,
+                s.touch_mode,
+                ui.kb.open.get()
+            );
             let mut last = tray_last.lock().unwrap();
             if *last != sig {
                 *last = sig;
                 drop(last);
-                apply_tray(&ui.win, &ui.status, &ui.connected, &ui.cmds, &ui.cell);
+                apply_tray(
+                    &ui.win,
+                    &ui.status,
+                    &ui.connected,
+                    &ui.cmds,
+                    &ui.cell,
+                    &ui.kb,
+                );
             }
         });
     }
