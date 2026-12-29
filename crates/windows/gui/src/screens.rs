@@ -14,8 +14,8 @@ use crate::nav::{CellSpec, Sheet, Tab};
 use crate::sheets;
 use crate::ui::Ui;
 use crate::widgets::{
-    Action, Bands, Ctx, Cycle, ERROR, Item, OK, Swatch, Toggle, Unavailable, WARN, banner, colored,
-    keycap, label, meter, themed, tile, title_button,
+    Action, Bands, Ctx, Cycle, ERROR, Item, OK, Swatch, Toggle, Unavailable, WARN, banner, chevron,
+    colored, keycap, label, meter, themed, tile, title_button,
 };
 use crate::{CHORD_BUTTONS, Cmd, PadSnapshot, Status, restart_daemon, toast_set_and_reload};
 use mdrv_ds_kit::number_input::NumberInput;
@@ -971,7 +971,7 @@ fn chords(ui: &Ui, page: usize) -> View {
             .map(|(_, a)| a.clone())
             .unwrap_or_default();
         let sub = if what.is_empty() {
-            SharedString::from("Nothing")
+            SharedString::from("Not bound · Select to add")
         } else {
             SharedString::from(pretty_action(&what))
         };
@@ -982,6 +982,7 @@ fn chords(ui: &Ui, page: usize) -> View {
                 .sub(move || sub.clone())
                 .help(help)
                 .height(40.0)
+                .trailing(vec![chevron(false).into_element()])
                 .open({
                     let ui = ui.clone();
                     move || sheets::pick_action(&ui, button)

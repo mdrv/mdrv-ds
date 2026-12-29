@@ -305,8 +305,10 @@ pub fn keycap(key: &'static str) -> View {
         )
 }
 
-/// A chevron beside a value: the cell's arrows are on it.
-fn chevron(left: bool) -> View {
+/// A chevron beside a value: the cell's arrows are on it. A lone right
+/// chevron marks a row whose press opens a picker (Cycle, the chord
+/// bindings).
+pub fn chevron(left: bool) -> View {
     view()
         .flex_none()
         .w(px(10.0))
