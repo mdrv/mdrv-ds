@@ -111,6 +111,21 @@ PlayStation / Asian (○ selects, ✕ goes back) when true, Xbox (✕ selects, �
 goes back) when false. The footer glyphs and help text follow it; the keyboard
 never swaps (Enter confirms, Esc goes back). Also a toggle on the System tab.
 
+## System tab: Start at logon
+
+The System tab's first page keeps its daemon rows together: under
+`Daemon` (restart) sits a `Start at logon` toggle. Selecting it queues
+`{"cmd":"autostart","value":"on"|"off"}` on the pipe; the daemon writes
+or removes the hidden per-user Task Scheduler logon tasks
+`mdrv-ds-daemon` and `mdrv-ds-gui` (per-user, no admin needed) and
+pushes a fresh status. While on, the row's second line says
+`daemon + app` — or `daemon only` when the GUI exe was missing beside
+the daemon's at registration time (deploy it beside, then toggle off
+and on). The reply lands in the line above the footer (`starts at
+sign-in` / `won't start at sign-in`; a failure shows the daemon's
+`msg`, like any other command). The CLI does the same job:
+`mdrv-ds autostart on|off|status`.
+
 ## Log tab
 
 The log is a ring of the last 200 daemon lines. `Pause` freezes the view

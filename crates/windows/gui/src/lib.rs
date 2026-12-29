@@ -122,6 +122,13 @@ pub struct Status {
     /// Runtime-ignored pad identities (soft-disconnected USB pads).
     #[serde(default)]
     pub ignored_pads: Vec<String>,
+    /// The daemon's logon task is registered (Task Scheduler).
+    #[serde(default)]
+    pub autostart: bool,
+    /// The GUI's logon task is registered too; false when the GUI exe
+    /// was missing beside the daemon when the task was written.
+    #[serde(default)]
+    pub autostart_gui: bool,
 }
 
 /// Mirror of the daemon's `pipe::PadSnapshot` (protocol v2): one live
@@ -188,6 +195,9 @@ struct Pushed {
     what: Option<String>,
     #[serde(default)]
     pad: Option<String>,
+    /// An `autostart` reply's new state.
+    #[serde(default)]
+    on: Option<bool>,
     /// A `nav` event's key, as the daemon codes it (`dashnav::NavKey`).
     #[serde(default)]
     k: Option<String>,
@@ -256,6 +266,9 @@ enum Cmd {
     Nav(bool),
     /// A screenshot, the way PS + Share takes one.
     Shot,
+    /// Register (`true`) or remove (`false`) the logon tasks: the
+    /// daemon's always, this app's when its exe is beside it.
+    Autostart(bool),
     /// Something done to one pad (`pad-<verb>`), with a value when it
     /// takes one.
     Pad {
@@ -670,6 +683,10 @@ fn cmd_line(cmd: &Cmd) -> String {
     match cmd {
         Cmd::Reload => format!("{{\"v\":{PROTO},\"cmd\":\"reload\"}}"),
         Cmd::Shot => format!("{{\"v\":{PROTO},\"cmd\":\"shot\"}}"),
+        Cmd::Autostart(on) => format!(
+            "{{\"v\":{PROTO},\"cmd\":\"autostart\",\"value\":\"{}\"}}",
+            if *on { "on" } else { "off" }
+        ),
         Cmd::Nav(true) => format!("{{\"v\":{PROTO},\"cmd\":\"nav-on\"}}"),
         Cmd::Nav(false) => format!("{{\"v\":{PROTO},\"cmd\":\"nav-off\"}}"),
         Cmd::Pad { verb, pad, value } => format!(
@@ -863,6 +880,17 @@ fn pipe_loop(cell: CellRef, cmds: CmdQ) {
                             _ => p.msg.unwrap_or_default(),
                         };
                         c.reload_msg = format!("error: {detail}");
+                    }
+                    // The logon tasks were written or removed; the fresh
+                    // status that follows carries the new flags.
+                    "autostart" => {
+                        if p.ok == Some(true) {
+                            c.reload_msg = if p.on == Some(true) {
+                                "starts at sign-in".to_owned()
+                            } else {
+                                "won't start at sign-in".to_owned()
+                            };
+                        }
                     }
                     ev if ev.starts_with("pad-") => {
                         if p.ok == Some(true) {
@@ -1552,6 +1580,36 @@ fn pads_survive_the_wire() {
     )
     .unwrap();
     assert!(old.pads.is_empty());
+}
+
+#[test]
+fn autostart_defaults_false_and_round_trips() {
+    // A daemon that does not know the knob yet (older build): the keys
+    // are absent, so the row stays off.
+    let old: Status = serde_json::from_str(
+        r#"{"pad":true,"jack":false,"bt_volume":0,"usb_volume":0,"forward":false,"haptics":false,"haptic_gain":1.0,"config_valid":true}"#,
+    )
+    .unwrap();
+    assert!(!old.autostart);
+    assert!(!old.autostart_gui);
+    let s: Status = serde_json::from_str(
+        r#"{"pad":false,"jack":false,"bt_volume":0,"usb_volume":0,"forward":false,"haptics":false,"haptic_gain":1.0,"config_valid":true,"autostart":true,"autostart_gui":false}"#,
+    )
+    .unwrap();
+    assert!(s.autostart);
+    assert!(!s.autostart_gui);
+}
+
+#[test]
+fn cmd_line_serializes_the_autostart_verb() {
+    assert_eq!(
+        cmd_line(&Cmd::Autostart(true)),
+        "{\"v\":2,\"cmd\":\"autostart\",\"value\":\"on\"}"
+    );
+    assert_eq!(
+        cmd_line(&Cmd::Autostart(false)),
+        "{\"v\":2,\"cmd\":\"autostart\",\"value\":\"off\"}"
+    );
 }
 
 #[test]

@@ -1195,6 +1195,42 @@ fn section_label(text: &'static str) -> View {
         .child(label(text, 11.0, true))
 }
 
+/// The On/Off pill of a toggle row whose state arrives over the wire.
+/// Unlike `tag` it reads its state live: a status change alone does not
+/// build the screen again, so a pill fixed at build time would freeze.
+fn state_tag(on: impl Fn() -> bool + Clone + 'static) -> View {
+    let tone = {
+        let on = on.clone();
+        move || {
+            if on() { OK } else { TAG_NEUTRAL }
+        }
+    };
+    view()
+        .flex_none()
+        .h(px(20.0))
+        .px(px(7.0))
+        .flex_row()
+        .items_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color({
+            let tone = tone.clone();
+            move || tone().opacity(0.5)
+        })
+        .bg(move || tone().opacity(0.14))
+        .child(label(
+            move || {
+                if on() {
+                    SharedString::from("On")
+                } else {
+                    SharedString::from("Off")
+                }
+            },
+            10.0,
+            false,
+        ))
+}
+
 fn pad_color_title(pad: &PadSnapshot) -> String {
     let raw = pad.color.trim();
     if raw.is_empty() {
@@ -1882,6 +1918,46 @@ fn main_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
                     };
                     crate::ui::post_note(&cell, msg);
                 });
+            }
+        },
+    ));
+    // Start at logon: the daemon's logon task, and this app's beside it.
+    // The toggle asks the daemon; its reply and the fresh status that
+    // follows update the row, so the pill and the second line read the
+    // status signal live (a status change alone rebuilds nothing).
+    let band = b.band();
+    let auto_on = {
+        let s = ui.status;
+        move || s.get().autostart
+    };
+    let auto_sub = {
+        let s = ui.status;
+        move || {
+            let s = s.get();
+            if !s.autostart {
+                SharedString::from("not registered")
+            } else if s.autostart_gui {
+                SharedString::from("daemon + app")
+            } else {
+                SharedString::from("daemon only")
+            }
+        }
+    };
+    col = col.child(item(
+        ui,
+        b,
+        band,
+        "Start at logon",
+        auto_sub,
+        "Register the daemon and this app at sign-in (Task Scheduler, no \
+         admin needed).",
+        44.0,
+        vec![state_tag(auto_on).into_element()],
+        {
+            let ui = ui.clone();
+            move || {
+                let on = ui.status.get().autostart;
+                ui.cmds.lock().unwrap().push_back(Cmd::Autostart(!on));
             }
         },
     ));
