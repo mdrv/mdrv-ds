@@ -39,6 +39,10 @@ pub enum NavKey {
     R3,
     L2,
     R2,
+    /// Right stick pushed up: the dashboard's scroll.
+    ScrollUp,
+    /// Right stick pushed down.
+    ScrollDown,
 }
 
 impl NavKey {
@@ -62,6 +66,8 @@ impl NavKey {
             NavKey::R3 => "rs",
             NavKey::L2 => "lt",
             NavKey::R2 => "rt",
+            NavKey::ScrollUp => "su",
+            NavKey::ScrollDown => "sd",
         }
     }
 
@@ -84,6 +90,8 @@ impl NavKey {
             "rs" => NavKey::R3,
             "lt" => NavKey::L2,
             "rt" => NavKey::R2,
+            "su" => NavKey::ScrollUp,
+            "sd" => NavKey::ScrollDown,
             _ => return None,
         })
     }
@@ -102,7 +110,16 @@ const STICK_THRESHOLD: f32 = 0.5;
 /// Trigger pull that counts as a press (the chord engine's default).
 const TRIGGER_AT: u8 = 0x40;
 
-const DIR_KEYS: [NavKey; 4] = [NavKey::Up, NavKey::Down, NavKey::Left, NavKey::Right];
+/// The six held directions, in [`dirs`] order: the first four navigate,
+/// the last two scroll the page.
+const DIR_KEYS: [NavKey; 6] = [
+    NavKey::Up,
+    NavKey::Down,
+    NavKey::Left,
+    NavKey::Right,
+    NavKey::ScrollUp,
+    NavKey::ScrollDown,
+];
 
 /// Edge-triggered buttons: (pad button, nav key).
 const BUTTONS: [(Btn, NavKey); 12] = [
@@ -121,9 +138,9 @@ const BUTTONS: [(Btn, NavKey); 12] = [
 ];
 
 /// Up, down, left, right from the D-pad (diagonals count as both of
-/// their cardinal directions) or the left stick.
-fn dirs(buf: &[u8], shape: Shape) -> [bool; 4] {
-    let mut d = [false; 4];
+/// their cardinal directions) or the left stick, then scroll up/down
+/// from the right stick.
+fn dirs(buf: &[u8], shape: Shape) -> [bool; 6] {
     // 8 is neutral (and a DS4's low nibble can hold larger junk).
     let (up, right, down, left) = match buttons::hat(buf, shape) {
         0 => (true, false, false, false),
@@ -136,15 +153,15 @@ fn dirs(buf: &[u8], shape: Shape) -> [bool; 4] {
         7 => (true, false, false, true),
         _ => (false, false, false, false),
     };
-    d = [up, down, left, right];
+    let mut d = [up, down, left, right, false, false];
     // Sticks: USB puts LX/LY at 1 (DualSense and DS4 alike), the DualSense
-    // over BT at 2, the DS4 over BT at 3.
+    // over BT at 2, the DS4 over BT at 3; RX/RY follow right behind.
     let stick_off = match shape {
         Shape::Usb | Shape::Ds4Usb => 1,
         Shape::Bt => 2,
         Shape::Ds4Bt => 3,
     };
-    if let Some(s) = buf.get(stick_off..stick_off + 2) {
+    if let Some(s) = buf.get(stick_off..stick_off + 4) {
         // Report bytes center at 128; a larger LY pulls down.
         let dx = (f32::from(s[0]) - 128.0) / 127.0;
         let dy = (f32::from(s[1]) - 128.0) / 127.0;
@@ -152,6 +169,10 @@ fn dirs(buf: &[u8], shape: Shape) -> [bool; 4] {
         d[1] |= dy >= STICK_THRESHOLD;
         d[2] |= -dx >= STICK_THRESHOLD;
         d[3] |= dx >= STICK_THRESHOLD;
+        // The right stick scrolls, exactly like the left one walks.
+        let ry = (f32::from(s[3]) - 128.0) / 127.0;
+        d[4] |= -ry >= STICK_THRESHOLD;
+        d[5] |= ry >= STICK_THRESHOLD;
     }
     d
 }
@@ -167,17 +188,17 @@ fn pressed(buf: &[u8], shape: Shape, b: Btn) -> bool {
 /// One pad's dashboard-nav state machine (edge and repeat tracking).
 #[derive(Debug)]
 pub struct DashNav {
-    held_dir: [bool; 4],
+    held_dir: [bool; DIR_KEYS.len()],
     held: [bool; BUTTONS.len()],
-    next: [Option<Instant>; 4],
+    next: [Option<Instant>; DIR_KEYS.len()],
 }
 
 impl Default for DashNav {
     fn default() -> Self {
         Self {
-            held_dir: [false; 4],
+            held_dir: [false; DIR_KEYS.len()],
             held: [false; BUTTONS.len()],
-            next: [None; 4],
+            next: [None; DIR_KEYS.len()],
         }
     }
 }
@@ -196,7 +217,7 @@ impl DashNav {
         for (i, (b, _)) in BUTTONS.iter().enumerate() {
             self.held[i] = pressed(buf, shape, *b);
         }
-        self.next = [None; 4];
+        self.next = [None; DIR_KEYS.len()];
     }
 
     /// Advance one report; returns the nav events it produced. Empty
@@ -209,17 +230,17 @@ impl DashNav {
         }
         let now = Instant::now();
         let d = dirs(buf, shape);
-        for i in 0..4 {
+        for (i, key) in DIR_KEYS.iter().enumerate() {
             let was = self.held_dir[i];
             self.held_dir[i] = d[i];
             if d[i] && !was {
                 self.next[i] = Some(now + REPEAT_DELAY);
-                out.push(DIR_KEYS[i]);
+                out.push(*key);
             } else if d[i] && was {
                 if let Some(deadline) = self.next[i] {
                     if now >= deadline {
                         self.next[i] = Some(now + REPEAT_PERIOD);
-                        out.push(DIR_KEYS[i]);
+                        out.push(*key);
                     }
                 }
             } else {
@@ -280,10 +301,35 @@ mod tests {
             NavKey::R3,
             NavKey::L2,
             NavKey::R2,
+            NavKey::ScrollUp,
+            NavKey::ScrollDown,
         ] {
             assert_eq!(NavKey::parse(k.code()), Some(k));
         }
         assert_eq!(NavKey::parse("nope"), None);
+    }
+
+    #[test]
+    fn the_right_stick_scrolls_and_repeats() {
+        let mut n = DashNav::default();
+        let mut buf = usb();
+        buf[4] = 0xFF; // RY full down
+        assert_eq!(n.step(&buf, Shape::Usb), vec![NavKey::ScrollDown]);
+        // Held: quiet until the repeat deadline, then repeating.
+        assert!(n.step(&buf, Shape::Usb).is_empty());
+        std::thread::sleep(Duration::from_millis(360));
+        assert_eq!(n.step(&buf, Shape::Usb), vec![NavKey::ScrollDown]);
+        // PS held silences scrolling like everything else.
+        buf[10] = 0x01; // PS
+        assert!(n.step(&buf, Shape::Usb).is_empty());
+        // Released it re-arms; the other way is its own edge.
+        buf[10] = 0x00;
+        buf[4] = 0x80;
+        assert!(n.step(&buf, Shape::Usb).is_empty());
+        buf[4] = 0x00; // RY full up
+        assert_eq!(n.step(&buf, Shape::Usb), vec![NavKey::ScrollUp]);
+        // A centered right stick scrolls nowhere.
+        assert!(n.step(&buf, Shape::Usb).is_empty());
     }
 
     #[test]
