@@ -204,6 +204,12 @@ pub fn key(kb: &Keyboard, k: NavKey) {
     // The rest goes to the ring: it moves, and Cross runs the key
     // under it (Done hides; the run delivers through `press_key`).
     // L3 brings the ring home to the first key.
+    //
+    // First the ring is kept on a cell that exists: a page turn
+    // changes how many a band has, and the grid was built again since
+    // the last key (the clamp is what `sync` is for, and from here it
+    // writes outside a run, not inside the build).
+    kb.nav.sync();
     kb.nav.handle(k);
 }
 
@@ -437,9 +443,6 @@ fn keyboard_card(kb: Rc<Keyboard>) -> View {
         card = card.child(line);
     }
     kb.nav.set_screen_bands(0, bands.take(), 1);
-    // The ring stays on a cell that exists (a page turn changes how
-    // many a band has; the clamp is what `sync` is for).
-    kb.nav.sync();
     card
 }
 
