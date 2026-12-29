@@ -7,8 +7,10 @@
 //! keys of the moment. The kit crate (`mdrv-ds-kit`) holds the
 //! navigation (the focus the dashboard keeps; the engine's own focus
 //! stays out of it) and the styled widgets; `screens.rs` the screens,
-//! `sheets.rs` the panels over them, and `ui.rs` what they share and
-//! the bridge from the pad.
+//! `sheets.rs` the panels over them, `legend.rs` the chord legend's
+//! card, `osk.rs` the on-screen keyboard (its window, its own focus
+//! ring, and the sink that types into whatever window the desktop has
+//! in focus), and `ui.rs` what they share and the bridge from the pad.
 //!
 //! A std::thread owns the blocking pipe I/O (`\\.\pipe\mdrv-ds`, JSON
 //! lines v2) and writes into a `Cell`; a 16 ms tick carries the cell
@@ -39,6 +41,7 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use toml_edit::DocumentMut;
@@ -47,6 +50,7 @@ pub mod background;
 pub mod launcher;
 mod legend;
 pub mod notice;
+pub mod osk;
 mod screens;
 mod sheets;
 pub mod toast;
@@ -233,6 +237,12 @@ struct Cell {
     nav: VecDeque<String>,
     /// Bumped by every `toggle` event (the `mdrv:dashboard` chord).
     toggle: u64,
+    /// Bumped by every `keyboard` event (the `mdrv:keyboard` chord).
+    osk: u64,
+    /// Whether the keyboard window is up now (the engine's thread
+    /// keeps it fresh through `osk::set_open`): a late connect sends
+    /// `osk-on` for it, like `nav-on` for the focus.
+    kb_open: bool,
     /// Whether the dashboard window has the focus now: the pad drives it
     /// only then (`nav-on` / `nav-off`).
     nav_wanted: bool,
@@ -265,6 +275,10 @@ enum Cmd {
     /// The dashboard took (`true`) or lost the focus: P1's buttons drive
     /// it only while it has them.
     Nav(bool),
+    /// The keyboard opened (`true`) or closed: the daemon forwards the
+    /// pad's keys while the dashboard is in front — or while the
+    /// keyboard is up, which owns them then.
+    Osk(bool),
     /// A screenshot, the way PS + Share takes one.
     Shot,
     /// Register (`true`) or remove (`false`) the logon tasks: the
@@ -690,6 +704,8 @@ fn cmd_line(cmd: &Cmd) -> String {
         ),
         Cmd::Nav(true) => format!("{{\"v\":{PROTO},\"cmd\":\"nav-on\"}}"),
         Cmd::Nav(false) => format!("{{\"v\":{PROTO},\"cmd\":\"nav-off\"}}"),
+        Cmd::Osk(true) => format!("{{\"v\":{PROTO},\"cmd\":\"osk-on\"}}"),
+        Cmd::Osk(false) => format!("{{\"v\":{PROTO},\"cmd\":\"osk-off\"}}"),
         Cmd::Pad { verb, pad, value } => format!(
             "{{\"v\":{PROTO},\"cmd\":\"pad-{verb}\",\"pad\":{},\"value\":{}}}",
             serde_json::to_string(&pad).unwrap_or_default(),
@@ -717,15 +733,21 @@ fn pipe_loop(cell: CellRef, cmds: CmdQ) {
         // ("Config invalid", 0% volumes) until something changes. And
         // say where the focus is: the daemon's flag starts clear, so a
         // daemon that restarted would not know the pad is the dashboard's.
+        // The keyboard's state rides along: a GUI started with
+        // `--keyboard` is keyboard-only, and the daemon would not
+        // forward its keys without the flag.
         if let Ok(mut w0) = file.try_clone() {
             let nav = if cell.lock().unwrap().nav_wanted {
                 "nav-on"
             } else {
                 "nav-off"
             };
-            let line = format!(
+            let mut line = format!(
                 "{{\"v\":{PROTO},\"cmd\":\"get-status\"}}\n{{\"v\":{PROTO},\"cmd\":\"{nav}\"}}"
             );
+            if cell.lock().unwrap().kb_open {
+                line.push_str(&format!("\n{{\"v\":{PROTO},\"cmd\":\"osk-on\"}}"));
+            }
             let _ = writeln!(w0, "{line}").and_then(|_| w0.flush());
         }
         // One thread does all of the pipe's I/O, and a write never
@@ -942,6 +964,10 @@ fn pipe_loop(cell: CellRef, cmds: CmdQ) {
                     }
                     // The `mdrv:dashboard` chord: show the window, or hide it.
                     "toggle" => c.toggle += 1,
+                    // The `mdrv:keyboard` chord: the keyboard window goes
+                    // up, or down (the tick turns the counter into
+                    // `osk::set_open`).
+                    "keyboard" => c.osk += 1,
                     // The `mdrv:legend` chord: the card goes up (its
                     // window is topmost and never takes the focus). The
                     // bounds keep the queue short (a tick always drains
@@ -1229,6 +1255,15 @@ const WIN_MIN_H: f32 = 460.0;
 
 #[component]
 pub fn App() -> impl IntoElement {
+    // `--keyboard` shows only the keyboard: the dashboard starts
+    // hidden (the `mdrv:dashboard` chord or the tray brings it back)
+    // and the keyboard window starts open.
+    let keyboard_start = std::env::args().any(|a| a == "--keyboard");
+    // The shared pipe state, so the keyboard can reach the daemon from
+    // its own keys (`osk::set_open`): both the `Ui`'s fields and the
+    // keyboard's.
+    let cell: CellRef = Arc::new(Mutex::new(Cell::default()));
+    let cmds: CmdQ = Arc::new(Mutex::new(VecDeque::new()));
     let ui = Ui {
         nav: Arc::new(nav::Nav::new()),
         status: signal(Status::default()),
@@ -1249,8 +1284,8 @@ pub fn App() -> impl IntoElement {
         pad_cmds: signal(false),
         disarm_pad: signal(String::new()),
         disarm_at: Arc::new(Mutex::new(None)),
-        cmds: Arc::new(Mutex::new(VecDeque::new())),
-        cell: Arc::new(Mutex::new(Cell::default())),
+        cmds: cmds.clone(),
+        cell: cell.clone(),
         // The dashboard window's ref, filled when its content first
         // builds; the tray's Open and the show-or-hide chord use it.
         win: Arc::new(OnceLock::new()),
@@ -1263,6 +1298,10 @@ pub fn App() -> impl IntoElement {
         legend_open: signal(false),
         legend_seen: std::cell::Cell::new(0u64),
         legend_at: std::cell::Cell::new(None),
+        // The on-screen keyboard (see `osk.rs`), starting open under
+        // `--keyboard`; its `set_open` posts `osk-on` / `osk-off`
+        // through the same queue and cell as the screens.
+        kb: Rc::new(osk::Keyboard::new(keyboard_start, cell, cmds)),
         value_input: element_ref(),
         // The page's scroller and the app's copy of where it stands
         // (see `screens::scroll_page` and `Ui::key`): the wheel and
@@ -1319,10 +1358,11 @@ pub fn App() -> impl IntoElement {
     {
         let ui = ui.clone();
         let seen = std::cell::Cell::new(0u64);
+        let kb_seen = std::cell::Cell::new(0u64);
         let focus_for = std::cell::Cell::new(0u32);
         let nav_on = std::cell::Cell::new(false);
         set_interval(Duration::from_millis(16), move || {
-            ui::tick(&ui, &seen, &focus_for, &nav_on)
+            ui::tick(&ui, &seen, &kb_seen, &focus_for, &nav_on)
         });
     }
 
@@ -1375,7 +1415,9 @@ pub fn App() -> impl IntoElement {
             width: Points(WIN_W),
             height: Points(WIN_H),
         })
-        .open(true)
+        // Hidden at the start under `--keyboard` (the keyboard shows
+        // alone); the `mdrv:dashboard` chord or the tray brings it back.
+        .open(!keyboard_start)
         .attributes(attrs)
         .content({
             let ui = ui.clone();
@@ -1393,12 +1435,16 @@ pub fn App() -> impl IntoElement {
             }
         });
 
-    // Both windows in the app's root: the dashboard, and beside it the
-    // chord legend's, which opens while `legend_open` holds. Each
-    // window's content works on its own window (`current_window` inside
-    // a window's content is that window); the dashboard's slot above is
-    // the dashboard only, so the tray and the chords keep driving it.
-    view().child(dashboard).child(legend::legend_window(&ui))
+    // The app's windows: the dashboard, the chord legend's beside it,
+    // and the on-screen keyboard's (`osk.rs`), which opens while
+    // `kb.open` holds. Each window's content works on its own window
+    // (`current_window` inside a window's content is that window); the
+    // dashboard's slot above is the dashboard only, so the tray and
+    // the chords keep driving it.
+    view()
+        .child(dashboard)
+        .child(legend::legend_window(&ui))
+        .child(osk::window(&ui))
 }
 
 // ------------------------------------------------------------- tests
@@ -1601,6 +1647,12 @@ fn cmd_line_serializes_the_autostart_verb() {
         cmd_line(&Cmd::Autostart(false)),
         "{\"v\":2,\"cmd\":\"autostart\",\"value\":\"off\"}"
     );
+}
+
+#[test]
+fn cmd_line_serializes_the_keyboard_flag() {
+    assert_eq!(cmd_line(&Cmd::Osk(true)), "{\"v\":2,\"cmd\":\"osk-on\"}");
+    assert_eq!(cmd_line(&Cmd::Osk(false)), "{\"v\":2,\"cmd\":\"osk-off\"}");
 }
 
 #[test]

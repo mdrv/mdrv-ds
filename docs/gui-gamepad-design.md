@@ -899,4 +899,28 @@ M1+M2 alone are a shippable gamepad-usable dashboard (Now covers the mid-game
 | Color = 8-swatch palette + hue/tone sheet | free RGB number rows; hex via keyboard; single hue strip | no free text is the hard rule; the PS5 player palette is the familiar vocabulary; 24 × 15° hue + 3 fixed tones covers custom without a color-science UI |
 | Rename = preset picker (Player 1–4) + keyboard fallback | on-screen alphabet grid; hex-like free text | an alphabet grid is 30+ presses per word; presets cover the real case; keyboard entry remains for the rare case |
 | Disconnect/Forget confirm names the pad; default focus Cancel; "stays in Remembered" copy | immediate action; un-recoverable remove | destructive-but-reversible — the sheet says precisely what happens; naming the pad prevents wrong-pad accidents |
+
+---
+
+## 9. The on-screen keyboard (the typing escape hatch)
+
+The redesign's "no free text" rule covers the dashboard's own config editing
+(picker over keyboard, §4/§8). Typing into **other windows** — a game's chat, a
+launcher's search — is a different job, and the pad needs an on-screen keyboard
+for it (console games ship one for the same reason). It is deliberately *not*
+wired into dashboard sheets: config stays preset/number driven; the value
+sheet's "type with keyboard" keeps meaning the physical keyboard.
+
+Decisions:
+
+| Decision | Alternatives considered | Why rejected |
+|---|---|---|
+| A separate topmost popup window (`osk`), never focused, typing via `SendInput` into whatever has focus | an in-dashboard panel; a Win32-owned window in the daemon | an in-dashboard panel types into the wrong window (the dashboard is not the target) and freezes the dashboard's ring behind it; a daemon window drags Win32 ownership into a headless process. The GUI already has the popup machinery (the legend window) and the runtime thread |
+| Its own kit `Nav` ring over the key grid (grip + 5 rows of 11 units) | reusing the dashboard's nav (bands off-screen); free pointer-only input | the dashboard's ring must stay frozen behind the keyboard; a second `Nav` is what the kit's band model is for and costs no new state shape |
+| Circle/R2/Options = close; Triangle = space; L1 = page; L2 = case latch; R1 = backspace with hold-repeat | Circle = confirm; no case latch; no repeat | on a keyboard, closing is the safe universal "back"; case latch and repeat are the two affordances touch keyboards proved necessary; repeat mirrors the launcher's hold-repeat convention |
+| Right stick drags the **window** (24 pt, +12 per repeat within 200 ms, cap 72, clamped to the display under the window center) | stick walks the ring; fixed position; free drag | the ring already has the D-pad; a fixed keyboard can sit under a taskbar or on the wrong monitor; unconstrained drag loses the window off-screen — the clamp is the honest bound |
+| First placement bottom-center, 24 pt above the work area's bottom | center of screen; remember last position | console idiom (under the game's hands, thumb-reachable); remembering across sessions is daemon property, not window property |
+| Characters via `KEYEVENTF_UNICODE` (surrogate pairs), controls via virtual keys, behind an injectable `Sink` trait | keybd_event per layout key; clipboard paste | Unicode covers every layout without scan-code tables; virtual keys are the only way to send controls (Backspace/Enter/arrows); the trait keeps the state machine testable without injecting into a real desktop |
+| Toggle by chord (`mdrv:keyboard` → `{"event":"keyboard"}`), GUI answers `osk-on`/`osk-off`, `nav-on` covers dashboard-focus **or** keyboard-open, `--keyboard` starts keyboard-only (dashboard hidden) | pointer-only entry (tray item); GUI-local toggle state | the tray is pointer-first (§6) and the chord is the pad's way in; the daemon must know when to stop driving the cursor and where to forward the stick, so the state has to cross the pipe; `--keyboard` gives a game-adjacent always-available keyboard one launcher click away |
+| Window re-reads its layout state on every show (faces bump on page/case changes) | cache content across shows | the window's content closure runs on open anyway; rebuilding from signals keeps a page turned while hidden honest on the next open |
 | Pad disconnecting while viewed: detail stays, actions disable | auto-jump back to the list | auto-navigation steals agency mid-press; disabled rows + a warn banner report the change without moving focus |

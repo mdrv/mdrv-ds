@@ -263,6 +263,57 @@ also closes on a pointer press, and the GUI keeps a 500 ms safety timer
 that closes it 1.5 s past the hold in case the daemon dies mid-legend. A
 `legend` while the card is up swaps the rows and restarts the hold.
 
+## On-screen keyboard
+
+The `mdrv:keyboard` chord (aliases `mdrv:osk` / `osk:toggle`) toggles a
+pad-driven keyboard window (`osk.rs`, window id `osk`): with a game's
+chat or a launcher's search box in focus, the keyboard types into that
+window — never into the dashboard. The daemon pushes
+`{"event":"keyboard"}`; the GUI toggles its window and answers
+`{"cmd":"osk-on"}` / `"osk-off"` (queued like any other command, and
+replayed on connect next to `nav-on`, so a daemon that starts while the
+keyboard is up learns the state). With no GUI running the daemon starts
+one with `--keyboard`: the dashboard begins hidden (the toggle chord or
+the tray brings it back) and the keyboard begins open.
+
+The window is a legend-sibling: a `WindowKind::Popup` of 614 × 282 in
+the app's root, always topmost (`WindowLevel::Floating` =
+`HWND_TOPMOST` — `ScreenSaver` needs a capabilities grant a standalone
+Rust app cannot make, and Floating is already topmost on Windows), no
+taskbar button, and it never activates or takes the focus, so the game
+keeps its keyboard while this one is up. Its contents re-read on every
+show, so a page turn while it was down is picked up on the next open.
+
+The keyboard carries its own ring: a kit `Nav` of its own (six bands —
+the drag grip plus the five key rows; every row of the layout is eleven
+keys wide, spacers fill short rows), so the dashboard's ring stays
+frozen behind it. While the window is open every pad key routes to it
+first (`Ui::key`): D-pad walks the ring, Cross (or a pointer click)
+presses the key under it, L1 turns the page, L2 latches uppercase, R1
+is backspace (hold repeats after 450 ms every 60 ms), Triangle types a
+space, and R2, Circle and Options close — Circle's shortcut is closing,
+the safer default than confirm on a keyboard. A key that only changes
+state (page, shift) bumps a `faces` signal so the keycaps redraw. The
+grid never scrolls: five rows is the whole keyboard, both pages fit.
+
+The right stick never touches the ring — it drags the window itself
+(the daemon stops driving the cursor while the keyboard is up, and
+forwards the stick as `su`/`sd`/`sl`/`sr`). A nudge moves 24 pt, a
+repeat within 200 ms of the last one adds 12 pt (cap 72), and the move
+clamps to the work area of the display under the window's center (the
+primary's when it hangs between two). The first open places it
+bottom-center of the primary display's work area, 24 pt above the
+bottom — under the game's hands, like a console's keyboard — and after
+that it stays wherever the stick dragged it.
+
+What a key types goes through a `Sink` trait (injectable for tests;
+the default is `SendInputSink`): characters as `KEYEVENTF_UNICODE`
+strokes (surrogate pairs sent as two units), controls as their virtual
+keys (Backspace, Tab, Enter, Esc, arrows, Home/End/Delete). The layout
+itself (pages, case, shortcuts) and its state machine live in
+`mdrv-ds-kit`'s `osk` module, usable without the window, like the rest
+of the kit.
+
 ## Game launcher
 
 The fullscreen grid launcher (`mdrv-ds-launcher.exe`, same workspace) reads

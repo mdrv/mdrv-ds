@@ -143,12 +143,14 @@ pub enum NavKey {
     R3,
     L2,
     R2,
-    /// The right stick pushed up / down (the daemon's `su` / `sd`): the
-    /// page scrolls under it. The app answers these before it calls
-    /// [`Model::handle`] (scrolling moves no ring), so here they change
-    /// nothing.
+    /// The right stick pushed (the daemon's `su` / `sd` / `sl` / `sr`):
+    /// the page scrolls under it, or a window the app drives moves. The
+    /// app answers these before it calls [`Model::handle`] (scrolling
+    /// moves no ring), so here they change nothing.
     ScrollUp,
     ScrollDown,
+    ScrollLeft,
+    ScrollRight,
 }
 
 impl NavKey {
@@ -173,6 +175,8 @@ impl NavKey {
             "rt" => NavKey::R2,
             "su" => NavKey::ScrollUp,
             "sd" => NavKey::ScrollDown,
+            "sl" => NavKey::ScrollLeft,
+            "sr" => NavKey::ScrollRight,
             _ => return None,
         })
     }
@@ -538,7 +542,9 @@ impl Model {
             // The stick scrolls the page: the app intercepts these keys
             // before `handle` (see [`NavKey::ScrollUp`]), so here they
             // only take the answer every no-op takes.
-            NavKey::ScrollUp | NavKey::ScrollDown => return (Handled::No, None),
+            NavKey::ScrollUp | NavKey::ScrollDown | NavKey::ScrollLeft | NavKey::ScrollRight => {
+                return (Handled::No, None);
+            }
             NavKey::Options if sheet.is_none() => return (Handled::Menu, None),
             NavKey::Options if sheet == Some(Sheet::Menu) => {
                 self.close();
@@ -982,7 +988,7 @@ mod tests {
     fn every_pad_key_has_a_code() {
         for code in [
             "u", "d", "l", "r", "a", "b", "y", "x", "start", "view", "lb", "rb", "ls", "rs", "lt",
-            "rt", "su", "sd",
+            "rt", "su", "sd", "sl", "sr",
         ] {
             assert!(NavKey::parse(code).is_some(), "{code}");
         }
@@ -1000,10 +1006,16 @@ mod tests {
     fn scroll_keys_parse_and_move_nothing() {
         assert_eq!(NavKey::parse("su"), Some(NavKey::ScrollUp));
         assert_eq!(NavKey::parse("sd"), Some(NavKey::ScrollDown));
+        assert_eq!(NavKey::parse("sl"), Some(NavKey::ScrollLeft));
+        assert_eq!(NavKey::parse("sr"), Some(NavKey::ScrollRight));
         let mut m = screen();
         assert_eq!(key(&mut m, NavKey::ScrollUp), Handled::No);
         assert_eq!(place(&m), (0, 0, 0), "the stick moves no ring");
         assert_eq!(key(&mut m, NavKey::ScrollDown), Handled::No);
+        assert_eq!(place(&m), (0, 0, 0));
+        assert_eq!(key(&mut m, NavKey::ScrollLeft), Handled::No);
+        assert_eq!(place(&m), (0, 0, 0));
+        assert_eq!(key(&mut m, NavKey::ScrollRight), Handled::No);
         assert_eq!(place(&m), (0, 0, 0));
     }
 

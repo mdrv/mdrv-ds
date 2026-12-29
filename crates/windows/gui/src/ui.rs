@@ -8,6 +8,7 @@
 //! the tick carries it from there.
 
 use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -238,6 +239,10 @@ pub(crate) struct Ui {
     pub legend_open: Signal<bool>,
     pub legend_seen: Cell<u64>,
     pub legend_at: Cell<Option<Instant>>,
+    /// The on-screen keyboard (see `osk.rs`): its window's open signal,
+    /// its core, and its own focus ring, behind an `Rc` — the model and
+    /// the sink are not copied with the `Ui`.
+    pub kb: Rc<crate::osk::Keyboard>,
     /// The text field of the panel that takes typing.
     pub value_input: ElementRef,
     /// The page's scroller (`screens::scroll_page` builds around
@@ -371,6 +376,14 @@ impl Ui {
     /// A key of the pad: it moves the ring, and what that asks for beyond
     /// the navigation is done here.
     pub fn key(&self, k: NavKey) {
+        // The keyboard owns every key while its window is up: the
+        // dashboard does not scroll and its ring does not move behind
+        // it (the stick drags the keyboard's window there, the ring
+        // walks its keys).
+        if self.kb.open.get() {
+            crate::osk::key(&self.kb, k);
+            return;
+        }
         // The right stick scrolls the page and nothing else: no ring
         // move, no hide, no menu (the daemon posts `su` / `sd`). It
         // steps from where the wheel left the scroller (`on_scroll`
@@ -544,19 +557,29 @@ pub fn bind_keys(ui: &Ui) {
 }
 
 /// Carries what the pipe thread posted onto the screens and the
-/// navigation: the pad's keys, the request to show or hide, a line from
-/// a thread, the status, the log. The focus is watched too: the daemon
-/// is told when the window takes or loses it (`nav_on` is what it was
-/// last told). `seen` is the last show-or-hide request handled;
-/// `focus_for` counts the ticks a freshly opened text field is still
-/// asked for the keyboard focus (its panel is built a frame later).
-/// Runs on the engine's thread, about 60 times a second.
-pub fn tick(ui: &Ui, seen: &Cell<u64>, focus_for: &Cell<u32>, nav_on: &Cell<bool>) {
-    let (keys, toggle, note, reloaded, status, log, connected) = {
+/// navigation: the pad's keys, the request to show or hide, the
+/// keyboard's open-or-close, a line from a thread, the status, the
+/// log. The focus is watched too: the daemon is told when the window
+/// takes or loses it — or the keyboard opens or closes, which keeps
+/// the keys coming while the dashboard is not the one in front
+/// (`nav_on` is what it was last told). `seen` is the last
+/// show-or-hide request handled and `kb_seen` the last keyboard
+/// toggle; `focus_for` counts the ticks a freshly opened text field is
+/// still asked for the keyboard focus (its panel is built a frame
+/// later). Runs on the engine's thread, about 60 times a second.
+pub fn tick(
+    ui: &Ui,
+    seen: &Cell<u64>,
+    kb_seen: &Cell<u64>,
+    focus_for: &Cell<u32>,
+    nav_on: &Cell<bool>,
+) {
+    let (keys, toggle, osk, note, reloaded, status, log, connected) = {
         let mut c = ui.cell.lock().unwrap();
         (
             std::mem::take(&mut c.nav),
             c.toggle,
+            c.osk,
             std::mem::take(&mut c.cfg_msg),
             std::mem::take(&mut c.reload_msg),
             c.status.clone(),
@@ -567,6 +590,12 @@ pub fn tick(ui: &Ui, seen: &Cell<u64>, focus_for: &Cell<u32>, nav_on: &Cell<bool
     if toggle != seen.get() {
         seen.set(toggle);
         ui.toggle_visibility();
+    }
+    // The `mdrv:keyboard` chord: the keyboard window goes up, or down
+    // (`set_open` tells the daemon and resets the core on the way).
+    if osk != kb_seen.get() {
+        kb_seen.set(osk);
+        crate::osk::set_open(&ui.kb, !ui.kb.open.get());
     }
     // The chord legend's shows and closes, in order (a `legend` while
     // the card is up swaps its rows and restarts its hold).
@@ -619,11 +648,15 @@ pub fn tick(ui: &Ui, seen: &Cell<u64>, focus_for: &Cell<u32>, nav_on: &Cell<bool
     if log != ui.logtail.get() {
         ui.logtail.set(log);
     }
-    let focus = ui.has_focus();
-    if focus != nav_on.get() {
-        nav_on.set(focus);
-        ui.cell.lock().unwrap().nav_wanted = focus;
-        ui.cmds.lock().unwrap().push_back(Cmd::Nav(focus));
+    // The daemon forwards the pad's keys while the dashboard has the
+    // focus — or while the keyboard is up, which owns them then (the
+    // union is what `nav-on` covers). Nothing applies when neither is
+    // live, whatever an older daemon still sends.
+    let live = ui.has_focus() || ui.kb.open.get();
+    if live != nav_on.get() {
+        nav_on.set(live);
+        ui.cell.lock().unwrap().nav_wanted = live;
+        ui.cmds.lock().unwrap().push_back(Cmd::Nav(live));
     }
     // A Disconnect chip armed for a second press reverts after 5 s.
     if !ui.disarm_pad.get().is_empty() {
@@ -637,9 +670,11 @@ pub fn tick(ui: &Ui, seen: &Cell<u64>, focus_for: &Cell<u32>, nav_on: &Cell<bool
         }
     }
     let circle_confirm = ui.knobs.get().circle_confirm;
-    for code in keys {
-        if let Some(k) = NavKey::parse(&code) {
-            ui.key(pad_key(k, circle_confirm));
+    if live {
+        for code in keys {
+            if let Some(k) = NavKey::parse(&code) {
+                ui.key(pad_key(k, circle_confirm));
+            }
         }
     }
     ui.nav.sync();
