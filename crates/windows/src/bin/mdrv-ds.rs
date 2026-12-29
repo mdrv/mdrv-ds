@@ -1262,12 +1262,14 @@ fn daemon() -> i32 {
             let serviced = serviced.clone();
             std::thread::spawn(move || pad_reader(p, cfg, cfg_path, serviced));
         }
-        // Streamed-game chords: the virtual Xbox 360 pad ViGEmBus
-        // creates while a Moonlight/Sunshine stream is up, re-armed on
-        // this same 2 s cadence as the Sony pads above. The marker in
-        // `serviced` gates a second spawn while the reader is alive;
-        // the reader removes it when its connection dies so the next
-        // tick picks up the next stream.
+        // Streamed-game chords: the virtual pad ViGEmBus creates while
+        // a Moonlight/Sunshine stream is up — an Xbox 360 pad, or the
+        // DualShock 4 Sunshine emulates when the PS4 client reports a
+        // PlayStation controller — re-armed on this same 2 s cadence as
+        // the Sony pads above. The marker in `serviced` gates a second
+        // spawn while the reader is alive; the reader removes it when
+        // its connection dies so the next tick picks up the next
+        // stream.
         if cfg.chords.stream && !known.contains(&stream::STREAM_IDENTITY.to_string()) {
             if let Some(sp) = stream::find_stream_pad() {
                 serviced
@@ -1281,7 +1283,7 @@ fn daemon() -> i32 {
             } else if !stream_unreadable_warned && stream::stream_pad_present() {
                 stream_unreadable_warned = true;
                 mdrv_ds::logln(
-                    "[daemon] a ViGEm virtual pad is present but none of its interfaces has the XUSB gamepad layout - streamed chords off (MDRV_PAD_DEBUG=1 lists the caps)",
+                    "[daemon] a ViGEm virtual pad is present but none of its interfaces has a readable XUSB or DualShock 4 gamepad layout - streamed chords off (MDRV_PAD_DEBUG=1 lists the caps)",
                 );
             }
         }
@@ -1574,19 +1576,20 @@ fn pad_reader(
     drop_pad(&p.identity, &routing, &serviced);
 }
 
-/// The streamed-game chords reader: opens the ViGEmBus virtual Xbox
-/// 360 pad found by `stream::find_stream_pad`, translates each XUSB
-/// report into a DualSense USB frame (`stream::xusb_to_dualsense`)
-/// and feeds the UNCHANGED chord engine, so the same [chords]
-/// bindings fire while a Moonlight/Sunshine stream runs. Chords
-/// only — no output reports ever reach the virtual pad and it never
-/// enters the PADS registry. The engine's swallow masks are
-/// meaningless here too (the game reads the ViGEm pad directly, not
-/// our copy), so fired actions run straight through `run_action`
-/// like a physical pad's. One reader per stream: a blocking read
-/// errors out when the host ends the stream and ViGEmBus destroys
-/// the pad; the engine is unregistered and the serviced marker
-/// released so the discovery loop re-arms on the next stream.
+/// The streamed-game chords reader: opens the ViGEmBus virtual pad
+/// found by `stream::find_stream_pad` (Xbox 360, or the DualShock 4
+/// Sunshine emulates for PlayStation clients), translates each report
+/// into a DualSense USB frame (`stream::xusb_to_dualsense` /
+/// `stream::ds4_to_dualsense`) and feeds the UNCHANGED chord engine,
+/// so the same [chords] bindings fire while a Moonlight/Sunshine
+/// stream runs. Chords only — no output reports ever reach the virtual
+/// pad and it never enters the PADS registry. The engine's swallow
+/// masks are meaningless here too (the game reads the ViGEm pad
+/// directly, not our copy), so fired actions run straight through
+/// `run_action` like a physical pad's. One reader per stream: a
+/// blocking read errors out when the host ends the stream and ViGEmBus
+/// destroys the pad; the engine is unregistered and the serviced
+/// marker released so the discovery loop re-arms on the next stream.
 fn stream_reader(
     p: stream::StreamPad,
     cfg: mdrv_ds::config::Settings,
@@ -1597,8 +1600,12 @@ fn stream_reader(
     // place (CHORD_ENGINES) like every pad reader's.
     let engine = std::sync::Arc::new(std::sync::Mutex::new(chords::Engine::new(&cfg.chords)));
     mdrv_ds::pipe::register_chord_engine(engine.clone());
+    let flavor_name = match p.flavor {
+        stream::StreamFlavor::Xusb => "ViGEm virtual Xbox 360 pad",
+        stream::StreamFlavor::Ds4 => "ViGEm virtual DualShock 4 pad",
+    };
     mdrv_ds::logln(&format!(
-        "[daemon] stream pad connected (ViGEm virtual Xbox 360 pad, chords only; {}-byte HID input report)",
+        "[daemon] stream pad connected ({flavor_name}, chords only; {}-byte HID input report)",
         p.input_report_len
     ));
     let clean_exit = || {
@@ -1619,10 +1626,11 @@ fn stream_reader(
     // Read buffers follow the pad's caps, same rule as pad_reader:
     // hidclass rejects a buffer smaller than InputReportByteLength.
     let mut buf = vec![0u8; p.input_report_len.max(128) as usize];
-    // Caps were confirmed at discovery; per report the `00 14` header
-    // is located (offset 0 bare, 1 behind hidclass's report-id byte).
-    // One warning per device (this reader's lifetime is one device) so
-    // a layout mismatch is diagnosable without spam.
+    // Caps were confirmed at discovery; per report the frame is
+    // located (XUSB `00 14` header or DS4 `01` report id, offset 0
+    // bare, 1 behind hidclass's report-id byte). One warning per
+    // device (this reader's lifetime is one device) so a layout
+    // mismatch is diagnosable without spam.
     let mut warned_layout = false;
     let mut ds = [0u8; 64];
     loop {
@@ -1631,16 +1639,28 @@ fn stream_reader(
             Ok(n) => n,
             Err(_) => break,
         };
-        let Some(frame) = stream::xusb_frame(&buf[..n]) else {
+        let flavor = p.flavor;
+        let frame = match flavor {
+            stream::StreamFlavor::Xusb => stream::xusb_frame(&buf[..n]),
+            stream::StreamFlavor::Ds4 => stream::ds4_frame(&buf[..n]),
+        };
+        let Some(frame) = frame else {
             if !warned_layout {
                 warned_layout = true;
+                let what = match flavor {
+                    stream::StreamFlavor::Xusb => "XUSB `00 14` header",
+                    stream::StreamFlavor::Ds4 => "DS4 `01` report id",
+                };
                 mdrv_ds::logln(&format!(
-                    "[daemon] stream pad report carries no XUSB `00 14` header ({n} bytes read) - reports skipped"
+                    "[daemon] stream pad report carries no {what} ({n} bytes read) - reports skipped"
                 ));
             }
             continue;
         };
-        stream::xusb_to_dualsense(frame, &mut ds);
+        match flavor {
+            stream::StreamFlavor::Xusb => stream::xusb_to_dualsense(frame, &mut ds),
+            stream::StreamFlavor::Ds4 => stream::ds4_to_dualsense(frame, &mut ds),
+        }
         let (fired, held_bits) = {
             let mut e = engine.lock().unwrap();
             let fired = e.step(&ds, buttons::Shape::Usb);

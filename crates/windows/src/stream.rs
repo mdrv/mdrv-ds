@@ -1,9 +1,12 @@
-//! Chords-only reader for the VIRTUAL Xbox 360 pad that ViGEmBus
-//! creates while a Moonlight/Sunshine stream is active. The stream's
-//! guide flag arrives as the virtual pad's Guide button, face/shoulder
-//! presses as X360 buttons; this module matches that pad and
-//! translates its 14-byte XUSB input report into a 64-byte DualSense
-//! USB report, so the UNCHANGED chord engine ([crate::chords::Engine])
+//! Chords-only reader for the VIRTUAL pads ViGEmBus creates while a
+//! Moonlight/Sunshine stream is active. Two shapes exist: the virtual
+//! Xbox 360 pad, and the virtual DualShock 4 pad — the PS4 Moonlight
+//! client announces a PlayStation controller, so Sunshine emulates a
+//! DS4 (`vid_054c&pid_05c4`) instead of the X360 pad. Either way the
+//! stream's guide flag arrives as the virtual pad's Guide/PS button,
+//! face/shoulder presses as its native bytes; this module matches the
+//! pad and translates its input report into a 64-byte DualSense USB
+//! report, so the UNCHANGED chord engine ([crate::chords::Engine])
 //! fires the daemon's usual PS-led chords during streamed games.
 //!
 //! Strictly chords-only: no output reports ever reach the virtual pad
@@ -40,19 +43,50 @@ const XUSB_FRAME_LEN: usize = 14;
 /// arrives, so all four are read the same way.
 const XUSB_INPUT_REPORT_LENS: [u16; 4] = [14, 15, 20, 21];
 
+/// Which virtual-pad flavor one interface speaks. Only the report
+/// translation differs; everything downstream is the same DualSense
+/// frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamFlavor {
+    /// ViGEmBus virtual Xbox 360 pad (`vid_045e&pid_028e&ig_NN`).
+    Xusb,
+    /// ViGEmBus virtual DualShock 4 pad (`vid_054c&pid_05c4`), the
+    /// shape Sunshine picks when the client reports a PlayStation
+    /// controller.
+    Ds4,
+}
+
 /// One ViGEmBus virtual gamepad interface worth reading.
 #[derive(Debug, Clone)]
 pub struct StreamPad {
     pub path: String,
     pub input_report_len: u16,
+    pub flavor: StreamFlavor,
 }
 
 /// ViGEmBus virtual-gamepad match on an ALREADY-lowercased device
-/// path: the bus names its instances `ig_NN`, and a physical wired
-/// Xbox 360 pad shares vid/pid but not that marker — so the instance
-/// segment keeps the match virtual-only.
+/// path. Two flavors, each with a virtual-only marker so a physical
+/// pad sharing the ids never matches:
+///
+/// - XUSB: the bus names its instances `ig_NN`, and a physical wired
+///   Xbox 360 pad shares vid/pid but not that marker.
+/// - DS4: the virtual DualShock 4 enumerates as a SINGLE non-composite
+///   devnode (`pid_05c4` with no MI segment); a physical DualShock 4
+///   v1 shares vid/pid but is composite (`&mi_00`).
 pub fn stream_lower_matches(l: &str) -> bool {
-    l.contains("vid_045e&pid_028e&ig_")
+    flavor_from_path(l).is_some()
+}
+
+/// Which flavor an already-lowercased device path speaks, or `None`
+/// when it is not a virtual stream pad.
+pub fn flavor_from_path(l: &str) -> Option<StreamFlavor> {
+    if l.contains("vid_045e&pid_028e&ig_") {
+        return Some(StreamFlavor::Xusb);
+    }
+    if l.contains("vid_054c&pid_05c4") && !l.contains("&mi_") {
+        return Some(StreamFlavor::Ds4);
+    }
+    None
 }
 
 /// Case-insensitive convenience wrapper (like
@@ -128,23 +162,39 @@ pub fn stream_pad_present() -> bool {
     !stream_interfaces().is_empty()
 }
 
+/// Smallest DS4 input collection accepted: the 64-byte ViGEm report,
+/// and a padded collection can only be longer.
+const DS4_INPUT_REPORT_LEN: u16 = 64;
+
 /// The first present ViGEmBus virtual gamepad interface whose caps say
-/// Generic-Desktop / Game Pad with one of the accepted XUSB input
-/// report lengths. None while no stream is up — the pad only exists
-/// while the host keeps the stream alive. One stream at a time: the
-/// daemon runs one chords reader, so the first match wins.
+/// Generic-Desktop / Game Pad and whose flavor's input length fits
+/// (XUSB: one of the accepted 14/15/20/21 collections; DS4: the
+/// 64-byte report or longer). None while no stream is up — the pad
+/// only exists while the host keeps the stream alive. One stream at a
+/// time: the daemon runs one chords reader, so the first match wins.
 pub fn find_stream_pad() -> Option<StreamPad> {
-    stream_interfaces()
-        .into_iter()
-        .find(|(_, caps)| {
-            caps.usage_page == crate::pad::USAGE_PAGE_GENERIC_DESKTOP
-                && caps.usage == crate::pad::USAGE_GAMEPAD
-                && XUSB_INPUT_REPORT_LENS.contains(&caps.input_report_byte_length)
-        })
-        .map(|(path, caps)| StreamPad {
-            path,
-            input_report_len: caps.input_report_byte_length,
-        })
+    for (path, caps) in stream_interfaces() {
+        let Some(flavor) = flavor_from_path(&path.to_ascii_lowercase()) else {
+            continue;
+        };
+        if caps.usage_page != crate::pad::USAGE_PAGE_GENERIC_DESKTOP
+            || caps.usage != crate::pad::USAGE_GAMEPAD
+        {
+            continue;
+        }
+        let len_ok = match flavor {
+            StreamFlavor::Xusb => XUSB_INPUT_REPORT_LENS.contains(&caps.input_report_byte_length),
+            StreamFlavor::Ds4 => caps.input_report_byte_length >= DS4_INPUT_REPORT_LEN,
+        };
+        if len_ok {
+            return Some(StreamPad {
+                path,
+                input_report_len: caps.input_report_byte_length,
+                flavor,
+            });
+        }
+    }
+    None
 }
 
 /// The XUSB gamepad bytes inside one HID input report: the `00 14`
@@ -265,6 +315,66 @@ fn hat_from_dpad(d: u8) -> u8 {
     }
 }
 
+/// The DS4 virtual-pad report, as observed live: 64 bytes with the
+/// `01` report id first. Only the first 12 bytes matter here:
+///
+/// ```text
+/// [1..5] LX LY RX RY (0x80 centered)
+/// [5]    hat nibble (8 = neutral) | square 0x10 | cross 0x20
+///        | circle 0x40 | triangle 0x80
+/// [6]    L1 0x01 | R1 0x02 | L2 0x04 | R2 0x08 | share 0x10
+///        | options 0x20 | L3 0x40 | R3 0x80
+/// [7]    PS 0x01 | touchpad click 0x02
+/// [8..]  L2 / R2 analog, then gyro and touch — not read here
+/// ```
+const DS4_FRAME_LEN: usize = 12;
+
+/// Locate the DS4 report inside one HID input report: the `01` report
+/// id sits at offset 0 (hidclass always includes the id in HID-class
+/// reads; offset 1 stays accepted for symmetry with [xusb_frame]).
+/// `None` when neither spot carries it or the report is too short —
+/// dropped by the reader, logged once per device.
+pub fn ds4_frame(report: &[u8]) -> Option<&[u8]> {
+    for offset in [0usize, 1] {
+        let Some(head) = report.get(offset..offset + DS4_FRAME_LEN) else {
+            continue;
+        };
+        if head[0] == 0x01 {
+            return Some(head);
+        }
+    }
+    None
+}
+
+/// Translate one DS4 report (as [ds4_frame] returns it) into `out` as
+/// a DualSense USB report. The button bytes land almost 1:1 — the two
+/// layouts put the same buttons on the same bits:
+///
+/// ```text
+/// DS4                -> DualSense USB  (engine Btn)
+/// [5] face+hat       -> [8]   square 0x10, cross 0x20, circle 0x40,
+///                             triangle 0x80, hat nibble unchanged
+/// [6] shoulders/misc -> [9]   L1 0x01, R1 0x02, share 0x10 (Create),
+///                             options 0x20, L3 0x40, R3 0x80
+/// [7] PS    0x01     -> [10]  0x01  Ps   <- the stream's guide flag
+/// [7] touch 0x02     -> [10]  0x02  Touchpad
+/// [1..5] sticks      -> [1..5]        (fidelity only)
+/// ```
+///
+/// The DS4 digital L2/R2 bits in `[6]` are masked out, and the analog
+/// triggers in `[8]`/`[9]` are not copied: same policy as the XUSB
+/// flavor — a streamed game holds triggers constantly (throttle, aim)
+/// and must not arrive as held DualSense L2/R2, firing bound L2/R2
+/// chords the moment the player presses Guide.
+pub fn ds4_to_dualsense(report: &[u8], out: &mut [u8; 64]) {
+    debug_assert!(report.len() >= DS4_FRAME_LEN);
+    *out = idle_usb_report();
+    out[1..5].copy_from_slice(&report[1..5]);
+    out[8] = report[5];
+    out[9] = report[6] & !0x0C;
+    out[10] = report[7] & 0x03;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,6 +422,23 @@ mod tests {
         // a real gamepad, not a stream.
         assert!(!stream_path_matches(
             r"\\?\hid#vid_045e&pid_028e#6&1a3f2b4c&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+        ));
+        // Sunshine's virtual DualShock 4 (path observed live): a single
+        // non-composite devnode with no MI segment.
+        assert!(stream_path_matches(
+            r"\\?\hid#vid_054c&pid_05c4&rev_0100#2&130c1e12&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+        ));
+        // A physical DualShock 4 v1 shares vid/pid but is composite.
+        assert!(!stream_path_matches(
+            r"\\?\hid#vid_054c&pid_05c4&mi_00#6&1a3f2b4c&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+        ));
+        // DualShock 4 v2 (pid_09cc) and DualSense (pid_0ce6) are Sony
+        // pads, never stream pads.
+        assert!(!stream_path_matches(
+            r"\\?\hid#vid_054c&pid_09cc&mi_00#6&1a3f2b4c&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+        ));
+        assert!(!stream_path_matches(
+            r"\\?\hid#vid_054c&pid_0ce6&mi_03#8&1abcb8b5&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
         ));
         // Lowercased matching is the primitive the finder uses.
         assert!(stream_lower_matches(
@@ -519,5 +646,166 @@ mod tests {
             xusb_frame(&prefix_only).is_none(),
             "13 bytes after the header"
         );
+    }
+
+    #[test]
+    fn flavors_split_xusb_from_ds4_paths() {
+        let x = r"\\?\hid#vid_045e&pid_028e&ig_00#8&2eb0d4e7&0&0000#{g}".to_ascii_lowercase();
+        let d = r"\\?\hid#vid_054c&pid_05c4&rev_0100#2&130c1e12&0&0000#{g}".to_ascii_lowercase();
+        assert_eq!(flavor_from_path(&x), Some(StreamFlavor::Xusb));
+        assert_eq!(flavor_from_path(&d), Some(StreamFlavor::Ds4));
+        // Composite and non-matching paths have no flavor.
+        assert_eq!(
+            flavor_from_path(
+                &r"\\?\hid#vid_054c&pid_05c4&mi_00#6&1a3f2b4c&0&0000#{g}".to_ascii_lowercase()
+            ),
+            None
+        );
+        assert_eq!(
+            flavor_from_path(
+                &r"\\?\hid#vid_054c&pid_0ce6&mi_03#8&1abcb8b5&0&0000#{g}".to_ascii_lowercase()
+            ),
+            None
+        );
+    }
+
+    /// The idle DualShock 4 frame captured live from Sunshine's virtual
+    /// pad (first 48 of 64 bytes): sticks a step off center, hat
+    /// neutral, no buttons, untouched touch contacts flagged 0x80.
+    fn ds4_idle_live() -> Vec<u8> {
+        vec![
+            0x01, 0x7f, 0x81, 0x7f, 0x81, 0x08, 0x00, 0x00, 0x00, 0x00, 0x18, 0x16, 0xff, 0xf0,
+            0xff, 0xa0, 0x03, 0xb7, 0x00, 0xd8, 0xfe, 0xd8, 0xff, 0x0d, 0xfe, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x1b, 0x00, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00,
+            0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
+        ]
+    }
+
+    #[test]
+    fn the_captured_idle_ds4_frame_translates_neutral() {
+        let live = ds4_idle_live();
+        let frame = ds4_frame(&live).expect("live idle frame parses");
+        let mut ds = [0u8; 64];
+        ds4_to_dualsense(frame, &mut ds);
+        assert_eq!(ds[0], 0x01);
+        // Sticks are copied for fidelity (a step off center on the wire).
+        assert_eq!(&ds[1..5], &[0x7f, 0x81, 0x7f, 0x81]);
+        assert_eq!(ds[8], 0x08, "hat neutral, no face bits");
+        assert_eq!(ds[9], 0);
+        assert_eq!(ds[10], 0);
+        assert_eq!(trigger(&ds, Shape::Usb, Btn::L2), 0);
+        assert_eq!(trigger(&ds, Shape::Usb, Btn::R2), 0);
+        for b in [
+            Btn::Square,
+            Btn::Cross,
+            Btn::Circle,
+            Btn::Triangle,
+            Btn::Create,
+            Btn::Options,
+            Btn::L3,
+            Btn::R3,
+            Btn::L1,
+            Btn::R1,
+            Btn::L2,
+            Btn::R2,
+            Btn::Ps,
+            Btn::Touchpad,
+        ] {
+            assert!(!down(&ds, Shape::Usb, b), "{b:?} must be up on idle");
+        }
+    }
+
+    #[test]
+    fn every_ds4_button_lands_on_the_engine_bit() {
+        // (DS4 byte, DS4 mask, DualSense Btn the engine must see down)
+        const MAP: &[(usize, u8, Btn)] = &[
+            (5, 0x10, Btn::Square),
+            (5, 0x20, Btn::Cross),
+            (5, 0x40, Btn::Circle),
+            (5, 0x80, Btn::Triangle),
+            (6, 0x01, Btn::L1),
+            (6, 0x02, Btn::R1),
+            (6, 0x10, Btn::Create), // share
+            (6, 0x20, Btn::Options),
+            (6, 0x40, Btn::L3),
+            (6, 0x80, Btn::R3),
+            (7, 0x01, Btn::Ps), // the stream's guide flag
+            (7, 0x02, Btn::Touchpad),
+        ];
+        for (byte, mask, want) in MAP {
+            let mut r = ds4_idle_live();
+            r[*byte] |= mask;
+            let frame = ds4_frame(&r).unwrap();
+            let mut ds = [0u8; 64];
+            ds4_to_dualsense(frame, &mut ds);
+            assert!(
+                down(&ds, Shape::Usb, *want),
+                "ds4 byte {byte} mask {mask:#04x} must read as {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ds4_digital_triggers_stay_neutral() {
+        let mut r = ds4_idle_live();
+        r[6] |= 0x04 | 0x08 | 0x10 | 0x20; // digital L2/R2 + share + options
+        r[8] = 0xFF; // analog L2
+        r[9] = 0xFF; // analog R2
+        let frame = ds4_frame(&r).unwrap();
+        let mut ds = [0u8; 64];
+        ds4_to_dualsense(frame, &mut ds);
+        // A streamed game holds triggers constantly; they must not
+        // arrive as held DualSense L2/R2 (it would fire bound chords on
+        // Guide press), and the digital bits are masked out too.
+        assert_eq!(trigger(&ds, Shape::Usb, Btn::L2), 0);
+        assert_eq!(trigger(&ds, Shape::Usb, Btn::R2), 0);
+        assert!(!down(&ds, Shape::Usb, Btn::L2));
+        assert!(!down(&ds, Shape::Usb, Btn::R2));
+        // The untouched neighbors survive the mask.
+        assert!(down(&ds, Shape::Usb, Btn::Create));
+        assert!(down(&ds, Shape::Usb, Btn::Options));
+    }
+
+    #[test]
+    fn ps_plus_cross_fires_a_ds4_chord_through_the_engine() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("cross".to_string(), "mdrv:shot".to_string());
+        let mut e = Engine::new(&ChordsCfg::from_table(map));
+        let mut r = ds4_idle_live();
+        r[7] |= 0x01; // PS (the stream's guide flag)
+        r[5] |= 0x20; // cross
+        let mut ds = [0u8; 64];
+        ds4_to_dualsense(ds4_frame(&r).unwrap(), &mut ds);
+        let fired = e.step(&ds, Shape::Usb);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].0, Btn::Cross);
+        // Held: no re-fire without a release edge.
+        assert!(e.step(&ds, Shape::Usb).is_empty());
+        // Everything up, then the same chord again: re-armed.
+        ds4_to_dualsense(ds4_frame(&ds4_idle_live()).unwrap(), &mut ds);
+        let _ = e.step(&ds, Shape::Usb);
+        ds4_to_dualsense(ds4_frame(&r).unwrap(), &mut ds);
+        assert_eq!(e.step(&ds, Shape::Usb).len(), 1);
+    }
+
+    #[test]
+    fn ds4_frame_locates_the_report_id_and_rejects_junk() {
+        // Bare: id at offset 0.
+        let bare = ds4_idle_live();
+        assert_eq!(ds4_frame(&bare).unwrap()[0], 0x01);
+        // The full 64-byte collection: still located, slice from the id.
+        let mut full = bare.clone();
+        full.resize(64, 0);
+        assert_eq!(ds4_frame(&full).unwrap()[0], 0x01);
+        // A leading byte before the id (hypothetical hidclass prefix).
+        let mut prefixed = vec![0xEE];
+        prefixed.extend_from_slice(&bare);
+        assert_eq!(ds4_frame(&prefixed).unwrap()[0], 0x01);
+        // Junk: wrong id, too short, empty.
+        let mut bad = bare.clone();
+        bad[0] = 0x11;
+        assert!(ds4_frame(&bad).is_none(), "report id is 0x01");
+        assert!(ds4_frame(&bare[..11]).is_none(), "truncated frame");
+        assert!(ds4_frame(&[]).is_none());
     }
 }
