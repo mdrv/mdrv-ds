@@ -64,7 +64,11 @@ pub struct Ctx {
     pub nav: Arc<Nav>,
     pub path: Path,
     /// A cell of the open panel (not of the screen under it).
+    /// A cell of the open panel (not of the screen under it).
     pub in_sheet: bool,
+    /// The ref of the band's first row, when this cell is it: the app
+    /// brings the ring's row into view through it.
+    row_ref: Option<ElementRef>,
 }
 
 impl Ctx {
@@ -72,6 +76,14 @@ impl Ctx {
     /// on it.
     pub fn new(nav: &Arc<Nav>, bands: &mut Bands, band: usize, cell: CellSpec) -> Self {
         let (band, cell) = bands.push(band, cell);
+        // The band's first row takes a ref the app reveals through (a
+        // band's rows stand together, so its first speaks for them);
+        // the other cells of the band take none.
+        let row_ref = (cell == 0).then(|| {
+            let slot = element_ref();
+            nav.note_row_ref(band, slot);
+            slot
+        });
         Self {
             nav: nav.clone(),
             path: Path {
@@ -81,6 +93,7 @@ impl Ctx {
                 cell,
             },
             in_sheet: false,
+            row_ref,
         }
     }
 
@@ -178,7 +191,7 @@ impl Ctx {
             let path = self.path;
             move || nav.unhover(path)
         };
-        view()
+        let mut row = view()
             .flex_row()
             .items_center()
             .w_full()
@@ -214,7 +227,13 @@ impl Ctx {
                     .h(px(20.0))
                     .rounded(px(2.0))
                     .bg(accent),
-            )
+            );
+        // The band's first row carries the app's reveal ref (see
+        // [`Ctx::new`]).
+        if let Some(r) = &self.row_ref {
+            row = row.element_ref(r);
+        }
+        row
     }
 
     /// The row of a control: the ground of its state (the ring's fill and

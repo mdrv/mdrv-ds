@@ -11,7 +11,9 @@
 //! there is one to turn, else change an adjusting control by five steps.
 //! L1 / R1 change the tab from anywhere, so the strip itself is never a
 //! stop. A screen or a panel whose bands do not fit one page is paged
-//! with L2 / R2: nothing scrolls.
+//! with L2 / R2. A screen's page also scrolls (the wheel, the right
+//! stick, and the ring's moves reveal themselves): that is the app's
+//! view state, and the stick's keys only take an answer here.
 //!
 //! [`Model`] is the plain state and every rule, with no signals (they
 //! belong to the engine's thread), so it is tested on its own; [`Nav`]
@@ -141,6 +143,12 @@ pub enum NavKey {
     R3,
     L2,
     R2,
+    /// The right stick pushed up / down (the daemon's `su` / `sd`): the
+    /// page scrolls under it. The app answers these before it calls
+    /// [`Model::handle`] (scrolling moves no ring), so here they change
+    /// nothing.
+    ScrollUp,
+    ScrollDown,
 }
 
 impl NavKey {
@@ -163,6 +171,8 @@ impl NavKey {
             "rs" => NavKey::R3,
             "lt" => NavKey::L2,
             "rt" => NavKey::R2,
+            "su" => NavKey::ScrollUp,
+            "sd" => NavKey::ScrollDown,
             _ => return None,
         })
     }
@@ -525,6 +535,10 @@ impl Model {
         match k {
             NavKey::Share => return (Handled::Shot, None),
             NavKey::Square | NavKey::R3 => return (Handled::No, None),
+            // The stick scrolls the page: the app intercepts these keys
+            // before `handle` (see [`NavKey::ScrollUp`]), so here they
+            // only take the answer every no-op takes.
+            NavKey::ScrollUp | NavKey::ScrollDown => return (Handled::No, None),
             NavKey::Options if sheet.is_none() => return (Handled::Menu, None),
             NavKey::Options if sheet == Some(Sheet::Menu) => {
                 self.close();
@@ -691,6 +705,10 @@ pub struct Nav {
     data: RefCell<Option<SheetData>>,
     /// The cell the pointer is over, if any: `(place, in a panel)`.
     hover: Signal<Option<(Path, bool)>>,
+    /// The ref of each band's first row of the screen while it is
+    /// built (see [`Self::note_row_ref`]): the app brings the ring's
+    /// row into view through it.
+    row_refs: RefCell<Vec<ElementRef>>,
 }
 
 impl Default for Nav {
@@ -714,6 +732,7 @@ impl Nav {
             model: RefCell::new(model),
             data: RefCell::new(None),
             hover: signal(None),
+            row_refs: RefCell::new(Vec::new()),
         }
     }
 
@@ -756,6 +775,30 @@ impl Nav {
     /// What the open panel shows; `None` when none is open.
     pub fn data(&self) -> Option<SheetData> {
         self.data.borrow().clone()
+    }
+
+    /// Forgets the bands' row refs; the screen built next notes fresh
+    /// ones as its bands register (see [`Ctx::new`] in `widgets`).
+    pub fn reset_row_refs(&self) {
+        self.row_refs.borrow_mut().clear();
+    }
+
+    /// Notes the ref of band `band`'s first row: a key that moves the
+    /// ring to the band can then bring the row into view (a band's
+    /// rows stand together, so its first speaks for them).
+    pub fn note_row_ref(&self, band: usize, r: ElementRef) {
+        let mut refs = self.row_refs.borrow_mut();
+        if band < refs.len() {
+            refs[band] = r;
+        } else {
+            // The bands register in order, so the fill is never used.
+            refs.resize(band + 1, r);
+        }
+    }
+
+    /// The ref of band `band`'s first row, if the screen noted one.
+    pub fn row_ref(&self, band: usize) -> Option<ElementRef> {
+        self.row_refs.borrow().get(band).copied()
     }
 
     /// The screen on `page` shows these bands and spans `pages` pages.
@@ -939,7 +982,7 @@ mod tests {
     fn every_pad_key_has_a_code() {
         for code in [
             "u", "d", "l", "r", "a", "b", "y", "x", "start", "view", "lb", "rb", "ls", "rs", "lt",
-            "rt",
+            "rt", "su", "sd",
         ] {
             assert!(NavKey::parse(code).is_some(), "{code}");
         }
@@ -952,6 +995,16 @@ mod tests {
         assert_eq!(NavKey::from_key("["), Some(NavKey::L2));
         assert_eq!(NavKey::from_key("shift+tab"), Some(NavKey::R1));
         assert_eq!(NavKey::from_key("q"), None);
+    }
+    #[test]
+    fn scroll_keys_parse_and_move_nothing() {
+        assert_eq!(NavKey::parse("su"), Some(NavKey::ScrollUp));
+        assert_eq!(NavKey::parse("sd"), Some(NavKey::ScrollDown));
+        let mut m = screen();
+        assert_eq!(key(&mut m, NavKey::ScrollUp), Handled::No);
+        assert_eq!(place(&m), (0, 0, 0), "the stick moves no ring");
+        assert_eq!(key(&mut m, NavKey::ScrollDown), Handled::No);
+        assert_eq!(place(&m), (0, 0, 0));
     }
 
     #[test]

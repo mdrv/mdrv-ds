@@ -15,11 +15,15 @@ use nsh_core::element::desktop::WindowRef;
 use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 
-use crate::nav::{Handled, Nav, NavKey, Sheet, SheetData};
+use crate::nav::{Handled, Nav, NavKey, Sheet, SheetData, Tab};
 use crate::{
     CellRef, Cmd, CmdQ, LegendMsg, Status, edit_and_reload, read_capture_toast_opacity,
     read_capture_toast_pos, read_chords, read_ps_mode,
 };
+
+/// How long a notice stands in for the footer's hints before the hints
+/// come back, in seconds (a new notice restarts it).
+pub const NOTICE_FRESH: f32 = 2.5;
 
 /// What only the config file says (the daemon's status does not carry
 /// it). A control that steps reads the value it shows from here and
@@ -193,9 +197,17 @@ pub(crate) struct Ui {
     /// What the last reload did ("reloaded: nothing changed", "applied:
     /// ...", "restart the daemon for: ...").
     pub reload_msg: Signal<String>,
-    /// What the last control did, or why it did nothing, for the line
-    /// above the footer.
+    /// What the last control did, or why it did nothing. The footer
+    /// shows it in the hints row's place while it is fresh, then the
+    /// hints come back on their own.
     pub notice: Signal<String>,
+    /// When `notice` was last set; the footer compares it with
+    /// [`NOTICE_FRESH`].
+    pub notice_at: Cell<Option<Instant>>,
+    /// Bumped once a second by the engine's 1 s sync, so the footer
+    /// remakes its hints row and a stale notice leaves without user
+    /// input.
+    pub note_beat: Signal<u64>,
     /// PS + button bindings, as `[chords]` lists them.
     pub chords: Signal<Vec<(String, String)>>,
     /// The config file's knobs, read once a second and after every write.
@@ -228,6 +240,19 @@ pub(crate) struct Ui {
     pub legend_at: Cell<Option<Instant>>,
     /// The text field of the panel that takes typing.
     pub value_input: ElementRef,
+    /// The page's scroller (`screens::scroll_page` builds around
+    /// it): the wheel scrolls it natively, the right stick through
+    /// [`Ui::key`], and the ring's moves reveal themselves in it.
+    pub scroller: ElementRef,
+    /// Where the scroller stands and how tall its content and its
+    /// window are (`on_scroll`'s report, in points): the stick steps
+    /// from these.
+    pub scroll_offset: Cell<f32>,
+    pub scroll_content: Cell<f32>,
+    pub scroll_viewport: Cell<f32>,
+    /// The `(tab, page, band)` the ring last revealed its row for,
+    /// so a key that moved nothing reveals nothing.
+    pub revealed: Cell<(usize, usize, usize)>,
 }
 
 /// The pads of a status by who they are (not how they are).
@@ -304,7 +329,7 @@ impl Ui {
         self.chords.set(chords);
     }
 
-    /// Shows a control's answer above the footer ("" is silence).
+    /// Shows a control's answer in the footer ("" is silence).
     pub fn report(&self, msg: String) {
         if !msg.is_empty() {
             self.say(msg);
@@ -312,7 +337,7 @@ impl Ui {
     }
 
     /// Writes a config key and asks the daemon to reload it. What went
-    /// wrong, if anything, shows above the footer.
+    /// wrong, if anything, shows in the footer.
     pub fn edit(&self, section: &str, key: &str, value: &str) {
         let msg = edit_and_reload(section, key, value, &self.cmds);
         self.report(msg);
@@ -334,17 +359,60 @@ impl Ui {
         *self.disarm_at.lock().unwrap() = None;
     }
 
-    /// Shows a line above the footer (from the engine's thread).
+    /// Shows a line in the footer, standing in for the hints while it
+    /// is fresh (from the engine's thread).
     pub fn say(&self, msg: impl Into<String>) {
         let msg = msg.into();
         log::warn!("gui: {msg}");
         self.notice.set(msg);
+        self.notice_at.set(Some(Instant::now()));
     }
 
     /// A key of the pad: it moves the ring, and what that asks for beyond
     /// the navigation is done here.
     pub fn key(&self, k: NavKey) {
+        // The right stick scrolls the page and nothing else: no ring
+        // move, no hide, no menu (the daemon posts `su` / `sd`). It
+        // steps from where the wheel left the scroller (`on_scroll`
+        // in `screens::scroll_page` keeps the app's copy).
+        if let NavKey::ScrollUp | NavKey::ScrollDown = k {
+            let max = (self.scroll_content.get() - self.scroll_viewport.get()).max(0.0);
+            let step = if k == NavKey::ScrollUp { -64.0 } else { 64.0 };
+            let target = (self.scroll_offset.get() + step).clamp(0.0, max);
+            self.scroller
+                .scroll_to(Point::new(Points(0.0), Points(target)), false);
+            return;
+        }
+        let was = (self.nav.tab().get(), self.nav.page().get());
         let handled = self.nav.handle(k);
+        let tab = self.nav.tab().get();
+        let page = self.nav.page().get();
+        // A page turn or a tab switch lands on fresh content: from
+        // its top.
+        if (tab, page) != was {
+            self.scroller
+                .scroll_to(Point::new(Points(0.0), Points(0.0)), false);
+        }
+        // The ring moved to another band: bring its row into view
+        // (the band's first row speaks for them; right after a page
+        // turn the screen is not built yet and the reveal does
+        // nothing — the page stands at its top anyway).
+        let band = self.nav.path().get().band;
+        let seen = (
+            Tab::ALL.iter().position(|t| *t == tab).unwrap_or(0),
+            page,
+            band,
+        );
+        if self.revealed.get() != seen {
+            self.revealed.set(seen);
+            if let Some(r) = self.nav.row_ref(band) {
+                r.reveal(
+                    RevealOptions::default()
+                        .vertical(ScrollAlignment::Nearest)
+                        .animated(false),
+                );
+            }
+        }
         match handled {
             Handled::Hide => self.hide(),
             Handled::Shot => self.cmds.lock().unwrap().push_back(Cmd::Shot),

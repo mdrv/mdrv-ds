@@ -132,9 +132,32 @@ about 60 px into the finger's travel, so start an upward drag from the
 left part of the row. The component and the dashboard's other shared
 controls live in the `mdrv-ds-kit` crate (`crates/windows/gui/kit`).
 
+## Page scrolling
+
+A screen taller than the window scrolls instead of clipping its bottom
+rows (the System tab does even at the default 780 × 520). Every tab is
+one single page with one scroller (`screens::scroll_page`): the mouse
+wheel over the window scrolls it natively (no listener in the app),
+the pad's right stick steps it through the daemon's nav events
+(`su` / `sd`, repeat while held), and when a key moves the focus ring
+the app reveals the new band's row (nearest edge, not animated) so
+the ring never hides under the fold. A tab switch returns the page to
+its top; L2 / R2 page nothing (the kit carries their scroll wire
+codes, `NavKey::ScrollUp` / `ScrollDown`, but the app intercepts them
+before the navigation). The sheets scroll the same way instead of
+paging: the picker and the help render every entry in one bounded
+scroller (ring movement still reveals the rows), so a mouse-only user
+reaches them all.
+
+A control's answer (`applied: …`, `failed …`) stands in for the
+footer's key hints while it is fresh (2.5 s, `Ui::notice_at`; a new
+answer restarts it), then the hints return on their own through the
+1 s sync's note beat — no banner above the footer, and `report("")`
+stays silence.
+
 ## System tab: Start at logon
 
-The System tab's first page keeps its daemon rows together: under
+The System tab keeps its daemon rows together: under
 `Daemon` (restart) sits a `Start at logon` toggle. Selecting it queues
 `{"cmd":"autostart","value":"on"|"off"}` on the pipe; the daemon writes
 or removes the hidden per-user Task Scheduler logon tasks
@@ -142,7 +165,7 @@ or removes the hidden per-user Task Scheduler logon tasks
 pushes a fresh status. While on, the row's second line says
 `daemon + app` — or `daemon only` when the GUI exe was missing beside
 the daemon's at registration time (deploy it beside, then toggle off
-and on). The reply lands in the line above the footer (`starts at
+and on). The reply lands in the footer (`starts at
 sign-in` / `won't start at sign-in`; a failure shows the daemon's
 `msg`, like any other command). The CLI does the same job:
 `mdrv-ds autostart on|off|status`.
@@ -194,8 +217,7 @@ launcher start/failure, DanteTL commands, pad connected/re-enabled, pad
 disconnected/ignored, and one low-battery warning per dip below the
 threshold. The `[notify]` section has a master `enabled` switch, one
 boolean per topic, `battery_low` (1-100, default 20) and `hold_ms`
-(600-10000, default 2400); the System tab's two Notifications pages
-mirror these and write the config through the usual reload path. The
+(600-10000, default 2400); the System tab's Notifications rows
 popup shares `[capture] toast_pos` and `toast_opacity` with the shot
 toast. The GUI's pipe thread calls `notice::show`, a persistent Win32
 layered popup (`mdrvDsNotice`, topmost, click-through, no-activate); a

@@ -1,9 +1,10 @@
-//! The screens: one per tab of the strip, each built for the page it
-//! shows, paged with L2 / R2 and never scrolled. A screen lists its bands
-//! (the places the ring stops) as it is built and hands them to the
-//! navigation. It is built again when what it lists changed (the pads,
-//! the chords, a knob of the config file); a value it shows reads a
-//! signal, so that alone never builds it again.
+//! The screens: one per tab of the strip, each built as a single page
+//! that scrolls (the wheel, the right stick, the ring's auto-reveal);
+//! L2 / R2 page nothing. A screen lists its bands (the places the ring
+//! stops) as it is built and hands them to the navigation. It is built
+//! again when what it lists changed (the pads, the chords, a knob of
+//! the config file); a value it shows reads a signal, so that alone
+//! never builds it again.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use nsh_core::prelude::*;
 
 use crate::nav::{CellSpec, Sheet, Tab};
 use crate::sheets;
-use crate::ui::Ui;
+use crate::ui::{NOTICE_FRESH, Ui};
 use crate::widgets::{
     Action, Bands, Ctx, Cycle, ERROR, Item, OK, Swatch, Toggle, Unavailable, WARN, banner, chevron,
     colored, keycap, label, meter, themed, tile, title_button,
@@ -189,9 +190,9 @@ fn footer(ui: &Ui) -> View {
         move || {
             // Read here, so the row is made again when they change.
             let _ = ui.nav.sheet().get();
-            let _ = ui.nav.sheet_page().get();
             let _ = ui.nav.path().get();
             let _ = ui.nav.detail().get();
+            let _ = ui.note_beat.get();
             let mut row = view()
                 .flex_row()
                 .items_center()
@@ -199,8 +200,19 @@ fn footer(ui: &Ui) -> View {
                 .flex_shrink(1.0)
                 .min_w(px(0.0))
                 .overflow_hidden();
-            for (key, does) in hints(&ui) {
-                row = row.child(keycap(key)).child(label(does, 12.0, false));
+            // A fresh answer stands in for the hints for a moment;
+            // the 1 s beat brings the hints back on its own.
+            let note = ui.notice.get();
+            let fresh = ui
+                .notice_at
+                .get()
+                .is_some_and(|at| at.elapsed().as_secs_f32() <= NOTICE_FRESH);
+            if fresh && !note.is_empty() {
+                row = row.child(label(move || note.clone(), 12.0, false));
+            } else {
+                for (key, does) in hints(&ui) {
+                    row = row.child(keycap(key)).child(label(does, 12.0, false));
+                }
             }
             row
         }
@@ -224,10 +236,10 @@ fn footer(ui: &Ui) -> View {
         ))
 }
 
-/// The keys of the moment and what they do.
+/// The keys of the moment and what they do. Nothing pages any more,
+/// so there is no "Page" hint; adjust cells keep L2 / R2 for ±5.
 fn hints(ui: &Ui) -> Vec<(&'static str, &'static str)> {
     let mut v = Vec::new();
-    let pages = ui.nav.pages();
     // PlayStation layout (the default): ○ selects, ✕ goes back. Off: the
     // Xbox layout, ✕ selects and ○ goes back.
     let circle_confirm = ui.knobs.get().circle_confirm;
@@ -249,26 +261,18 @@ fn hints(ui: &Ui) -> Vec<(&'static str, &'static str)> {
         }
         v.push(("\u{2191}\u{2193}\u{2190}\u{2192}", "Move"));
         v.push((choose, "Choose"));
-        if pages > 1 {
-            v.push(("L2 R2", "Page"));
-        }
         v.push((back, "Close"));
         return v;
     }
     let cell = ui.nav.cell();
     if cell.as_ref().is_some_and(|c| c.adjust.is_some()) {
         v.push(("\u{2190}\u{2192}", "Adjust"));
-        if pages <= 1 {
-            v.push(("L2 R2", "\u{00b1}5"));
-        }
+        v.push(("L2 R2", "\u{00b1}5"));
     } else {
         v.push(("\u{2191}\u{2193}\u{2190}\u{2192}", "Move"));
         if cell.as_ref().is_some_and(|c| c.confirm.is_some()) {
             v.push((choose, "Select"));
         }
-    }
-    if pages > 1 {
-        v.push(("L2 R2", "Page"));
     }
     v.push((
         back,
@@ -284,39 +288,77 @@ fn hints(ui: &Ui) -> Vec<(&'static str, &'static str)> {
 }
 
 /// The screen of the moment, made again when the tab, the page, the
-/// detail or one of the lists it is built from changes.
+/// The screen of the moment, made again when the tab, the detail or
+/// one of the lists it is built from changes.
 fn screen(ui: Ui) -> AnyElement {
     dynamic(move || {
         let ui = ui.clone();
+        // The rows are built again below, so their bands' row refs (the
+        // reveal's targets) are noted fresh as they register.
+        ui.nav.reset_row_refs();
         let tab = ui.nav.tab().get();
-        let page = ui.nav.page().get();
         let detail = ui.nav.detail().get();
         let _ = ui.pads_sig.get();
         let _ = ui.knobs.get();
         let _ = ui.pad_cmds.get();
         let _ = ui.disarm_pad.get();
-        match tab {
-            Tab::Now => now(&ui, page).into_element(),
-            Tab::Audio => audio(&ui, page).into_element(),
-            Tab::Chords => chords(&ui, page).into_element(),
-            Tab::Input => input(&ui, page).into_element(),
-            Tab::Pads => pads(&ui, page, detail.as_deref()).into_element(),
-            Tab::System => system(&ui, page).into_element(),
-        }
+        let column = match tab {
+            Tab::Now => now(&ui),
+            Tab::Audio => audio(&ui),
+            Tab::Chords => chords(&ui),
+            Tab::Input => input(&ui),
+            Tab::Pads => pads(&ui, detail.as_deref()),
+            Tab::System => system(&ui),
+        };
+        scroll_page(&ui, column).into_element()
     })
 }
 
-/// The column a screen is: every screen fits it at the smallest window.
+/// The column a screen is: the stack its rows land in, one under the
+/// other. [`scroll_page`] puts it in the page's scroller.
 fn column() -> View {
     view()
-        .flex_1()
-        .min_h(px(0.0))
         .w_full()
         .flex_col()
         .gap(px(6.0))
         .px(px(14.0))
         .py(px(8.0))
+}
+
+/// The page a screen is: its column inside a scroller, so a window too
+/// short for the page scrolls it instead of clipping it. The wheel is
+/// the scroller's own (native on the desktops, hover-driven); the
+/// right stick reaches it through [`Ui::key`] with the ref, and a key
+/// that moves the ring reveals its row the same way. `on_scroll`
+/// keeps the app's copy of where the scroller stands (`scroll_offset`
+/// and friends), so the stick steps from where the wheel left it.
+fn scroll_page(ui: &Ui, column: View) -> View {
+    // A build makes the page again: it stands at its top until moved,
+    // so the app's copy starts there too.
+    ui.scroll_offset.set(0.0);
+    ui.scroll_content.set(0.0);
+    ui.scroll_viewport.set(0.0);
+    let on_scroll = {
+        let ui = ui.clone();
+        move |e: &ScrollEvent| {
+            ui.scroll_offset.set(e.offset.y.0);
+            ui.scroll_content.set(e.content_size.height.0);
+            ui.scroll_viewport.set(e.size.height.0);
+        }
+    };
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full()
         .overflow_hidden()
+        .child(
+            scroll()
+                .flex_1()
+                .smooth_wheel(true)
+                .element_ref(&ui.scroller)
+                .on_scroll(on_scroll)
+                .child(column),
+        )
 }
 
 /// A row of read-only tiles (the ring never stops on them).
@@ -510,8 +552,8 @@ fn amount(
 }
 
 // -------------------------------------------------------------- Now
-fn now(ui: &Ui, page: usize) -> View {
-    let mut b = Bands::new(page);
+fn now(ui: &Ui) -> View {
+    let mut b = Bands::new(0);
     let s = ui.status.clone();
     let c = ui.connected.clone();
     let pad = {
@@ -696,7 +738,7 @@ fn now(ui: &Ui, page: usize) -> View {
         1,
         |ui, v| ui.edit("usb", "volume", &v.to_string()),
     );
-    ui.nav.set_screen_bands(page, b.take(), 1);
+    ui.nav.set_screen_bands(0, b.take(), 1);
     let mut col = column().child(top);
     if let Some(a) = accent {
         col = col.child(a);
@@ -722,8 +764,8 @@ fn curve_at(value: &str) -> usize {
     CURVE_VALUES.iter().position(|v| *v == value).unwrap_or(0)
 }
 
-fn audio(ui: &Ui, page: usize) -> View {
-    let mut b = Bands::new(page);
+fn audio(ui: &Ui) -> View {
+    let mut b = Bands::new(0);
     let route = {
         let k = ui.knobs.clone();
         move || {
@@ -755,171 +797,164 @@ fn audio(ui: &Ui, page: usize) -> View {
         tile("USB cap", usb, || ""),
     ]);
     let mut col = column().child(top);
-    match page {
-        1 => {
-            col = col.child(
-                Toggle::new("Pad audio over Bluetooth")
-                    .help(
-                        "The pad's own speaker and headset over its Bluetooth \
-                         link. The daemon restarts for it.",
-                    )
-                    .at({
-                        let k = ui.knobs.clone();
-                        move || k.get().bt_audio
-                    })
-                    .flip({
-                        let ui = ui.clone();
-                        let k = ui.knobs.clone();
-                        move || {
-                            ui.edit(
-                                "bt",
-                                "audio",
-                                if k.get().bt_audio { "false" } else { "true" },
-                            )
-                        }
-                    })
-                    .mount(&ui.nav, &mut b),
-            );
-            col = col.child(
-                Toggle::new("Send PC audio to the pad")
-                    .help(
-                        "What the PC plays leaves by the pad too. The daemon \
-                         restarts for it.",
-                    )
-                    .at({
-                        let k = ui.knobs.clone();
-                        move || k.get().bt_forward
-                    })
-                    .flip({
-                        let ui = ui.clone();
-                        let k = ui.knobs.clone();
-                        move || {
-                            ui.edit(
-                                "bt",
-                                "forward",
-                                if k.get().bt_forward { "false" } else { "true" },
-                            )
-                        }
-                    })
-                    .mount(&ui.nav, &mut b),
-            );
-            col = col.child(
-                Toggle::new("No microphone")
-                    .help("The pad's headset mic stays off. The daemon restarts for it.")
-                    .at({
-                        let k = ui.knobs.clone();
-                        move || k.get().bt_no_mic
-                    })
-                    .flip({
-                        let ui = ui.clone();
-                        let k = ui.knobs.clone();
-                        move || {
-                            ui.edit(
-                                "bt",
-                                "no_mic",
-                                if k.get().bt_no_mic { "false" } else { "true" },
-                            )
-                        }
-                    })
-                    .mount(&ui.nav, &mut b),
-            );
-            ui.nav.set_screen_bands(page, b.take(), 2);
-            col.child(banner(
-                "Bitrate, buffers and the forward device are written in the \
-                 config file (Options, Open the config file).",
-                false,
-            ))
-        }
-        _ => {
-            col = col.child(
-                Cycle::new("Headset route")
-                    .help(
-                        "Where the pad plays over USB: by its jack, always its \
+    col = col.child(
+        Cycle::new("Headset route")
+            .help(
+                "Where the pad plays over USB: by its jack, always its \
                          speaker, or decided by the jack. The daemon restarts for it.",
-                    )
-                    .choices(&ROUTES)
-                    .at({
-                        let k = ui.knobs.clone();
-                        move || route_at(&k.get().usb_route)
-                    })
-                    .pick({
-                        let ui = ui.clone();
-                        move |at: usize| ui.edit("usb", "route", &format!("'{}'", ROUTE_VALUES[at]))
-                    })
-                    .mount(&ui.nav, &mut b),
-            );
-            let band = b.band();
-            col = col.child(count(
-                ui,
-                &mut b,
-                band,
-                "USB volume cap",
-                "The most the pad's speaker and headset amp gives over \
+            )
+            .choices(&ROUTES)
+            .at({
+                let k = ui.knobs.clone();
+                move || route_at(&k.get().usb_route)
+            })
+            .pick({
+                let ui = ui.clone();
+                move |at: usize| ui.edit("usb", "route", &format!("'{}'", ROUTE_VALUES[at]))
+            })
+            .mount(&ui.nav, &mut b),
+    );
+    let band = b.band();
+    col = col.child(count(
+        ui,
+        &mut b,
+        band,
+        "USB volume cap",
+        "The most the pad's speaker and headset amp gives over \
                  USB. Below the cap it follows the system volume.",
-                |k| k.usb_volume,
-                "%",
-                (0, 100),
-                1,
-                |ui, v| ui.edit("usb", "volume", &v.to_string()),
-            ));
-            col = col.child(
-                Cycle::new("USB loudness curve")
-                    .help(
-                        "How the volume steps are spread: even to the ear, or a \
+        |k| k.usb_volume,
+        "%",
+        (0, 100),
+        1,
+        |ui, v| ui.edit("usb", "volume", &v.to_string()),
+    ));
+    col = col.child(
+        Cycle::new("USB loudness curve")
+            .help(
+                "How the volume steps are spread: even to the ear, or a \
                          straight line. The daemon restarts for it.",
-                    )
-                    .choices(&CURVES)
-                    .at({
-                        let k = ui.knobs.clone();
-                        move || curve_at(&k.get().usb_curve)
-                    })
-                    .pick({
-                        let ui = ui.clone();
-                        move |at: usize| ui.edit("usb", "curve", &format!("'{}'", CURVE_VALUES[at]))
-                    })
-                    .mount(&ui.nav, &mut b),
-            );
-            let band = b.band();
-            col = col.child(count(
-                ui,
-                &mut b,
-                band,
-                "Headset volume",
-                "The pad's headset loudness, 0 to 100. The game's own \
+            )
+            .choices(&CURVES)
+            .at({
+                let k = ui.knobs.clone();
+                move || curve_at(&k.get().usb_curve)
+            })
+            .pick({
+                let ui = ui.clone();
+                move |at: usize| ui.edit("usb", "curve", &format!("'{}'", CURVE_VALUES[at]))
+            })
+            .mount(&ui.nav, &mut b),
+    );
+    let band = b.band();
+    col = col.child(count(
+        ui,
+        &mut b,
+        band,
+        "Headset volume",
+        "The pad's headset loudness, 0 to 100. The game's own \
                  volume control stacks on top.",
-                |k| k.bt_volume,
-                "%",
-                (0, 100),
-                1,
-                |ui, v| ui.edit("bt", "volume", &v.to_string()),
-            ));
-            col = col.child(
-                Toggle::new("Haptics")
-                    .help(
-                        "The pad's rumble while a game runs. It starts when the \
+        |k| k.bt_volume,
+        "%",
+        (0, 100),
+        1,
+        |ui, v| ui.edit("bt", "volume", &v.to_string()),
+    ));
+    col = col.child(
+        Toggle::new("Haptics")
+            .help(
+                "The pad's rumble while a game runs. It starts when the \
                          audio link to the pad is made again.",
+            )
+            .at({
+                let k = ui.knobs.clone();
+                move || k.get().bt_haptics
+            })
+            .flip({
+                let ui = ui.clone();
+                let k = ui.knobs.clone();
+                move || {
+                    ui.edit(
+                        "bt",
+                        "haptics",
+                        if k.get().bt_haptics { "false" } else { "true" },
                     )
-                    .at({
-                        let k = ui.knobs.clone();
-                        move || k.get().bt_haptics
-                    })
-                    .flip({
-                        let ui = ui.clone();
-                        let k = ui.knobs.clone();
-                        move || {
-                            ui.edit(
-                                "bt",
-                                "haptics",
-                                if k.get().bt_haptics { "false" } else { "true" },
-                            )
-                        }
-                    })
-                    .mount(&ui.nav, &mut b),
-            );
-            ui.nav.set_screen_bands(page, b.take(), 2);
-            col
-        }
-    }
+                }
+            })
+            .mount(&ui.nav, &mut b),
+    );
+    col = col.child(
+        Toggle::new("Pad audio over Bluetooth")
+            .help(
+                "The pad's own speaker and headset over its Bluetooth \
+                     link. The daemon restarts for it.",
+            )
+            .at({
+                let k = ui.knobs.clone();
+                move || k.get().bt_audio
+            })
+            .flip({
+                let ui = ui.clone();
+                let k = ui.knobs.clone();
+                move || {
+                    ui.edit(
+                        "bt",
+                        "audio",
+                        if k.get().bt_audio { "false" } else { "true" },
+                    )
+                }
+            })
+            .mount(&ui.nav, &mut b),
+    );
+    col = col.child(
+        Toggle::new("Send PC audio to the pad")
+            .help(
+                "What the PC plays leaves by the pad too. The daemon \
+                     restarts for it.",
+            )
+            .at({
+                let k = ui.knobs.clone();
+                move || k.get().bt_forward
+            })
+            .flip({
+                let ui = ui.clone();
+                let k = ui.knobs.clone();
+                move || {
+                    ui.edit(
+                        "bt",
+                        "forward",
+                        if k.get().bt_forward { "false" } else { "true" },
+                    )
+                }
+            })
+            .mount(&ui.nav, &mut b),
+    );
+    col = col.child(
+        Toggle::new("No microphone")
+            .help("The pad's headset mic stays off. The daemon restarts for it.")
+            .at({
+                let k = ui.knobs.clone();
+                move || k.get().bt_no_mic
+            })
+            .flip({
+                let ui = ui.clone();
+                let k = ui.knobs.clone();
+                move || {
+                    ui.edit(
+                        "bt",
+                        "no_mic",
+                        if k.get().bt_no_mic { "false" } else { "true" },
+                    )
+                }
+            })
+            .mount(&ui.nav, &mut b),
+    );
+    col = col.child(banner(
+        "Bitrate, buffers and the forward device are written in the \
+             config file (Options, Open the config file).",
+        false,
+    ));
+    ui.nav.set_screen_bands(0, b.take(), 1);
+    col
 }
 
 // ------------------------------------------------------------ Chords
@@ -929,41 +964,29 @@ const BUTTON_LABELS: [&str; 13] = [
     "Options", "Touchpad",
 ];
 
-/// Rows of buttons a chords page holds.
-const CHORDS_PER_PAGE: usize = 5;
-
-fn chords(ui: &Ui, page: usize) -> View {
-    let mut b = Bands::new(page);
+fn chords(ui: &Ui) -> View {
+    let mut b = Bands::new(0);
     let bound = ui.chords.clone();
     let mut col = column();
-    if page == 0 {
-        let band = b.band();
-        col = col.child(count(
-            ui,
-            &mut b,
-            band,
-            "Trigger threshold",
-            "How far L2 or R2 must be pulled to count as held for a \
-             chord, in percent.",
-            |k| k.threshold as u64,
-            "%",
-            (1, 100),
-            1,
-            |ui, v| {
-                let msg = crate::threshold_set_and_reload(&v.to_string(), &ui.cmds);
-                ui.report(msg);
-                ui.refresh_knobs();
-            },
-        ));
-    }
-    let first = if page == 0 {
-        0
-    } else {
-        (page - 1) * CHORDS_PER_PAGE + CHORDS_PER_PAGE
-    };
-    let last = (first + CHORDS_PER_PAGE).min(CHORD_BUTTONS.len());
-    for i in first..last {
-        let button = CHORD_BUTTONS[i];
+    let band = b.band();
+    col = col.child(count(
+        ui,
+        &mut b,
+        band,
+        "Trigger threshold",
+        "How far L2 or R2 must be pulled to count as held for a \
+         chord, in percent.",
+        |k| k.threshold as u64,
+        "%",
+        (1, 100),
+        1,
+        |ui, v| {
+            let msg = crate::threshold_set_and_reload(&v.to_string(), &ui.cmds);
+            ui.report(msg);
+            ui.refresh_knobs();
+        },
+    ));
+    for (i, &button) in CHORD_BUTTONS.iter().enumerate() {
         let what = bound
             .get()
             .iter()
@@ -990,7 +1013,7 @@ fn chords(ui: &Ui, page: usize) -> View {
                 .mount(&ui.nav, &mut b),
         );
     }
-    ui.nav.set_screen_bands(page, b.take(), 3);
+    ui.nav.set_screen_bands(0, b.take(), 1);
     col
 }
 
@@ -1087,140 +1110,134 @@ fn key_name(key: &str) -> String {
 // ------------------------------------------------------------- Input
 const PS_MODES: [&str; 2] = ["Pass", "Swallow"];
 
-fn input(ui: &Ui, page: usize) -> View {
-    let mut b = Bands::new(page);
+fn input(ui: &Ui) -> View {
+    let mut b = Bands::new(0);
     let mut col = column();
-    if page == 0 {
-        col = col.child(
-            Cycle::new("Mouse mode")
-                .help(
-                    "How the touchpad moves the pointer while mouse mode is on \
+    col = col.child(
+        Cycle::new("Mouse mode")
+            .help(
+                "How the touchpad moves the pointer while mouse mode is on \
                      (PS + R3): following the finger, or mapped onto the desktop.",
-                )
-                .choices(&["Relative", "Absolute"])
-                .at({
-                    let k = ui.knobs.clone();
-                    move || usize::from(k.get().touch_mode == "absolute")
-                })
-                .pick({
-                    let ui = ui.clone();
-                    move |at: usize| {
-                        ui.edit(
-                            "daemon",
-                            "touch_mode",
-                            if at == 1 { "'absolute'" } else { "'relative'" },
-                        )
-                    }
-                })
-                .mount(&ui.nav, &mut b),
-        );
-        let band = b.band();
-        col = col.child(amount(
-            ui,
-            &mut b,
-            band,
-            "Touch sensitivity",
-            "How far the pointer follows the touchpad in relative mode.",
-            |k| k.touch_sens,
-            (0.5, 3.0),
-            0.1,
-            |ui, v| ui.edit("daemon", "touch_sens", &v),
-        ));
-        let band = b.band();
-        col = col.child(count(
-            ui,
-            &mut b,
-            band,
-            "Tap window",
-            "How long a touch counts as a tap (a click), in milliseconds.",
-            |k| k.tap_ms,
-            " ms",
-            (100, 400),
-            10,
-            |ui, v| ui.edit("daemon", "tap_ms", &v.to_string()),
-        ));
-        let band = b.band();
-        col = col.child(count(
-            ui,
-            &mut b,
-            band,
-            "Long press",
-            "How long a touch counts as a long press (a right click), in \
+            )
+            .choices(&["Relative", "Absolute"])
+            .at({
+                let k = ui.knobs.clone();
+                move || usize::from(k.get().touch_mode == "absolute")
+            })
+            .pick({
+                let ui = ui.clone();
+                move |at: usize| {
+                    ui.edit(
+                        "daemon",
+                        "touch_mode",
+                        if at == 1 { "'absolute'" } else { "'relative'" },
+                    )
+                }
+            })
+            .mount(&ui.nav, &mut b),
+    );
+    let band = b.band();
+    col = col.child(amount(
+        ui,
+        &mut b,
+        band,
+        "Touch sensitivity",
+        "How far the pointer follows the touchpad in relative mode.",
+        |k| k.touch_sens,
+        (0.5, 3.0),
+        0.1,
+        |ui, v| ui.edit("daemon", "touch_sens", &v),
+    ));
+    let band = b.band();
+    col = col.child(count(
+        ui,
+        &mut b,
+        band,
+        "Tap window",
+        "How long a touch counts as a tap (a click), in milliseconds.",
+        |k| k.tap_ms,
+        " ms",
+        (100, 400),
+        10,
+        |ui, v| ui.edit("daemon", "tap_ms", &v.to_string()),
+    ));
+    let band = b.band();
+    col = col.child(count(
+        ui,
+        &mut b,
+        band,
+        "Long press",
+        "How long a touch counts as a long press (a right click), in \
              milliseconds.",
-            |k| k.long_ms,
-            " ms",
-            (300, 900),
-            25,
-            |ui, v| ui.edit("daemon", "long_ms", &v.to_string()),
-        ));
-        let band = b.band();
-        col = col.child(count(
-            ui,
-            &mut b,
-            band,
-            "Pointer margin",
-            "How far from a screen edge the pointer stops in absolute \
+        |k| k.long_ms,
+        " ms",
+        (300, 900),
+        25,
+        |ui, v| ui.edit("daemon", "long_ms", &v.to_string()),
+    ));
+    let band = b.band();
+    col = col.child(count(
+        ui,
+        &mut b,
+        band,
+        "Pointer margin",
+        "How far from a screen edge the pointer stops in absolute \
              mode, in pixels. The daemon restarts for it.",
-            |k| k.margin,
-            " px",
-            (0, 80),
-            2,
-            |ui, v| ui.edit("daemon", "margin", &v.to_string()),
-        ));
-        ui.nav.set_screen_bands(page, b.take(), 2);
-        col
-    } else {
-        col = col.child(
-            Toggle::new("Keep the game in front")
-                .help(
-                    "While a game window is pinned (mdrv:pin), other windows do \
+        |k| k.margin,
+        " px",
+        (0, 80),
+        2,
+        |ui, v| ui.edit("daemon", "margin", &v.to_string()),
+    ));
+    col = col.child(
+        Toggle::new("Keep the game in front")
+            .help(
+                "While a game window is pinned (mdrv:pin), other windows do \
                      not steal the focus from it.",
-                )
-                .at({
-                    let k = ui.knobs.clone();
-                    move || k.get().focus_guard
-                })
-                .flip({
-                    let ui = ui.clone();
-                    let k = ui.knobs.clone();
-                    move || {
-                        ui.edit(
-                            "daemon",
-                            "focus_guard",
-                            if k.get().focus_guard { "false" } else { "true" },
-                        )
-                    }
-                })
-                .mount(&ui.nav, &mut b),
-        );
-        col = col.child(
-            Cycle::new("PS button")
-                .help(
-                    "The PS button alone reaches Windows (pass), or only the \
+            )
+            .at({
+                let k = ui.knobs.clone();
+                move || k.get().focus_guard
+            })
+            .flip({
+                let ui = ui.clone();
+                let k = ui.knobs.clone();
+                move || {
+                    ui.edit(
+                        "daemon",
+                        "focus_guard",
+                        if k.get().focus_guard { "false" } else { "true" },
+                    )
+                }
+            })
+            .mount(&ui.nav, &mut b),
+    );
+    col = col.child(
+        Cycle::new("PS button")
+            .help(
+                "The PS button alone reaches Windows (pass), or only the \
                      chords (swallow). It applies the next time a game loads the shim.",
-                )
-                .choices(&PS_MODES)
-                .at({
-                    let k = ui.knobs.clone();
-                    move || usize::from(k.get().ps_mode == "swallow")
-                })
-                .pick({
-                    let ui = ui.clone();
-                    move |at: usize| {
-                        let mode = PS_MODES[at].to_lowercase();
-                        ui.edit("ps", "mode", &format!("'{mode}'"))
-                    }
-                })
-                .mount(&ui.nav, &mut b),
-        );
-        b.band();
-        ui.nav.set_screen_bands(page, b.take(), 2);
-        col.child(banner(
-            "Stick dead zones and calibration are written in the config \
+            )
+            .choices(&PS_MODES)
+            .at({
+                let k = ui.knobs.clone();
+                move || usize::from(k.get().ps_mode == "swallow")
+            })
+            .pick({
+                let ui = ui.clone();
+                move |at: usize| {
+                    let mode = PS_MODES[at].to_lowercase();
+                    ui.edit("ps", "mode", &format!("'{mode}'"))
+                }
+            })
+            .mount(&ui.nav, &mut b),
+    );
+    ui.nav.set_screen_bands(0, b.take(), 1);
+    col.child(banner(
+        "Stick dead zones and calibration are written in the config \
              file (Options, Open the config file).",
-            false,
-        ))
-    }
+        false,
+    ))
 }
 
 // -------------------------------------------------------------- Pads
@@ -1404,13 +1421,13 @@ fn pad_line(pad: &PadSnapshot) -> String {
 }
 
 /// The list of pads, or the detail of one (its `identity`).
-fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
-    let mut b = Bands::new(page);
+fn pads(ui: &Ui, detail: Option<&str>) -> View {
+    let mut b = Bands::new(0);
     let Some(id) = detail else {
         let pads = ui.pads();
         let ignored = ui.status.get().ignored_pads;
         if pads.is_empty() && ignored.is_empty() {
-            ui.nav.set_screen_bands(page, b.take(), 1);
+            ui.nav.set_screen_bands(0, b.take(), 1);
             return column().child(banner(
                 "No pad is connected. Press PS on a pad to wake it.",
                 false,
@@ -1498,7 +1515,7 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
                     .mount(&ui.nav, &mut b),
             );
         }
-        ui.nav.set_screen_bands(page, b.take(), 1);
+        ui.nav.set_screen_bands(0, b.take(), 1);
         let extra = pads.len().saturating_sub(shown) + ignored.len().saturating_sub(ignored_shown);
         if extra > 0 {
             col = col.child(banner(
@@ -1519,7 +1536,7 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
         return col;
     };
     let Some(pad) = ui.pads().into_iter().find(|p| p.identity == id) else {
-        ui.nav.set_screen_bands(page, b.take(), 1);
+        ui.nav.set_screen_bands(0, b.take(), 1);
         return column().child(banner("That pad is gone. Go back to the list.", true));
     };
     let title = if pad.name.is_empty() {
@@ -2002,7 +2019,7 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
             )
         });
     }
-    ui.nav.set_screen_bands(page, b.take(), 1);
+    ui.nav.set_screen_bands(0, b.take(), 1);
     col
 }
 
@@ -2045,20 +2062,21 @@ const TOAST_POSITION_VALUES: [&str; 6] = [
     "bottom-right",
 ];
 
-fn system(ui: &Ui, page: usize) -> View {
-    let mut b = Bands::new(page);
-    match page {
-        1 => log_page(ui, &mut b, page),
-        2 => toast_page(ui, &mut b, page),
-        3 => notices_page(ui, &mut b, page, 0),
-        4 => notices_page(ui, &mut b, page, 1),
-        _ => main_page(ui, &mut b, page),
-    }
+fn system(ui: &Ui) -> View {
+    let mut b = Bands::new(0);
+    let col = column()
+        .children(main_rows(ui, &mut b))
+        .children(log_rows(ui, &mut b))
+        .children(toast_rows(ui, &mut b))
+        .children(notices_rows(ui, &mut b));
+    ui.nav.set_screen_bands(0, b.take(), 1);
+    col
 }
 
-fn main_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
-    let mut col = column();
-    col = col.child(
+/// The system page's own rows: the daemon, the config file, the theme.
+fn main_rows(ui: &Ui, b: &mut Bands) -> Vec<View> {
+    let mut rows = Vec::new();
+    rows.push(
         Action::new("Daemon")
             .sub({
                 let c = ui.connected.clone();
@@ -2111,7 +2129,7 @@ fn main_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
             }
         }
     };
-    col = col.child(
+    rows.push(
         Item::new("Start at logon")
             .sub(auto_sub)
             .help(
@@ -2128,7 +2146,7 @@ fn main_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
             })
             .mount(&ui.nav, b),
     );
-    col = col.child(
+    rows.push(
         Action::new("Config file")
             .sub(|| SharedString::from("config.toml, with a comment per knob."))
             .help("Opens config.toml in the app that edits it.")
@@ -2136,7 +2154,7 @@ fn main_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
             .run(crate::open_config_file)
             .mount(&ui.nav, b),
     );
-    col = col.child(
+    rows.push(
         Action::new("Reload config")
             .sub({
                 let msg = ui.reload_msg.clone();
@@ -2157,7 +2175,7 @@ fn main_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
             })
             .mount(&ui.nav, b),
     );
-    col = col.child(
+    rows.push(
         Action::new("Restore backup")
             .sub(|| SharedString::from("config.toml.bak: the file before its last edit."))
             .help("Puts config.toml.bak back as config.toml.")
@@ -2173,7 +2191,7 @@ fn main_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
             })
             .mount(&ui.nav, b),
     );
-    col = col.child(
+    rows.push(
         Cycle::new("Theme")
             .help("The dashboard's colors.")
             .choices(&THEMES)
@@ -2195,7 +2213,7 @@ fn main_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
             })
             .mount(&ui.nav, b),
     );
-    col = col.child(
+    rows.push(
         Toggle::new("Circle to confirm")
             .help(
                 "PlayStation style: ○ selects and ✕ goes back. Off: ✕ selects and ○ goes back. \
@@ -2222,14 +2240,6 @@ fn main_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
             })
             .mount(&ui.nav, b),
     );
-    let notice = {
-        let ui = ui.clone();
-        move || !ui.notice.get().is_empty()
-    };
-    let notice_line = {
-        let ui = ui.clone();
-        move || banner(move || ui.notice.get(), false)
-    };
     let reloaded = {
         let ui = ui.clone();
         move || !ui.reload_msg.get().is_empty()
@@ -2238,13 +2248,12 @@ fn main_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
         let ui = ui.clone();
         move || banner(move || ui.reload_msg.get(), false)
     };
-    ui.nav.set_screen_bands(page, b.take(), 5);
-    col.child(when(notice, notice_line))
-        .child(when(reloaded, reloaded_line))
+    rows.push(view().child(when(reloaded, reloaded_line)));
+    rows
 }
 
 /// The log of the daemon, as it comes.
-fn log_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
+fn log_rows(ui: &Ui, b: &mut Bands) -> Vec<View> {
     let paused = signal(false);
     let frozen = signal(String::new());
     let logtail = ui.logtail.clone();
@@ -2339,30 +2348,26 @@ fn log_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
         .flex_1()
         .justify_center()
         .child(label("Save", 12.0, false));
-    ui.nav.set_screen_bands(page, b.take(), 5);
-    column()
-        .child(
-            view()
-                .flex_1()
-                .min_h(px(0.0))
-                .w_full()
-                .overflow_hidden()
-                .child(
-                    text(shown)
-                        .text_size(px(11.0))
-                        .line_height(px(15.0))
-                        .text_color(themed(|t| t.muted_foreground)),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .flex_shrink(0.0)
-                .gap(px(8.0))
-                .child(pause)
-                .child(copy)
-                .child(save),
-        )
+    vec![
+        view()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_hidden()
+            .child(
+                text(shown)
+                    .text_size(px(11.0))
+                    .line_height(px(15.0))
+                    .text_color(themed(|t| t.muted_foreground)),
+            ),
+        view()
+            .flex_row()
+            .flex_shrink(0.0)
+            .gap(px(8.0))
+            .child(pause)
+            .child(copy)
+            .child(save),
+    ]
 }
 
 /// The last `n` lines of a log.
@@ -2373,7 +2378,7 @@ fn last_lines(log: &str, n: usize) -> String {
 }
 
 /// The screenshot toast, as the next PS + Share shows it.
-fn toast_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
+fn toast_rows(ui: &Ui, b: &mut Bands) -> Vec<View> {
     let band = b.band();
     let opacity = count(
         ui,
@@ -2413,12 +2418,15 @@ fn toast_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
             }
         })
         .mount(&ui.nav, b);
-    ui.nav.set_screen_bands(page, b.take(), 5);
-    column().child(opacity).child(position).child(banner(
-        "The toast is the small window that confirms a screenshot \
+    vec![
+        opacity,
+        position,
+        banner(
+            "The toast is the small window that confirms a screenshot \
              (PS + Share). It shows from the next shot.",
-        false,
-    ))
+            false,
+        ),
+    ]
 }
 
 /// A `[notify]` toggle; `key` is its config key.
@@ -2448,64 +2456,60 @@ fn notify_toggle(
 /// `[notify]` preferences: one switch per event, then the battery
 /// threshold and how long a card holds. Position and opacity share the
 /// shot toast's `[capture]` settings.
-fn notices_page(ui: &Ui, b: &mut Bands, page: usize, part: usize) -> View {
-    if part == 0 {
-        let mut col = column();
-        let items: [(
-            &'static str,
-            &'static str,
-            &'static str,
-            fn(&crate::ui::Knobs) -> bool,
-        ); 7] = [
-            (
-                "Notices",
-                "Master switch for every state-change popup. Off silences them all.",
-                "enabled",
-                |k| k.notify_enabled,
-            ),
-            (
-                "Touchpad mouse",
-                "Shows a notice when PS + R3 turns touchpad-as-mouse on or off.",
-                "mouse",
-                |k| k.notify_mouse,
-            ),
-            (
-                "Always on top",
-                "Shows a notice when the pin chord pins or unpins a window.",
-                "pin",
-                |k| k.notify_pin,
-            ),
-            (
-                "Launcher",
-                "Shows a notice when the launcher opens or fails to start.",
-                "launcher",
-                |k| k.notify_launcher,
-            ),
-            (
-                "DanteTL",
-                "Shows a notice when a DanteTL overlay/capture command is sent or unreachable.",
-                "dante",
-                |k| k.notify_dante,
-            ),
-            (
-                "Pad connected",
-                "Shows a notice when a pad connects or is re-enabled.",
-                "pad_connect",
-                |k| k.notify_pad_connect,
-            ),
-            (
-                "Pad disconnected",
-                "Shows a notice when a pad disconnects or is ignored.",
-                "pad_disconnect",
-                |k| k.notify_pad_disconnect,
-            ),
-        ];
-        for (text, help, key, get) in items {
-            let band = b.band();
-            col = col.child(notify_toggle(ui, b, band, text, help, key, get));
-        }
-        ui.nav.set_screen_bands(page, b.take(), 5);
-        return col;
+fn notices_rows(ui: &Ui, b: &mut Bands) -> Vec<View> {
+    let mut rows = Vec::new();
+    let items: [(
+        &'static str,
+        &'static str,
+        &'static str,
+        fn(&crate::ui::Knobs) -> bool,
+    ); 7] = [
+        (
+            "Notices",
+            "Master switch for every state-change popup. Off silences them all.",
+            "enabled",
+            |k| k.notify_enabled,
+        ),
+        (
+            "Touchpad mouse",
+            "Shows a notice when PS + R3 turns touchpad-as-mouse on or off.",
+            "mouse",
+            |k| k.notify_mouse,
+        ),
+        (
+            "Always on top",
+            "Shows a notice when the pin chord pins or unpins a window.",
+            "pin",
+            |k| k.notify_pin,
+        ),
+        (
+            "Launcher",
+            "Shows a notice when the launcher opens or fails to start.",
+            "launcher",
+            |k| k.notify_launcher,
+        ),
+        (
+            "DanteTL",
+            "Shows a notice when a DanteTL overlay/capture command is sent or unreachable.",
+            "dante",
+            |k| k.notify_dante,
+        ),
+        (
+            "Pad connected",
+            "Shows a notice when a pad connects or is re-enabled.",
+            "pad_connect",
+            |k| k.notify_pad_connect,
+        ),
+        (
+            "Pad disconnected",
+            "Shows a notice when a pad disconnects or is ignored.",
+            "pad_disconnect",
+            |k| k.notify_pad_disconnect,
+        ),
+    ];
+    for (text, help, key, get) in items {
+        let band = b.band();
+        rows.push(notify_toggle(ui, b, band, text, help, key, get));
     }
     let band = b.band();
     let battery = notify_toggle(
@@ -2543,14 +2547,13 @@ fn notices_page(ui: &Ui, b: &mut Bands, page: usize, part: usize) -> View {
         200,
         |ui, v| ui.edit("notify", "hold_ms", &v.to_string()),
     );
-    ui.nav.set_screen_bands(page, b.take(), 5);
-    column()
-        .child(battery)
-        .child(threshold)
-        .child(hold)
-        .child(banner(
-            "Notices use the shot toast's corner and opacity (System, Toast). \
+    rows.push(battery);
+    rows.push(threshold);
+    rows.push(hold);
+    rows.push(banner(
+        "Notices use the shot toast's corner and opacity (System, Toast). \
          The switches live in [notify] in the config file.",
-            false,
-        ))
+        false,
+    ));
+    rows
 }

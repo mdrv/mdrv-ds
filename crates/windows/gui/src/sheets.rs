@@ -1,8 +1,8 @@
 //! The panel over the screen: the menu, the help, a picker, a question,
 //! a field. A panel traps the ring: its bands are the moment's until it
 //! closes (Circle), L1 / R1 do nothing, and the footer lists its keys.
-//! A panel with more than it can show is paged with L2 / R2, as a screen
-//! is.
+//! A panel with more than it can show scrolls (the wheel, and the
+//! ring's moves reveal themselves); L2 / R2 page nothing.
 
 use std::sync::Arc;
 
@@ -55,9 +55,6 @@ const REPEATS: [(u32, u32); 3] = [(400, 140), (300, 120), (200, 80)];
 /// One row of the menu: its title, its subtitle, and what it runs.
 type MenuRow = (&'static str, &'static str, Arc<dyn Fn()>);
 
-/// Rows a picker page holds.
-const PER_PAGE: usize = 7;
-
 /// The panel over the body, with what it shows in the middle.
 pub fn overlay(ui: Ui) -> AnyElement {
     view()
@@ -72,11 +69,10 @@ pub fn overlay(ui: Ui) -> AnyElement {
 }
 
 fn panel(ui: &Ui) -> AnyElement {
-    let page = ui.nav.sheet_page().get();
     match ui.nav.sheet().get() {
         Some(Sheet::Menu) => menu(ui),
-        Some(Sheet::Help) => help(&ui.nav, page),
-        Some(Sheet::Picker) => picker(ui, page),
+        Some(Sheet::Help) => help(&ui.nav),
+        Some(Sheet::Picker) => picker(ui),
         Some(Sheet::Confirm) => confirm(&ui.nav),
         Some(Sheet::Value) => {
             let ui = ui.clone();
@@ -160,17 +156,18 @@ fn menu(ui: &Ui) -> AnyElement {
     col.child(close).into_element()
 }
 
-fn picker(ui: &Ui, page: usize) -> AnyElement {
+fn picker(ui: &Ui) -> AnyElement {
     let Some(SheetData::Picker { kind, subject }) = ui.nav.data() else {
         return closed(&ui.nav);
     };
     match kind {
-        Picker::Action => actions(ui, page, &subject),
+        Picker::Action => actions(ui, &subject),
     }
 }
 
-/// What PS + `subject` (a chord button) does.
-fn actions(ui: &Ui, page: usize, subject: &str) -> AnyElement {
+/// What PS + `subject` (a chord button) does: every entry in one
+/// scrollable panel, so a mouse reaches them all.
+fn actions(ui: &Ui, subject: &str) -> AnyElement {
     let Some(button) = CHORD_BUTTONS.iter().copied().find(|b| *b == subject) else {
         return closed(&ui.nav);
     };
@@ -197,10 +194,9 @@ fn actions(ui: &Ui, page: usize, subject: &str) -> AnyElement {
         }
     }
     entries.push(("Custom: type it (shell: or keys:)".to_owned(), None));
-    let pages = entries.len().div_ceil(PER_PAGE).max(1);
-    let mut b = Bands::new(page);
+    let mut b = Bands::new(0);
     let mut rows = Vec::new();
-    for (text, spec) in entries.iter().skip(page * PER_PAGE).take(PER_PAGE) {
+    for (text, spec) in &entries {
         let here = spec.as_deref() == Some(current.as_str());
         let run: Arc<dyn Fn()> = match spec {
             None => {
@@ -244,10 +240,16 @@ fn actions(ui: &Ui, page: usize, subject: &str) -> AnyElement {
                 .mount(&ui.nav, &mut b),
         );
     }
-    ui.nav.set_sheet_bands(page, b.take(), pages);
-    let mut col = frame().child(heading(format!("PS + {button}   {}/{}", page + 1, pages)));
+    ui.nav.set_sheet_bands(0, b.take(), 1);
+    // The panel fits the window: entries past it scroll, and the
+    // ring's moves reveal their rows inside the scroller.
+    let h = (rows.len() as f32 * 34.0 + 16.0).min(360.0);
+    let mut list = scroll().h(px(h)).smooth_wheel(true);
     for row in rows {
-        col = col.child(row);
+        list = list.child(row);
     }
-    col.into_element()
+    frame()
+        .child(heading(format!("PS + {button}")))
+        .child(list)
+        .into_element()
 }

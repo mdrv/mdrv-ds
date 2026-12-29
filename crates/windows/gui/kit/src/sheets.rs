@@ -133,26 +133,22 @@ impl Closer {
     }
 }
 
-/// The help: what is focused and what the screen holds, then the keys
-/// (two pages).
-pub fn help(nav: &Arc<Nav>, page: usize) -> AnyElement {
+/// The help: what is focused and what the screen holds, then the keys.
+pub fn help(nav: &Arc<Nav>) -> AnyElement {
     let Some(SheetData::Help { title, lines }) = nav.data() else {
         return closed(nav);
     };
-    let mut b = Bands::new(page);
+    let mut b = Bands::new(0);
     let close = Closer::new().mount(nav, &mut b);
-    nav.set_sheet_bands(page, b.take(), 2);
-    let mut col = frame().child(heading(title.clone()));
-    // Page 0: the control and the screen. Page 1: the keys.
-    let shown: Vec<&String> = if page == 0 {
-        lines.iter().take(3).collect()
-    } else {
-        lines.iter().skip(3).collect()
-    };
-    for line in shown {
-        col = col.child(label(line.clone(), 13.0, false));
+    nav.set_sheet_bands(0, b.take(), 1);
+    let col = frame().child(heading(title.clone()));
+    // The panel fits the window: long help scrolls instead of paging.
+    let h = (lines.len() as f32 * 21.0 + 8.0).min(340.0);
+    let mut body = scroll().h(px(h)).smooth_wheel(true).gap(px(4.0));
+    for line in lines {
+        body = body.child(label(line.clone(), 13.0, false));
     }
-    col.child(close).into_element()
+    col.child(body).child(close).into_element()
 }
 
 /// A question with two ways: Cancel is the ring's place to start on.

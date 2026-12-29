@@ -2,8 +2,8 @@
 //!
 //! The window is the dashboard: a strip of six screens (Now, Audio,
 //! Chords, Input, Pads, System) that a pad, the keyboard and the pointer
-//! all drive (the design is `docs/gui-gamepad-design.md`). Nothing
-//! scrolls: a screen that does not fit is paged, and a footer names the
+//! all drive (the design is `docs/gui-gamepad-design.md`). A screen
+//! that does not fit the window scrolls, and a footer names the
 //! keys of the moment. The kit crate (`mdrv-ds-kit`) holds the
 //! navigation (the focus the dashboard keeps; the engine's own focus
 //! stays out of it) and the styled widgets; `screens.rs` the screens,
@@ -1221,7 +1221,7 @@ fn apply_tray(
 use crate::ui::{Knobs, Ui};
 
 /// The dashboard's size, and the least it takes: every screen fits the
-/// small one (a screen that does not is paged, never scrolled).
+/// small one (a screen that does not scrolls).
 const WIN_W: f32 = 780.0;
 const WIN_H: f32 = 520.0;
 const WIN_MIN_W: f32 = 680.0;
@@ -1236,6 +1236,10 @@ pub fn App() -> impl IntoElement {
         connected: signal(false),
         reload_msg: signal(String::new()),
         notice: signal(String::new()),
+        notice_at: std::cell::Cell::new(None),
+        // Bumped once a second below: the footer's hints row is remade
+        // through it, so a stale notice leaves without user input.
+        note_beat: signal(0u64),
         chords: signal(Vec::<(String, String)>::new()),
         // theme mode: 0 = system, 1 = light, 2 = dark (u8 so it satisfies
         // signal's PartialEq bound without relying on foreign derives)
@@ -1260,6 +1264,15 @@ pub fn App() -> impl IntoElement {
         legend_seen: std::cell::Cell::new(0u64),
         legend_at: std::cell::Cell::new(None),
         value_input: element_ref(),
+        // The page's scroller and the app's copy of where it stands
+        // (see `screens::scroll_page` and `Ui::key`): the wheel and
+        // the right stick scroll the page, the ring's moves reveal
+        // themselves in it.
+        scroller: element_ref(),
+        scroll_offset: std::cell::Cell::new(0.0),
+        scroll_content: std::cell::Cell::new(0.0),
+        scroll_viewport: std::cell::Cell::new(0.0),
+        revealed: std::cell::Cell::new((usize::MAX, 0, 0)),
     };
 
     {
@@ -1277,12 +1290,14 @@ pub fn App() -> impl IntoElement {
         });
     }
 
-    // 1 s sync: the config file (written by the screens and by hand) and
-    // the tray (imperative: it is rebuilt when what it shows changed).
+    // 1 s sync: the config file (written by the screens and by hand), the
+    // tray (imperative: it is rebuilt when what it shows changed) and the
+    // footer's note beat (a stale notice leaves, the hints come back).
     {
         let ui = ui.clone();
         let tray_last = Arc::new(Mutex::new(String::new()));
         set_interval(Duration::from_secs(1), move || {
+            ui.note_beat.set(ui.note_beat.get() + 1);
             ui.refresh_chords();
             ui.refresh_knobs();
             let s = ui.status.get();

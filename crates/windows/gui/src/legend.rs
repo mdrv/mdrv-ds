@@ -29,8 +29,9 @@ const LEGEND_FOOTER: f32 = 32.0;
 const LEGEND_GAP: f32 = 16.0;
 
 /// The tallest the legend opens: longer legends are cut at
-/// [`legend_max_rows`] rows. Nothing in the dashboard scrolls (a screen
-/// that does not fit is paged), so the card is capped the same way.
+/// [`legend_max_rows`] rows. A dashboard page scrolls when the window
+/// is short (the wheel, the right stick, the ring's auto-reveal),
+/// but the legend card keeps this fixed cap.
 const LEGEND_MAX_H: f32 = 720.0;
 
 /// The window's height for `rows` rows: the card's natural height,

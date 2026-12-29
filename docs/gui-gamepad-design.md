@@ -9,9 +9,11 @@ Status: design (final decisions, ready to implement). Target: `crates/windows/gu
 
 The dashboard is driven from the couch-chair distance of a PC desk while a game runs,
 with P1 pad in hand. It must behave like a console system-settings screen (PS5 / Xbox /
-Switch settings): **no scrolling anywhere, always exactly one focused element, a legend
-next to the tabs, and a footer status bar that enumerates the buttons that work right
-now.** The mouse still works on every control (hover + click), but nothing depends on
+Switch settings): **always exactly one focused element, a legend next to the tabs, and a
+footer status bar that enumerates the buttons that work right now.** The original "no
+scrolling anywhere" rule is amended (2026-12): a body taller than the window
+scrolls — mouse wheel, right stick, and the ring's auto-reveal — while navigation stays
+ring-only; screens and sheets are single scrollable pages, no pager (see §1.3).
 hover.
 
 Ground rules inherited from the product:
@@ -106,10 +108,12 @@ Audio = complete). They are the same cells, same ids — no state to sync.
   **340 px of body**. Every screen is designed to fit 340; the default 520 gives 400.
 - Width: rows are fluid; value text ellipsizes with `…`; the 4 status tiles reflow
   4-across → 2 × 2 below 700 px width.
-- Resizing never scrolls: fixed row heights + pagination is the only overflow
-  mechanism. (Scaling/shrinking text rejected: 10-foot legibility is the point of
-  the redesign; hiding content silently rejected: the footer pager always shows
-  "page 1/2" so nothing is invisible.)
+- Resizing never hides rows: the page scroller is the overflow
+  mechanism (a screen or sheet taller than the body scrolls; L2 / R2
+  page nothing any more; the right stick and the wheel drive the
+  scroller). (Scaling/shrinking text rejected: 10-foot legibility
+  is the point of the redesign; hiding content silently rejected:
+  scrolling keeps every row reachable, so nothing is invisible.)
 
 ### 1.4 Screen layouts (default 780 × 520; body 748 × 400, padding 16)
 
@@ -763,8 +767,8 @@ fill+border+bar, not by animation.
 ## 6. Edge cases & pitfalls (the checklist)
 
 - **Resize below design:** min window 680 × 460 (clamped by layout if the platform
-  can't enforce); width-flex rows ellipsize; tiles reflow 2 × 2; pagination keeps
-  "no scrolling" true at every size. Never scale text down.
+  can't enforce); width-flex rows ellipsize; tiles reflow 2 × 2; the page scroller
+  keeps every row visible at every size. Never scale text down.
 - **Pad disconnected mid-session:** nav events stop arriving (daemon-side), focus
   stays where it is, footer dims pad chips + shows the keyboard line, warn banner
   "pad disconnected — keyboard active". Nothing auto-moves.
