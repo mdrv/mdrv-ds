@@ -195,7 +195,14 @@ pub fn shape_for(model: crate::pad::PadModel, buf: &[u8]) -> Option<Shape> {
     match (model, buf.len(), buf.first()) {
         (crate::pad::PadModel::DualSense, 64, Some(0x01)) => Some(Shape::Usb),
         (crate::pad::PadModel::DualSense, 78, Some(0x31)) => Some(Shape::Bt),
-        (crate::pad::PadModel::DualShock4, 64, Some(0x01)) => Some(Shape::Ds4Usb),
+        // USB 64 B frames — and the MINIMAL BT report (0x01, 10 B:
+        // report id + the first 9 common bytes) that DS4-compatible
+        // third-party pads send instead of the full 0x11 (kernel
+        // hid-playstation: "Some third-party pads never switch to the
+        // full 0x11 report"). Its head is byte-identical to the USB
+        // frame, so the Ds4Usb parse applies; hidclass padding makes
+        // any length >= 10 legal. This frame carries no battery byte.
+        (crate::pad::PadModel::DualShock4, l, Some(0x01)) if l >= 10 => Some(Shape::Ds4Usb),
         (crate::pad::PadModel::DualShock4, l, Some(0x11)) if l >= 78 => {
             // DS4 BT frames carry a CRC-32 (HIDP seed 0xA1) over the
             // first 74 bytes; BTHENUM strips the 0xA1 transport byte,
@@ -263,14 +270,15 @@ pub struct Battery {
 /// Byte index of the battery/status block: id-less 52 in the kernel's
 /// `dualsense_input_report` (`status[0]`), which is 53 with the USB
 /// report id and 54 in the BT buffer (+1 shift from byte 8). DS4: the
-/// common block sits at 1, so `status[0]` is 30 id-less — 31 absolute
-/// over USB, 33 over BT.
+/// 32-byte common block puts `status[0]` at 29 — 30 absolute over USB,
+/// 32 over BT. One byte past is `reserved3` (always zero): reading it
+/// made every DS4 report a constant 5 %.
 fn status_offset(shape: Shape) -> usize {
     match shape {
         Shape::Usb => 53,
         Shape::Bt => 54,
-        Shape::Ds4Usb => 31,
-        Shape::Ds4Bt => 33,
+        Shape::Ds4Usb => 30,
+        Shape::Ds4Bt => 32,
     }
 }
 
@@ -684,8 +692,8 @@ mod tests {
         assert!(down(&buf, Shape::Ds4Bt, Btn::Ps));
         assert!(down(&buf, Shape::Ds4Bt, Btn::L2));
         assert_eq!(hat(&buf, Shape::Ds4Bt), 8);
-        // Battery at the BT offset (33), same nibble packing as USB.
-        buf[33] = 0x05 | 0x10;
+        // Battery at the BT offset (32), same nibble packing as USB.
+        buf[32] = 0x05 | 0x10;
         let b = battery(&buf, Shape::Ds4Bt).unwrap();
         assert_eq!(b.percent, 55);
         assert_eq!(b.charge, Charge::Charging);
@@ -780,16 +788,16 @@ mod tests {
     #[test]
     fn ds4_battery_packing() {
         let mut buf = ds4();
-        buf[31] = 0x05; // level 5, no cable
+        buf[30] = 0x05; // level 5, no cable
         let b = battery(&buf, Shape::Ds4Usb).unwrap();
         assert_eq!(b.percent, 55);
         assert_eq!(b.charge, Charge::Discharging);
-        buf[31] = 0x15; // level 5 + cable bit
+        buf[30] = 0x15; // level 5 + cable bit
         assert_eq!(
             battery(&buf, Shape::Ds4Usb).unwrap().charge,
             Charge::Charging
         );
-        buf[31] = 0x0B; // level 11 = full
+        buf[30] = 0x0B; // level 11 = full
         assert_eq!(
             battery(&buf, Shape::Ds4Usb).unwrap(),
             Battery {
@@ -797,10 +805,38 @@ mod tests {
                 charge: Charge::Full
             }
         );
-        buf[31] = 0x0E; // error state
+        buf[30] = 0x0E; // error state
         assert_eq!(
             battery(&buf, Shape::Ds4Usb).unwrap().charge,
             Charge::NotCharging
+        );
+    }
+
+    /// DS4-compatible pads (FANTECH WGP16 and friends) announce Sony
+    /// VID/PIDs but send the kernel's minimal BT report — 0x01 + the
+    /// first 9 common bytes — instead of the full 0x11. Its head is
+    /// byte-identical to USB, so it parses as Ds4Usb; it carries no
+    /// battery byte, and hidclass padding keeps the length gate open.
+    #[test]
+    fn ds4_bt_minimal_report_parses_as_usb() {
+        let mut mini = vec![0u8; 10];
+        mini[0] = 0x01;
+        mini[3] = 200; // right stick x
+        mini[5] = 0x20 | 0x08; // cross + hat neutral
+        mini[6] = 0x01; // L1
+        assert_eq!(
+            shape_for(crate::pad::PadModel::DualShock4, &mini),
+            Some(Shape::Ds4Usb)
+        );
+        assert!(down(&mini, Shape::Ds4Usb, Btn::Cross));
+        assert!(down(&mini, Shape::Ds4Usb, Btn::L1));
+        assert_eq!(hat(&mini, Shape::Ds4Usb), 8);
+        assert!(battery(&mini, Shape::Ds4Usb).is_none());
+        let mut padded = vec![0u8; 547];
+        padded[..10].copy_from_slice(&mini);
+        assert_eq!(
+            shape_for(crate::pad::PadModel::DualShock4, &padded),
+            Some(Shape::Ds4Usb)
         );
     }
 }

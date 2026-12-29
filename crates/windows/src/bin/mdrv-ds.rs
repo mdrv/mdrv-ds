@@ -1790,11 +1790,11 @@ fn pad_disconnect(ctl: &std::sync::Arc<mdrv_ds::pipe::PadCtl>, p: &pad::PadInfo,
             let ok = ctl.writer.lock().unwrap().set_feature(&rep).is_ok();
             if !ok {
                 mdrv_ds::logln("[daemon] DualSense power-off feature failed; trying BT disconnect");
-                let _ = mdrv_ds::bt::disconnect_bluetooth(&p.path);
+                let _ = mdrv_ds::bt::disconnect_bluetooth(&p.identity, &p.path);
             }
         }
         pad::PadModel::DualShock4 => {
-            if !mdrv_ds::bt::disconnect_bluetooth(&p.path) {
+            if !mdrv_ds::bt::disconnect_bluetooth(&p.identity, &p.path) {
                 mdrv_ds::logln("[daemon] DS4 Bluetooth disconnect failed");
             }
         }

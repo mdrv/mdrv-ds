@@ -123,6 +123,7 @@ struct BluetoothFindRadioParams {
 extern "system" {
     fn BluetoothFindFirstRadio(params: *const BluetoothFindRadioParams, radio: *mut isize)
         -> isize;
+    fn BluetoothFindNextRadio(find: isize, radio: *mut isize) -> i32;
     fn BluetoothFindRadioClose(handle: isize) -> i32;
 }
 
@@ -130,9 +131,14 @@ extern "system" {
 /// BD_ADDR (the pad then reconnects or powers off).
 pub const IOCTL_BTH_DISCONNECT_DEVICE: u32 = 0x0041_000C;
 
-/// Disconnect a Bluetooth device by its 48-bit address (byte order as
-/// stored in a BLUETOOTH_ADDRESS, i.e. little-endian of the display
-/// MAC). Finds the first local radio, issues the ioctl, closes the radio.
+/// Disconnect a Bluetooth device by its 48-bit address. Pads are the
+/// multi-radio case: a USB dongle next to the built-in radio, and the
+/// pad lives on ONE of them — the first radio `BluetoothFindFirstRadio`
+/// surfaces is arbitrary, and a disconnect aimed at the wrong radio
+/// (or at the other BLUETOOTH_ADDRESS byte order) just answers
+/// ERROR_NOT_FOUND (1167) without touching anything. So issue the
+/// ioctl on EVERY radio in BOTH byte orders and stop at the first
+/// success. Returns true when some radio dropped the link.
 pub fn bt_disconnect_addr(addr: u64) -> bool {
     unsafe {
         let params = BluetoothFindRadioParams {
@@ -140,24 +146,41 @@ pub fn bt_disconnect_addr(addr: u64) -> bool {
         };
         let mut radio: isize = 0;
         let find = BluetoothFindFirstRadio(&params, &mut radio);
-        if find == 0 || radio == 0 {
+        if find == 0 {
             return false;
         }
-        let mut returned: u32 = 0;
-        let mut a = addr;
-        let ok = DeviceIoControl(
-            radio,
-            IOCTL_BTH_DISCONNECT_DEVICE,
-            &mut a as *mut u64 as *mut c_void,
-            8,
-            std::ptr::null_mut(),
-            0,
-            &mut returned,
-            std::ptr::null_mut(),
-        );
-        CloseHandle(radio);
+        let swapped = addr.swap_bytes();
+        let mut ok = false;
+        loop {
+            if radio == 0 {
+                break;
+            }
+            for value in [addr, swapped] {
+                let mut returned: u32 = 0;
+                let mut a = value;
+                if DeviceIoControl(
+                    radio,
+                    IOCTL_BTH_DISCONNECT_DEVICE,
+                    &mut a as *mut u64 as *mut c_void,
+                    8,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                ) != 0
+                {
+                    ok = true;
+                    break;
+                }
+            }
+            CloseHandle(radio);
+            radio = 0;
+            if BluetoothFindNextRadio(find, &mut radio) == 0 {
+                break;
+            }
+        }
         BluetoothFindRadioClose(find);
-        ok != 0
+        ok
     }
 }
 

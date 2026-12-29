@@ -65,10 +65,25 @@ pub fn mac_from_path(path: &str) -> Option<u64> {
     None
 }
 
-/// Drops a Bluetooth pad's link by its path MAC (DS4 power-off path and
-/// DualSense feature-report fallback).
-pub fn disconnect_bluetooth(path: &str) -> bool {
-    match mac_from_path(path) {
+/// Pulls a 48-bit MAC out of a pad identity: the DS4's and DualSense's
+/// HID serial IS their Bluetooth MAC (e.g. `a453854cdafd`), which is
+/// exactly the identity the daemon already tracks.
+fn mac_from_identity(identity: &str) -> Option<u64> {
+    let hex: String = identity.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if hex.len() < 12 {
+        return None;
+    }
+    u64::from_str_radix(&hex[hex.len() - 12..], 16).ok()
+}
+
+/// Drops a Bluetooth pad's link. The MAC comes from the pad identity
+/// first, then from the path: BTHENUM service-child interface paths
+/// often carry NO MAC (Windows spawns `9&…&0000` instances next to the
+/// MAC-bearing `…_C00000000` ones), which is why GUI Disconnect looked
+/// like a no-op on DS4s. The ioctl itself fans out over every radio and
+/// both byte orders (see [`crate::ffi::bt_disconnect_addr`]).
+pub fn disconnect_bluetooth(identity: &str, path: &str) -> bool {
+    match mac_from_identity(identity).or_else(|| mac_from_path(path)) {
         Some(addr) => crate::ffi::bt_disconnect_addr(addr),
         None => false,
     }
@@ -101,10 +116,16 @@ pub fn ds4_keepalive_report() -> Vec<u8> {
 /// Output report length of the DualShock4 over USB (report 0x05).
 pub const DS4_REPORT_0X05_USB: usize = 32;
 
-/// One DualShock4 output report with the common 11-byte block (rumble,
-/// lightbar, blink). `transport` picks the envelope: USB 0x05 at [0]
-/// with the common block at [1..12]; BT 0x11 with [1]=0xC0 and the
-/// common block at [3..14], CRC-32 at the tail. `usb_len` is the
+/// One DualShock4 output report with the common 10-byte block (flags,
+/// motors, lightbar, blink). `transport` picks the envelope: USB 0x05
+/// at [0] with the common block at [1..11]; BT 0x11 with [1]=0xC0
+/// (HID|CRC32 hw control), [2]=audio control (zero) and the common
+/// block at [3..13], CRC-32 at the tail. The block itself is
+/// `valid_flag0, valid_flag1, reserved, motor_right, motor_left,
+/// r, g, b, blink_on, blink_off` (kernel hid-playstation
+/// `dualshock4_output_report_common`) — the reserved byte at offset 2
+/// shifts the motors to base+3. Skipping it once put the lightbar on
+/// the motors: color writes rumbled the pad. `usb_len` is the
 /// collection's exact output report length (32 on DS4 v2; never padded
 /// to 48). `blink` is (on, off) in 2.5 ms units, or None for steady.
 pub fn ds4_report(
@@ -133,14 +154,15 @@ pub fn ds4_report(
         flag0 |= 0x04;
     }
     r[base] = flag0;
-    r[base + 2] = weak; // right motor (weak)
-    r[base + 3] = strong; // left motor (strong)
-    r[base + 4] = rgb.0;
-    r[base + 5] = rgb.1;
-    r[base + 6] = rgb.2;
+    // [base + 1] is valid_flag1 (zero); [base + 2] is reserved.
+    r[base + 3] = weak; // right motor (weak)
+    r[base + 4] = strong; // left motor (strong)
+    r[base + 5] = rgb.0;
+    r[base + 6] = rgb.1;
+    r[base + 7] = rgb.2;
     if let Some((on, off)) = blink {
-        r[base + 7] = on;
-        r[base + 8] = off;
+        r[base + 8] = on;
+        r[base + 9] = off;
     }
     if transport == Transport::Bt {
         put_crc(&mut r);
@@ -796,5 +818,38 @@ mod tests {
         assert_eq!(player_led_pattern_bits(6), 0x11);
         assert_eq!(player_led_pattern_bits(7), 0x0E);
         assert_eq!(player_led_pattern_bits(9), 0x0E, "override clamps to 7");
+    }
+
+    /// The DS4 output common block (kernel
+    /// `dualshock4_output_report_common`): flags, flags, reserved,
+    /// motor_right, motor_left, r, g, b, blink_on, blink_off. USB puts
+    /// the block at 1, BT at 3 — after 0x11 and the 0xC0 hw-control
+    /// byte. Missing the reserved byte put colors on the motors.
+    #[test]
+    fn ds4_report_common_block_sits_after_the_reserved_byte() {
+        let r = ds4_report(Transport::Usb, 32, 0x11, 0x22, (1, 2, 3), Some((4, 5)));
+        assert_eq!(r[0], 0x05);
+        assert_eq!(r[1], 0x07); // rumble + LED + blink
+        assert_eq!(r[4], 0x11); // motor right
+        assert_eq!(r[5], 0x22); // motor left
+        assert_eq!((r[6], r[7], r[8]), (1, 2, 3));
+        assert_eq!((r[9], r[10]), (4, 5));
+        assert_eq!(r.len(), 32);
+
+        let b = ds4_report(Transport::Bt, 0, 0x11, 0x22, (1, 2, 3), None);
+        assert_eq!(b[0], 0x11);
+        assert_eq!(b[1], 0xC0); // HID | CRC32 hw control
+        assert_eq!(b[3], 0x03);
+        assert_eq!(b[6], 0x11);
+        assert_eq!(b[7], 0x22);
+        assert_eq!((b[8], b[9], b[10]), (1, 2, 3));
+        assert_eq!(b.len(), DS4_REPORT_0X11);
+    }
+
+    #[test]
+    fn identity_carries_the_bt_mac() {
+        assert_eq!(mac_from_identity("a453854cdafd"), Some(0xA453_854C_DAFD));
+        assert_eq!(mac_from_identity("2017.01"), None);
+        assert_eq!(mac_from_identity(""), None);
     }
 }
