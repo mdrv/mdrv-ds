@@ -42,6 +42,9 @@ pub enum Action {
     /// `[chords]` binding, until the next new button press or
     /// `[chords] legend_ms`.
     Legend,
+    /// Toggle the on-screen keyboard: the gamepad-driven keyboard
+    /// window the GUI draws.
+    Keyboard,
 }
 
 /// Per-binding repeat, xset-style: `delay_ms` after the first fire
@@ -182,6 +185,10 @@ impl Action {
             "mdrv:legend" | "mdrv:chord-legend" | "mdrv:chords" | "mdrv:help" => {
                 Some(Action::Legend)
             }
+            // The on-screen keyboard window: while it is open the
+            // daemon keeps feeding nav keys and the right stick moves
+            // the window instead of the cursor.
+            "mdrv:keyboard" | "mdrv:osk" | "osk:toggle" => Some(Action::Keyboard),
             _ => None,
         }
     }
@@ -202,6 +209,7 @@ impl Action {
             Action::Dashboard => String::from("mdrv:dashboard"),
             Action::Launcher => String::from("mdrv:launcher"),
             Action::Legend => String::from("mdrv:legend"),
+            Action::Keyboard => String::from("mdrv:keyboard"),
             Action::Combo(mods, key) => {
                 for (m, k, name) in COMBO_NAMES {
                     if mods.as_slice() == *m && key == k {
@@ -241,6 +249,7 @@ impl Action {
             Action::Pin => String::from("Pin the game on top"),
             Action::Dashboard => String::from("Toggle dashboard"),
             Action::Legend => String::from("This legend"),
+            Action::Keyboard => String::from("On-screen keyboard"),
             Action::Combo(mods, key) => {
                 let mut parts: Vec<String> = mods.iter().map(|m| pretty_key(*m)).collect();
                 parts.push(pretty_key(*key));
@@ -855,6 +864,12 @@ mod tests {
             Action::parse("mdrv:vd-right"),
             Some(Action::Combo(vec![VK_WIN, VK_CTRL], VK_RIGHT))
         );
+        // The keyboard chord and its aliases; it never repeats.
+        assert_eq!(Action::parse("mdrv:keyboard"), Some(Action::Keyboard));
+        assert_eq!(Action::parse("mdrv:osk"), Some(Action::Keyboard));
+        assert_eq!(Action::parse("osk:toggle"), Some(Action::Keyboard));
+        let (_, r) = parse_binding("mdrv:keyboard").unwrap();
+        assert_eq!(r, None, "the keyboard never repeats");
         assert!(Action::parse("mdrv:bogus").is_none());
     }
 
@@ -881,6 +896,7 @@ mod tests {
             "mdrv:dantetl-overlay",
             "mdrv:dantetl-capture",
             "mdrv:legend",
+            "mdrv:keyboard",
         ] {
             let a = Action::parse(name).unwrap();
             assert_eq!(a.spec(), name, "spec must round-trip {name}");
@@ -942,6 +958,7 @@ mod tests {
             (Action::Pin, "Pin the game on top"),
             (Action::Dashboard, "Toggle dashboard"),
             (Action::Legend, "This legend"),
+            (Action::Keyboard, "On-screen keyboard"),
         ];
         for (a, want) in cases {
             assert_eq!(a.describe(), want, "describe({a:?})");

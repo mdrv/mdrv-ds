@@ -1174,6 +1174,19 @@ pub fn nav_on() -> bool {
     NAV_ON.load(Ordering::Relaxed)
 }
 
+/// Whether the GUI's on-screen keyboard window is open (`osk-on` /
+/// `osk-off`). Cleared with the last client like [`NAV_ON`], so a GUI
+/// that dies with the keyboard up never leaves the pad driving a
+/// ghost window.
+static OSK_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the on-screen keyboard is open: nav keys flow even though
+/// the dashboard lacks the focus, and the right stick stops driving
+/// the cursor.
+pub fn osk_on() -> bool {
+    OSK_ON.load(Ordering::Relaxed)
+}
+
 /// Queues one message on every connected GUI; returns how many.
 pub fn push_event(v: serde_json::Value) -> usize {
     let clients = CLIENTS.lock().unwrap();
@@ -1246,9 +1259,23 @@ pub fn toggle_gui() -> String {
     if n > 0 {
         return format!("dashboard: toggle sent to {n} gui");
     }
-    match start_gui() {
+    match start_gui(&[]) {
         Ok(()) => "dashboard: gui started".to_string(),
         Err(e) => format!("dashboard: gui FAILED: {e}"),
+    }
+}
+
+/// The on-screen keyboard chord (`mdrv:keyboard`): toggles the
+/// keyboard window. With no GUI running, one is started showing only
+/// the keyboard (`--keyboard`).
+pub fn toggle_keyboard() -> String {
+    let n = push_event(serde_json::json!({ "event": "keyboard" }));
+    if n > 0 {
+        return format!("keyboard: toggle sent to {n} gui");
+    }
+    match start_gui(&["--keyboard"]) {
+        Ok(()) => "keyboard: gui started".to_string(),
+        Err(e) => format!("keyboard: gui FAILED: {e}"),
     }
 }
 
@@ -1329,10 +1356,11 @@ fn legend_press(state: &mut Option<LegendState>, bits: u64) -> bool {
     true
 }
 
-/// Starts a dashboard GUI: next to this executable (where the installer
-/// puts both), then the two install directories a self-deployed daemon
-/// may sit apart from it.
-fn start_gui() -> Result<(), String> {
+/// Starts the GUI with `args` (`&[]` for the plain dashboard,
+/// `--keyboard` shows only the keyboard): next to this executable
+/// (where the installer puts both), then the two install directories a
+/// self-deployed daemon may sit apart from it.
+fn start_gui(args: &[&str]) -> Result<(), String> {
     let mut candidates = Vec::new();
     if let Some(dir) = std::env::current_exe()
         .ok()
@@ -1360,6 +1388,7 @@ fn start_gui() -> Result<(), String> {
         .unwrap_or_else(|| ".".into());
     std::process::Command::new(&exe)
         .current_dir(dir)
+        .args(args)
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
@@ -1596,6 +1625,12 @@ fn dispatch(srv: &Srv, m: &In) -> serde_json::Value {
             NAV_ON.store(on, Ordering::Relaxed);
             serde_json::json!({ "event": "nav-state", "on": on })
         }
+        "osk-on" | "osk-off" => {
+            // The on-screen keyboard opened or closed (see `dashnav`).
+            let on = cmd == "osk-on";
+            OSK_ON.store(on, Ordering::Relaxed);
+            serde_json::json!({ "event": "osk-state", "on": on })
+        }
         "pad-disconnect" | "pad-identify" | "pad-rumble" => {
             let Some(ctl) = pad_ctl(&m.pad) else {
                 return pad_error(cmd, "pad-not-live", "pad not live");
@@ -1752,8 +1787,9 @@ fn cleanup(c: &Arc<Client>) {
         clients.is_empty()
     };
     if last {
-        // No GUI left to navigate.
+        // No GUI left to navigate; the keyboard died with it.
         NAV_ON.store(false, Ordering::Relaxed);
+        OSK_ON.store(false, Ordering::Relaxed);
     }
     crate::logln("[pipe] client disconnected");
     unsafe {

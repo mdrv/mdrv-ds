@@ -15,7 +15,8 @@
 use crate::buttons::{self, Btn, Shape};
 use std::time::{Duration, Instant};
 
-/// A dashboard nav event, in the order the buttons sit on the pad.
+/// A dashboard nav event: buttons in the order they sit on the pad,
+/// then the right stick's scroll / sideways codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavKey {
     Up,
@@ -43,6 +44,10 @@ pub enum NavKey {
     ScrollUp,
     /// Right stick pushed down.
     ScrollDown,
+    /// Right stick pushed left: moves the keyboard window sideways.
+    ScrollLeft,
+    /// Right stick pushed right.
+    ScrollRight,
 }
 
 impl NavKey {
@@ -68,6 +73,8 @@ impl NavKey {
             NavKey::R2 => "rt",
             NavKey::ScrollUp => "su",
             NavKey::ScrollDown => "sd",
+            NavKey::ScrollLeft => "sl",
+            NavKey::ScrollRight => "sr",
         }
     }
 
@@ -92,6 +99,8 @@ impl NavKey {
             "rt" => NavKey::R2,
             "su" => NavKey::ScrollUp,
             "sd" => NavKey::ScrollDown,
+            "sl" => NavKey::ScrollLeft,
+            "sr" => NavKey::ScrollRight,
             _ => return None,
         })
     }
@@ -110,15 +119,18 @@ const STICK_THRESHOLD: f32 = 0.5;
 /// Trigger pull that counts as a press (the chord engine's default).
 const TRIGGER_AT: u8 = 0x40;
 
-/// The six held directions, in [`dirs`] order: the first four navigate,
-/// the last two scroll the page.
-const DIR_KEYS: [NavKey; 6] = [
+/// The eight held directions, in [`dirs`] order: the first four
+/// navigate, the last four scroll the page and move the keyboard
+/// window sideways.
+const DIR_KEYS: [NavKey; 8] = [
     NavKey::Up,
     NavKey::Down,
     NavKey::Left,
     NavKey::Right,
     NavKey::ScrollUp,
     NavKey::ScrollDown,
+    NavKey::ScrollLeft,
+    NavKey::ScrollRight,
 ];
 
 /// Edge-triggered buttons: (pad button, nav key).
@@ -139,8 +151,9 @@ const BUTTONS: [(Btn, NavKey); 12] = [
 
 /// Up, down, left, right from the D-pad (diagonals count as both of
 /// their cardinal directions) or the left stick, then scroll up/down
-/// from the right stick.
-fn dirs(buf: &[u8], shape: Shape) -> [bool; 6] {
+/// from the right stick (which also moves the keyboard window
+/// sideways).
+fn dirs(buf: &[u8], shape: Shape) -> [bool; 8] {
     // 8 is neutral (and a DS4's low nibble can hold larger junk).
     let (up, right, down, left) = match buttons::hat(buf, shape) {
         0 => (true, false, false, false),
@@ -153,7 +166,7 @@ fn dirs(buf: &[u8], shape: Shape) -> [bool; 6] {
         7 => (true, false, false, true),
         _ => (false, false, false, false),
     };
-    let mut d = [up, down, left, right, false, false];
+    let mut d = [up, down, left, right, false, false, false, false];
     // Sticks: USB puts LX/LY at 1 (DualSense and DS4 alike), the DualSense
     // over BT at 2, the DS4 over BT at 3; RX/RY follow right behind.
     let stick_off = match shape {
@@ -169,10 +182,14 @@ fn dirs(buf: &[u8], shape: Shape) -> [bool; 6] {
         d[1] |= dy >= STICK_THRESHOLD;
         d[2] |= -dx >= STICK_THRESHOLD;
         d[3] |= dx >= STICK_THRESHOLD;
-        // The right stick scrolls, exactly like the left one walks.
+        // The right stick scrolls like the left one walks, and moves
+        // the keyboard window sideways.
         let ry = (f32::from(s[3]) - 128.0) / 127.0;
         d[4] |= -ry >= STICK_THRESHOLD;
         d[5] |= ry >= STICK_THRESHOLD;
+        let rx = (f32::from(s[2]) - 128.0) / 127.0;
+        d[6] |= -rx >= STICK_THRESHOLD;
+        d[7] |= rx >= STICK_THRESHOLD;
     }
     d
 }
@@ -303,6 +320,8 @@ mod tests {
             NavKey::R2,
             NavKey::ScrollUp,
             NavKey::ScrollDown,
+            NavKey::ScrollLeft,
+            NavKey::ScrollRight,
         ] {
             assert_eq!(NavKey::parse(k.code()), Some(k));
         }
@@ -329,6 +348,25 @@ mod tests {
         buf[4] = 0x00; // RY full up
         assert_eq!(n.step(&buf, Shape::Usb), vec![NavKey::ScrollUp]);
         // A centered right stick scrolls nowhere.
+        assert!(n.step(&buf, Shape::Usb).is_empty());
+    }
+
+    #[test]
+    fn the_right_stick_also_moves_sideways() {
+        let mut n = DashNav::default();
+        let mut buf = usb();
+        buf[3] = 0xFF; // RX full right
+        assert_eq!(n.step(&buf, Shape::Usb), vec![NavKey::ScrollRight]);
+        // Held: quiet until the repeat deadline, then repeating.
+        assert!(n.step(&buf, Shape::Usb).is_empty());
+        std::thread::sleep(Duration::from_millis(360));
+        assert_eq!(n.step(&buf, Shape::Usb), vec![NavKey::ScrollRight]);
+        // Back at center nothing moves.
+        buf[3] = 0x80;
+        assert!(n.step(&buf, Shape::Usb).is_empty());
+        // Full left is its own edge.
+        buf[3] = 0x00; // RX full left
+        assert_eq!(n.step(&buf, Shape::Usb), vec![NavKey::ScrollLeft]);
         assert!(n.step(&buf, Shape::Usb).is_empty());
     }
 

@@ -737,6 +737,10 @@ fn run_action(action: &chords::Action, cfg_path: &std::path::Path, held_bits: u6
                 "[daemon] chord legend shown ({rows} rows, {n} gui)"
             ));
         }
+        chords::Action::Keyboard => {
+            let msg = mdrv_ds::pipe::toggle_keyboard();
+            mdrv_ds::logln(&msg);
+        }
         chords::Action::Capture => {
             // Capture, encode and sound run on a side thread: BitBlt can
             // block for a frame or two and the HID read loop must never
@@ -1514,10 +1518,14 @@ fn pad_reader(
                 }
                 // Dashboard nav: while the dashboard window has the
                 // focus (the GUI said so over the pipe) P1's plain
-                // buttons drive it instead of the game. Events reach
-                // the GUI as data over the pipe, never as synthesized
-                // keys, so nothing leaks into another window.
-                let dash_on = cursor && !nav_on && mdrv_ds::pipe::nav_on();
+                // buttons drive it instead of the game. The on-screen
+                // keyboard counts too: while it is open the GUI needs
+                // the nav keys even though the dashboard lacks the
+                // focus (the user is in a game). Events reach the GUI
+                // as data over the pipe, never as synthesized keys, so
+                // nothing leaks into another window.
+                let dash_on =
+                    cursor && !nav_on && (mdrv_ds::pipe::nav_on() || mdrv_ds::pipe::osk_on());
                 if dash_on != dash_was {
                     dash_was = dash_on;
                     if dash_on {
@@ -1538,8 +1546,10 @@ fn pad_reader(
                     }
                 }
                 // Cursor: only P1 drives the mouse; other pads' touch
-                // output is suppressed (plan Phase 2).
-                if cursor && mouse_mode_on() {
+                // output is suppressed (plan Phase 2). While the
+                // on-screen keyboard is open the right stick moves the
+                // keyboard window instead.
+                if cursor && mouse_mode_on() && !mdrv_ds::pipe::osk_on() {
                     let ps = buttons::down(&buf[..n], shape, buttons::Btn::Ps);
                     let t0 = buttons::touch0(&buf[..n], shape).and_then(|(t, x, y)| {
                         if t {

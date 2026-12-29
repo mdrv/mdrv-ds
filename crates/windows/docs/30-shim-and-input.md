@@ -167,6 +167,13 @@ directory offset, the RVA math, and the NtReadFile bypass.
   `action` verb (`{"v":2,"cmd":"action","spec":"mdrv:legend"}`) fires any
   `[chords]` binding through the daemon (`{"event":"action","ok":true,
   "spec":...}` back), so the GUI can open the legend itself.
+- `mdrv:keyboard` (aliases `mdrv:osk`/`osk:toggle`) toggles the
+  on-screen keyboard window: the daemon pushes `{"event":"keyboard"}`,
+  and with no GUI connected it starts one with `--keyboard` (showing
+  only the keyboard). While the window is open the GUI sends `osk-on` /
+  `osk-off`; the daemon then keeps forwarding dashboard nav keys even
+  though the dashboard lacks the focus (the user is in a game), and the
+  right stick moves the keyboard window instead of the mouse cursor.
 - The daemon does NOT transform game input — masking happens only in the
   shim (in-process). The daemon acts on the same chords via its own
   shared read (HID multicasts to all handles).
