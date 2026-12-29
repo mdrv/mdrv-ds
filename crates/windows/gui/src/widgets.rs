@@ -2,8 +2,8 @@
 //! focus ring when the navigation's path is on it, and its cell says what
 //! Cross and the arrows do on it (the footer repeats that). Nothing here
 //! is a stop of the engine's own focus (the dashboard keeps its own), and
-//! no control sits inside another: a press reaches the one view that
-//! listens.
+//! a press reaches the innermost view that listens: a stepper's pill
+//! zones step on their own, and the row around them only takes the ring.
 
 use nsh_base::theme;
 use nsh_core::prelude::*;
@@ -131,10 +131,25 @@ impl Ctx {
         }
     }
 
-    /// The row of a control: the ground of its state (the ring's fill and
-    /// edge, the accent bar on its left, the pointer's) and the press.
+    /// The press of a stepper's row: the ring comes here and nothing else
+    /// runs (its pill's zones do the stepping).
+    fn focus_press(&self) -> impl Fn() + Clone + 'static {
+        let ui = self.ui.clone();
+        let path = self.path;
+        focus_only_press(move || ui.nav.focus_on(path))
+    }
+
+    /// The row of a control with `press` on it where [`Self::shell`]
+    /// would put the cell's confirm (a stepper's row only takes the
+    /// ring). The rest is the same: the ground of its state (the ring's
+    /// fill and edge, the accent bar on its left, the pointer's).
     /// Disabled it is shown at 40 % and takes nothing.
-    pub fn shell(&self, enabled: bool, height: f32) -> View {
+    pub fn shell_with(
+        &self,
+        enabled: bool,
+        height: f32,
+        press: impl Fn() + Clone + 'static,
+    ) -> View {
         let look = self.look(enabled);
         let border = {
             let look = look.clone();
@@ -188,7 +203,7 @@ impl Ctx {
             })
             .on_mouse_enter(move |_: &MouseEvent| enter())
             .on_mouse_leave(move |_: &MouseEvent| leave())
-            .on_press(self.press())
+            .on_press(press)
             .focusable(false)
             .child(
                 view()
@@ -198,6 +213,14 @@ impl Ctx {
                     .rounded(px(2.0))
                     .bg(accent),
             )
+    }
+
+    /// The row of a control: the ground of its state (the ring's fill and
+    /// edge, the accent bar on its left, the pointer's) and the press:
+    /// the ring comes here, then what Cross does on it. Disabled it is
+    /// shown at 40 % and takes nothing.
+    pub fn shell(&self, enabled: bool, height: f32) -> View {
+        self.shell_with(enabled, height, self.press())
     }
 }
 
@@ -295,8 +318,48 @@ fn chevron(left: bool) -> View {
         ))
 }
 
+/// A press that only moves the ring (`focus`): a stepper's row takes it
+/// and steps nowhere (its pill's zones do). Small and apart so a test
+/// can run it without a view.
+fn focus_only_press(focus: impl Fn() + Clone + 'static) -> impl Fn() + Clone + 'static {
+    move || focus()
+}
+
+/// A press on a stepper's pill zone: the ring comes to the row
+/// (`focus`), then `step` takes `delta` (the minus zone `-1`, the plus
+/// one `1`). Small and apart so a test can run it without a view.
+fn step_press(
+    focus: impl Fn() + Clone + 'static,
+    step: impl Fn(i32) + Clone + 'static,
+    delta: i32,
+) -> impl Fn() + Clone + 'static {
+    move || {
+        focus();
+        step(delta);
+    }
+}
+
+/// A half of a stepper's pill: its glyph over the pointer's ground, and
+/// its own press (it never reaches the row's).
+fn step_zone(glyph: &'static str, press: impl Fn() + Clone + 'static) -> View {
+    view()
+        .flex_none()
+        .w(px(32.0))
+        .h_full()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .cursor(Cursor::Pointer)
+        .hover(|s| s.bg(hover_bg()))
+        .active(|s| s.bg(press_bg()))
+        .on_press(press)
+        .focusable(false)
+        .child(label(glyph, 16.0, true))
+}
+
 /// A row that steps a number: Left / Right one step, L2 / R2 five, Cross
-/// one up.
+/// one up. The pill at its end steps under the pointer too (its minus
+/// and plus zones); a press on the row itself only moves the ring there.
 #[allow(clippy::too_many_arguments)]
 pub fn stepper(
     ui: &Ui,
@@ -308,20 +371,34 @@ pub fn stepper(
     step: impl Fn(i32) + Clone + 'static,
 ) -> View {
     let title: SharedString = text.into();
-    let ctx = Ctx::new(ui, bands, band, CellSpec::adjust(help, step));
-    ctx.shell(true, 44.0)
+    let ctx = Ctx::new(ui, bands, band, CellSpec::adjust(help, step.clone()));
+    let focus = ctx.focus_press();
+    let minus = step_press(focus.clone(), step.clone(), -1);
+    let plus = step_press(focus.clone(), step, 1);
+    ctx.shell_with(true, 44.0, focus)
         .child(name(move || title.clone()))
-        .child(chevron(true))
         .child(
             view()
                 .flex_none()
-                .w(px(84.0))
                 .flex_row()
                 .items_center()
-                .justify_center()
-                .child(value(shown)),
+                .h(px(30.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(crate::card_border())
+                .overflow_hidden()
+                .child(step_zone("\u{2212}", minus))
+                .child(
+                    view()
+                        .flex_none()
+                        .w(px(84.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .child(value(shown)),
+                )
+                .child(step_zone("+", plus)),
         )
-        .child(chevron(false))
 }
 
 /// A row that switches something: Cross flips it, and the word says
@@ -766,4 +843,86 @@ pub fn meter(
                 .child(view().h_full().rounded(px(3.0)).bg(tint).w(width)),
         )
         .child(label(fill, 12.0, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use super::*;
+
+    /// What a handler made under the test: the presses (the ring coming
+    /// to the row) and the deltas of the steps, in order. A stand-in for
+    /// the navigation and the row's step closure, which need the app's
+    /// reactive graph and cannot be built in a plain test.
+    struct Recorder {
+        presses: Rc<Cell<usize>>,
+        deltas: Rc<Cell<Vec<i32>>>,
+    }
+
+    impl Recorder {
+        fn new() -> Self {
+            Self {
+                presses: Rc::new(Cell::new(0)),
+                deltas: Rc::new(Cell::new(Vec::new())),
+            }
+        }
+
+        /// The focus-only press the row itself takes: the ring comes
+        /// here, nothing steps.
+        fn focus(&self) -> impl Fn() + Clone + 'static {
+            let presses = self.presses.clone();
+            move || presses.set(presses.get() + 1)
+        }
+
+        /// The step closure of a row.
+        fn step(&self) -> impl Fn(i32) + Clone + 'static {
+            let deltas = self.deltas.clone();
+            move |d| {
+                let mut seen = deltas.take();
+                seen.push(d);
+                deltas.set(seen);
+            }
+        }
+
+        /// How many presses came through.
+        fn press_count(&self) -> usize {
+            self.presses.get()
+        }
+
+        /// The deltas stepped so far.
+        fn stepped(&self) -> Vec<i32> {
+            self.deltas.take()
+        }
+    }
+
+    #[test]
+    fn the_minus_zone_steps_minus_one_once() {
+        let recorder = Recorder::new();
+        let press = step_press(recorder.focus(), recorder.step(), -1);
+        press();
+        assert_eq!(recorder.stepped(), vec![-1]);
+        assert_eq!(recorder.press_count(), 1, "the ring came to the row first");
+    }
+
+    #[test]
+    fn the_plus_zone_steps_one_once() {
+        let recorder = Recorder::new();
+        let press = step_press(recorder.focus(), recorder.step(), 1);
+        press();
+        assert_eq!(recorder.stepped(), vec![1]);
+        assert_eq!(recorder.press_count(), 1, "the ring came to the row first");
+    }
+
+    #[test]
+    fn the_rows_press_moves_only_the_ring() {
+        let recorder = Recorder::new();
+        // The row's press, as `Ctx::focus_press` builds it: focus alone,
+        // never a step (the stand-in stands in for `ui.nav.focus_on`).
+        let press = focus_only_press(recorder.focus());
+        press();
+        press();
+        assert_eq!(recorder.stepped(), Vec::<i32>::new(), "no step, ever");
+        assert_eq!(recorder.press_count(), 2);
+    }
 }
