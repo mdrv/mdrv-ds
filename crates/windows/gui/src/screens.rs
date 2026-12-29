@@ -253,21 +253,16 @@ fn small_cap(ui: &Ui, key: &'static str, k: NavKey) -> View {
 }
 
 /// The four directions in the pad's own shape: up above, left, down and
-/// right under it (each cap takes its own press).
+/// right under it (each cap takes its own press). The column is as wide
+/// as the bottom row, so centering alone puts up over down — no spacer,
+/// or the gap shifts the cap half a step sideways.
 fn move_cluster(ui: &Ui) -> View {
-    let spacer = || view().w(px(18.0));
     view()
         .flex_col()
         .items_center()
         .gap(px(2.0))
         .flex_shrink(0.0)
-        .child(
-            view()
-                .flex_row()
-                .gap(px(2.0))
-                .child(spacer())
-                .child(small_cap(ui, "\u{2191}", NavKey::Up)),
-        )
+        .child(small_cap(ui, "\u{2191}", NavKey::Up))
         .child(
             view()
                 .flex_row()
