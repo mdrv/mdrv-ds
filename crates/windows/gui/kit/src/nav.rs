@@ -690,6 +690,13 @@ pub struct Nav {
     hover: Signal<Option<(Path, bool)>>,
 }
 
+impl Default for Nav {
+    /// The navigation at rest, as [`Self::new`].
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Nav {
     /// Makes the navigation under the current owner (the app's root).
     pub fn new() -> Self {

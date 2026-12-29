@@ -1802,6 +1802,7 @@ dependencies = [
  "env_logger",
  "image",
  "log",
+ "mdrv-ds-kit",
  "nsh-base",
  "nsh-core",
  "nsh-platform-windows",
@@ -1812,6 +1813,14 @@ dependencies = [
  "tiny-skia 0.11.4",
  "toml",
  "toml_edit",
+]
+
+[[package]]
+name = "mdrv-ds-kit"
+version = "0.1.0"
+dependencies = [
+ "nsh-base",
+ "nsh-core",
 ]
 
 [[package]]

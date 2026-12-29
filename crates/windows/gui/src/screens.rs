@@ -388,13 +388,21 @@ fn count(
         move || SharedString::from(format!("{}{unit}", get(&k.get())))
     };
     let ui_step = ui.clone();
-    stepper(ui, b, band, text, help.to_owned(), value, move |d: i32| {
-        let now = get(&k.get());
-        let next = (now as i64 + step as i64 * d as i64).clamp(range.0 as i64, range.1 as i64);
-        if next != now as i64 {
-            write(&ui_step, next as u64);
-        }
-    })
+    stepper(
+        &ui.nav,
+        b,
+        band,
+        text,
+        help.to_owned(),
+        value,
+        move |d: i32| {
+            let now = get(&k.get());
+            let next = (now as i64 + step as i64 * d as i64).clamp(range.0 as i64, range.1 as i64);
+            if next != now as i64 {
+                write(&ui_step, next as u64);
+            }
+        },
+    )
 }
 
 /// A row that steps an amount with two decimals the config file holds.
@@ -416,13 +424,21 @@ fn amount(
         move || SharedString::from(format!("{:.2}", get(&k.get())))
     };
     let ui_step = ui.clone();
-    stepper(ui, b, band, text, help.to_owned(), value, move |d: i32| {
-        let now = get(&k.get());
-        let next = (now + step * d as f64).clamp(range.0, range.1);
-        if (next - now).abs() > 1e-9 {
-            write(&ui_step, format!("{next:.2}"));
-        }
-    })
+    stepper(
+        &ui.nav,
+        b,
+        band,
+        text,
+        help.to_owned(),
+        value,
+        move |d: i32| {
+            let now = get(&k.get());
+            let next = (now + step * d as f64).clamp(range.0, range.1);
+            if (next - now).abs() > 1e-9 {
+                write(&ui_step, format!("{next:.2}"));
+            }
+        },
+    )
 }
 
 // -------------------------------------------------------------- Now
@@ -532,7 +548,7 @@ fn now(ui: &Ui, page: usize) -> View {
 
     let band = b.band();
     let mouse = cycle(
-        ui,
+        &ui.nav,
         &mut b,
         band,
         "Mouse mode",
@@ -556,7 +572,7 @@ fn now(ui: &Ui, page: usize) -> View {
     );
     let band = b.band();
     let haptics = toggle(
-        ui,
+        &ui.nav,
         &mut b,
         band,
         "Haptics",
@@ -681,7 +697,7 @@ fn audio(ui: &Ui, page: usize) -> View {
         1 => {
             let band = b.band();
             col = col.child(toggle(
-                ui,
+                &ui.nav,
                 &mut b,
                 band,
                 "Pad audio over Bluetooth",
@@ -705,7 +721,7 @@ fn audio(ui: &Ui, page: usize) -> View {
             ));
             let band = b.band();
             col = col.child(toggle(
-                ui,
+                &ui.nav,
                 &mut b,
                 band,
                 "Send PC audio to the pad",
@@ -729,7 +745,7 @@ fn audio(ui: &Ui, page: usize) -> View {
             ));
             let band = b.band();
             col = col.child(toggle(
-                ui,
+                &ui.nav,
                 &mut b,
                 band,
                 "No microphone",
@@ -760,7 +776,7 @@ fn audio(ui: &Ui, page: usize) -> View {
         _ => {
             let band = b.band();
             col = col.child(cycle(
-                ui,
+                &ui.nav,
                 &mut b,
                 band,
                 "Headset route",
@@ -792,7 +808,7 @@ fn audio(ui: &Ui, page: usize) -> View {
             ));
             let band = b.band();
             col = col.child(cycle(
-                ui,
+                &ui.nav,
                 &mut b,
                 band,
                 "USB loudness curve",
@@ -824,7 +840,7 @@ fn audio(ui: &Ui, page: usize) -> View {
             ));
             let band = b.band();
             col = col.child(toggle(
-                ui,
+                &ui.nav,
                 &mut b,
                 band,
                 "Haptics",
@@ -908,10 +924,20 @@ fn chords(ui: &Ui, page: usize) -> View {
         };
         let text: SharedString = format!("PS + {}", BUTTON_LABELS[i]).into();
         let help = format!("What PS + {} does in a game.", BUTTON_LABELS[i]);
-        col = col.child(item(ui, &mut b, band, text, sub, help, 40.0, Vec::new(), {
-            let ui = ui.clone();
-            move || sheets::pick_action(&ui, button)
-        }));
+        col = col.child(item(
+            &ui.nav,
+            &mut b,
+            band,
+            text,
+            sub,
+            help,
+            40.0,
+            Vec::new(),
+            {
+                let ui = ui.clone();
+                move || sheets::pick_action(&ui, button)
+            },
+        ));
     }
     ui.nav.set_screen_bands(page, b.take(), 3);
     col
@@ -1016,7 +1042,7 @@ fn input(ui: &Ui, page: usize) -> View {
     if page == 0 {
         let band = b.band();
         col = col.child(cycle(
-            ui,
+            &ui.nav,
             &mut b,
             band,
             "Mouse mode",
@@ -1096,7 +1122,7 @@ fn input(ui: &Ui, page: usize) -> View {
     } else {
         let band = b.band();
         col = col.child(toggle(
-            ui,
+            &ui.nav,
             &mut b,
             band,
             "Keep the game in front",
@@ -1120,7 +1146,7 @@ fn input(ui: &Ui, page: usize) -> View {
         ));
         let band = b.band();
         col = col.child(cycle(
-            ui,
+            &ui.nav,
             &mut b,
             band,
             "PS button",
@@ -1389,7 +1415,7 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
             );
             trailing.push(meter(move || share, move || state).into_element());
             col = col.child(item(
-                ui,
+                &ui.nav,
                 &mut b,
                 band,
                 title,
@@ -1413,7 +1439,7 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
         for id in ignored.iter().take(ignored_shown) {
             let band = b.band();
             col = col.child(item(
-                ui,
+                &ui.nav,
                 &mut b,
                 band,
                 SharedString::from("Ignored pad"),
@@ -1475,7 +1501,7 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
     let band = b.band();
     if pad.p1 {
         col = col.child(unavailable(
-            ui,
+            &ui.nav,
             &mut b,
             band,
             "Player 1",
@@ -1485,7 +1511,7 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
         ));
     } else {
         col = col.child(action(
-            ui,
+            &ui.nav,
             &mut b,
             band,
             "Player 1",
@@ -1502,7 +1528,7 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
     let band = b.band();
     col = col.child(if live {
         action(
-            ui,
+            &ui.nav,
             &mut b,
             band,
             "Identify",
@@ -1595,7 +1621,9 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
                     }
                 }
             };
-            strip = strip.child(swatch(ui, &mut b, band, label, rgb, selected, help, run));
+            strip = strip.child(swatch(
+                &ui.nav, &mut b, band, label, rgb, selected, help, run,
+            ));
         }
         col = col.child(strip);
     } else {
@@ -1615,7 +1643,7 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
     if live && pad.model == "dualsense" && pad.brightness.is_some() {
         let band = b.band();
         col = col.child(stepper(
-            ui,
+            &ui.nav,
             &mut b,
             band,
             "LED brightness",
@@ -1640,8 +1668,7 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
     }
     if live && pad.model == "dualsense" && pad.pattern.is_some() {
         let band = b.band();
-        col = col.child(stepper(
-            ui,
+        col = col.child(stepper(&ui.nav,
             &mut b,
             band,
             "Player LEDs",
@@ -1685,7 +1712,7 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
             SharedString::from(current_name.clone())
         };
         action(
-            ui,
+            &ui.nav,
             &mut b,
             band,
             "Name",
@@ -1737,7 +1764,7 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
     let band = b.band();
     col = col.child(if live {
         action(
-            ui,
+            &ui.nav,
             &mut b,
             band,
             "Test rumble",
@@ -1767,7 +1794,7 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
     let band = b.band();
     if live && armed {
         col = col.child(action(
-            ui,
+            &ui.nav,
             &mut b,
             band,
             "Disconnect",
@@ -1787,7 +1814,7 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
         ));
         let band = b.band();
         col = col.child(action(
-            ui,
+            &ui.nav,
             &mut b,
             band,
             "Cancel",
@@ -1802,7 +1829,7 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
     } else {
         col = col.child(if live {
             action(
-                ui,
+                &ui.nav,
                 &mut b,
                 band,
                 "Disconnect",
@@ -1846,7 +1873,7 @@ fn waiting(
     verb: &'static str,
 ) -> View {
     unavailable(
-        ui,
+        &ui.nav,
         b,
         band,
         text,
@@ -1890,7 +1917,7 @@ fn main_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
     let mut col = column();
     let band = b.band();
     col = col.child(action(
-        ui,
+        &ui.nav,
         b,
         band,
         "Daemon",
@@ -1944,7 +1971,7 @@ fn main_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
         }
     };
     col = col.child(item(
-        ui,
+        &ui.nav,
         b,
         band,
         "Start at logon",
@@ -1963,7 +1990,7 @@ fn main_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
     ));
     let band = b.band();
     col = col.child(action(
-        ui,
+        &ui.nav,
         b,
         band,
         "Config file",
@@ -1974,7 +2001,7 @@ fn main_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
     ));
     let band = b.band();
     col = col.child(action(
-        ui,
+        &ui.nav,
         b,
         band,
         "Reload config",
@@ -1998,7 +2025,7 @@ fn main_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
     ));
     let band = b.band();
     col = col.child(action(
-        ui,
+        &ui.nav,
         b,
         band,
         "Restore backup",
@@ -2017,7 +2044,7 @@ fn main_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
     ));
     let band = b.band();
     col = col.child(cycle(
-        ui,
+        &ui.nav,
         b,
         band,
         "Theme",
@@ -2042,7 +2069,7 @@ fn main_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
     ));
     let band = b.band();
     col = col.child(toggle(
-        ui,
+        &ui.nav,
         b,
         band,
         "Circle to confirm",
@@ -2121,7 +2148,7 @@ fn log_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
         })
     };
     let ctx = Ctx::new(
-        ui,
+        &ui.nav,
         b,
         band,
         CellSpec::pressable(
@@ -2150,7 +2177,7 @@ fn log_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
         })
     };
     let ctx = Ctx::new(
-        ui,
+        &ui.nav,
         b,
         band,
         CellSpec::pressable("Copies the whole log.".to_owned(), run),
@@ -2175,7 +2202,7 @@ fn log_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
         })
     };
     let ctx = Ctx::new(
-        ui,
+        &ui.nav,
         b,
         band,
         CellSpec::pressable("Writes the log to gui-log.txt.".to_owned(), run),
@@ -2239,7 +2266,7 @@ fn toast_page(ui: &Ui, b: &mut Bands, page: usize) -> View {
     );
     let band = b.band();
     let position = cycle(
-        ui,
+        &ui.nav,
         b,
         band,
         "Shot toast position",
@@ -2286,7 +2313,7 @@ fn notify_toggle(
     let k2 = ui.knobs.clone();
     let ui_t = ui.clone();
     toggle(
-        ui,
+        &ui.nav,
         b,
         band,
         text,

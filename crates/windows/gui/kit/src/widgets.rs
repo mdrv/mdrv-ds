@@ -5,12 +5,13 @@
 //! a press reaches the innermost view that listens: a stepper's pill
 //! zones step on their own, and the row around them only takes the ring.
 
+use std::sync::Arc;
+
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
-use crate::hover_bg;
-use crate::nav::{Band, CellSpec, Path};
-use crate::ui::Ui;
+use crate::nav::{Band, CellSpec, Nav, Path};
+use crate::theme::{card_bg, card_border, hover_bg};
 
 /// The states of a control, strongest first: the ring, the pointer, the
 /// rest. A disabled control takes neither.
@@ -59,7 +60,7 @@ impl Bands {
 /// press moves the ring there and runs it.
 #[derive(Clone)]
 pub struct Ctx {
-    pub ui: Ui,
+    pub nav: Arc<Nav>,
     pub path: Path,
     /// A cell of the open panel (not of the screen under it).
     pub in_sheet: bool,
@@ -68,12 +69,12 @@ pub struct Ctx {
 impl Ctx {
     /// The next cell of `band`: `cell` says what Cross and the arrows do
     /// on it.
-    pub fn new(ui: &Ui, bands: &mut Bands, band: usize, cell: CellSpec) -> Self {
+    pub fn new(nav: &Arc<Nav>, bands: &mut Bands, band: usize, cell: CellSpec) -> Self {
         let (band, cell) = bands.push(band, cell);
         Self {
-            ui: ui.clone(),
+            nav: nav.clone(),
             path: Path {
-                tab: ui.nav.tab().get(),
+                tab: nav.tab().get(),
                 page: bands.page,
                 band,
                 cell,
@@ -83,29 +84,29 @@ impl Ctx {
     }
 
     /// The same for a cell of the open panel.
-    pub fn in_sheet(ui: &Ui, bands: &mut Bands, band: usize, cell: CellSpec) -> Self {
-        let mut ctx = Self::new(ui, bands, band, cell);
+    pub fn in_sheet(nav: &Arc<Nav>, bands: &mut Bands, band: usize, cell: CellSpec) -> Self {
+        let mut ctx = Self::new(nav, bands, band, cell);
         ctx.in_sheet = true;
         ctx
     }
 
     /// Whether the ring is on this cell.
     pub fn focused(&self) -> impl Fn() -> bool + Clone + 'static {
-        let ui = self.ui.clone();
+        let nav = self.nav.clone();
         let path = self.path;
         let in_sheet = self.in_sheet;
         move || {
             if in_sheet {
-                ui.nav.focused_in_sheet(path.band, path.cell)
+                nav.focused_in_sheet(path.band, path.cell)
             } else {
-                ui.nav.focused(path.page, path.band, path.cell)
+                nav.focused(path.page, path.band, path.cell)
             }
         }
     }
 
     fn look(&self, enabled: bool) -> impl Fn() -> Option<Look> + Clone + 'static {
         let focused = self.focused();
-        let ui = self.ui.clone();
+        let nav = self.nav.clone();
         let path = self.path;
         let in_sheet = self.in_sheet;
         move || {
@@ -113,7 +114,7 @@ impl Ctx {
                 None
             } else if focused() {
                 Some(Look::Focus)
-            } else if ui.nav.hovered(path, in_sheet) {
+            } else if nav.hovered(path, in_sheet) {
                 Some(Look::Hover)
             } else {
                 Some(Look::Rest)
@@ -123,20 +124,20 @@ impl Ctx {
 
     /// A press: the ring comes here, then what Cross does on it.
     fn press(&self) -> impl Fn() + Clone + 'static {
-        let ui = self.ui.clone();
+        let nav = self.nav.clone();
         let path = self.path;
         move || {
-            ui.nav.focus_on(path);
-            ui.nav.confirm();
+            nav.focus_on(path);
+            nav.confirm();
         }
     }
 
     /// The press of a stepper's row: the ring comes here and nothing else
     /// runs (its pill's zones do the stepping).
     fn focus_press(&self) -> impl Fn() + Clone + 'static {
-        let ui = self.ui.clone();
+        let nav = self.nav.clone();
         let path = self.path;
-        focus_only_press(move || ui.nav.focus_on(path))
+        focus_only_press(move || nav.focus_on(path))
     }
 
     /// The row of a control with `press` on it where [`Self::shell`]
@@ -155,7 +156,7 @@ impl Ctx {
             let look = look.clone();
             move || match look() {
                 Some(Look::Focus) => theme().ring,
-                _ => crate::card_border(),
+                _ => card_border(),
             }
         };
         let accent = {
@@ -166,15 +167,15 @@ impl Ctx {
             }
         };
         let enter = {
-            let ui = self.ui.clone();
+            let nav = self.nav.clone();
             let path = self.path;
             let in_sheet = self.in_sheet;
-            move || ui.nav.hover(path, in_sheet)
+            move || nav.hover(path, in_sheet)
         };
         let leave = {
-            let ui = self.ui.clone();
+            let nav = self.nav.clone();
             let path = self.path;
-            move || ui.nav.unhover(path)
+            move || nav.unhover(path)
         };
         view()
             .flex_row()
@@ -189,8 +190,8 @@ impl Ctx {
             .border_1()
             .bg(move || match look() {
                 Some(Look::Focus) => focus_bg(),
-                Some(Look::Hover) => crate::hover_bg(),
-                Some(Look::Rest) => crate::card_bg(),
+                Some(Look::Hover) => hover_bg(),
+                Some(Look::Rest) => card_bg(),
                 None => AdaptiveColor::TRANSPARENT,
             })
             .border_color(border)
@@ -362,7 +363,7 @@ fn step_zone(glyph: &'static str, press: impl Fn() + Clone + 'static) -> View {
 /// and plus zones); a press on the row itself only moves the ring there.
 #[allow(clippy::too_many_arguments)]
 pub fn stepper(
-    ui: &Ui,
+    nav: &Arc<Nav>,
     bands: &mut Bands,
     band: usize,
     text: impl Into<SharedString>,
@@ -371,7 +372,7 @@ pub fn stepper(
     step: impl Fn(i32) + Clone + 'static,
 ) -> View {
     let title: SharedString = text.into();
-    let ctx = Ctx::new(ui, bands, band, CellSpec::adjust(help, step.clone()));
+    let ctx = Ctx::new(nav, bands, band, CellSpec::adjust(help, step.clone()));
     let focus = ctx.focus_press();
     let minus = step_press(focus.clone(), step.clone(), -1);
     let plus = step_press(focus.clone(), step, 1);
@@ -385,7 +386,7 @@ pub fn stepper(
                 .h(px(30.0))
                 .rounded(px(8.0))
                 .border_1()
-                .border_color(crate::card_border())
+                .border_color(card_border())
                 .overflow_hidden()
                 .child(step_zone("\u{2212}", minus))
                 .child(
@@ -404,7 +405,7 @@ pub fn stepper(
 /// A row that switches something: Cross flips it, and the word says
 /// which way it is.
 pub fn toggle(
-    ui: &Ui,
+    nav: &Arc<Nav>,
     bands: &mut Bands,
     band: usize,
     text: impl Into<SharedString>,
@@ -413,7 +414,7 @@ pub fn toggle(
     flip: impl Fn() + 'static,
 ) -> View {
     let title: SharedString = text.into();
-    let ctx = Ctx::new(ui, bands, band, CellSpec::action(help, flip));
+    let ctx = Ctx::new(nav, bands, band, CellSpec::action(help, flip));
     let track = {
         let on = on.clone();
         move || {
@@ -482,7 +483,7 @@ pub fn toggle(
 /// other. `at` names the one shown.
 #[allow(clippy::too_many_arguments)]
 pub fn cycle(
-    ui: &Ui,
+    nav: &Arc<Nav>,
     bands: &mut Bands,
     band: usize,
     text: impl Into<SharedString>,
@@ -501,7 +502,7 @@ pub fn cycle(
             pick(next as usize);
         }
     };
-    let ctx = Ctx::new(ui, bands, band, CellSpec::adjust(help, step));
+    let ctx = Ctx::new(nav, bands, band, CellSpec::adjust(help, step));
     let shown = {
         let at = at.clone();
         move || SharedString::from(choices[at().min(choices.len() - 1)])
@@ -526,7 +527,7 @@ pub fn cycle(
 /// focus ring when the ring rests on it.
 #[allow(clippy::too_many_arguments)]
 pub fn swatch(
-    ui: &Ui,
+    nav: &Arc<Nav>,
     bands: &mut Bands,
     band: usize,
     text: &'static str,
@@ -535,19 +536,19 @@ pub fn swatch(
     help: impl Into<String>,
     run: impl Fn() + 'static,
 ) -> View {
-    let ctx = Ctx::new(ui, bands, band, CellSpec::action(help, run));
+    let ctx = Ctx::new(nav, bands, band, CellSpec::action(help, run));
     let look = ctx.look(true);
     let look2 = look.clone();
     let sel_border = selected.clone();
     let enter = {
-        let ui = ctx.ui.clone();
+        let nav = ctx.nav.clone();
         let path = ctx.path;
-        move || ui.nav.hover(path, false)
+        move || nav.hover(path, false)
     };
     let leave = {
-        let ui = ctx.ui.clone();
+        let nav = ctx.nav.clone();
         let path = ctx.path;
-        move || ui.nav.unhover(path)
+        move || nav.unhover(path)
     };
     view()
         .flex_col()
@@ -561,8 +562,8 @@ pub fn swatch(
         .border_1()
         .bg(move || match look() {
             Some(Look::Focus) => focus_bg(),
-            Some(Look::Hover) => crate::hover_bg(),
-            _ => crate::card_bg(),
+            Some(Look::Hover) => hover_bg(),
+            _ => card_bg(),
         })
         .border_color(move || match look2() {
             Some(Look::Focus) => theme().ring,
@@ -570,7 +571,7 @@ pub fn swatch(
                 if sel_border() {
                     theme().primary
                 } else {
-                    crate::card_border()
+                    card_border()
                 }
             }
         })
@@ -597,7 +598,7 @@ pub fn swatch(
 /// `sub` says what it does or how it stands (it may follow a signal).
 #[allow(clippy::too_many_arguments)]
 pub fn action(
-    ui: &Ui,
+    nav: &Arc<Nav>,
     bands: &mut Bands,
     band: usize,
     text: impl Into<SharedString>,
@@ -607,7 +608,7 @@ pub fn action(
     run: impl Fn() + 'static,
 ) -> View {
     let title: SharedString = text.into();
-    let ctx = Ctx::new(ui, bands, band, CellSpec::action(help, run));
+    let ctx = Ctx::new(nav, bands, band, CellSpec::action(help, run));
     ctx.shell(true, 44.0)
         .child(
             view()
@@ -625,7 +626,7 @@ pub fn action(
 /// 40 %, the ring may rest on it (its help says why), nothing presses it.
 #[allow(clippy::too_many_arguments)]
 pub fn unavailable(
-    ui: &Ui,
+    nav: &Arc<Nav>,
     bands: &mut Bands,
     band: usize,
     text: impl Into<SharedString>,
@@ -634,7 +635,7 @@ pub fn unavailable(
     verb: &'static str,
 ) -> View {
     let title: SharedString = text.into();
-    let ctx = Ctx::new(ui, bands, band, CellSpec::plain(&help.into()));
+    let ctx = Ctx::new(nav, bands, band, CellSpec::plain(&help.into()));
     ctx.shell(false, 44.0)
         .child(
             view()
@@ -692,7 +693,7 @@ pub fn press_bg() -> AdaptiveColor {
 /// it.
 #[allow(clippy::too_many_arguments)]
 pub fn item(
-    ui: &Ui,
+    nav: &Arc<Nav>,
     bands: &mut Bands,
     band: usize,
     text: impl IntoReactive<SharedString>,
@@ -702,7 +703,7 @@ pub fn item(
     trailing: Vec<AnyElement>,
     open: impl Fn() + 'static,
 ) -> View {
-    let ctx = Ctx::new(ui, bands, band, CellSpec::action(help, open));
+    let ctx = Ctx::new(nav, bands, band, CellSpec::action(help, open));
     let mut row = ctx.shell(true, height).child(
         view()
             .flex_1()

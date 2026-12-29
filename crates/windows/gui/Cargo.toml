@@ -9,12 +9,14 @@ publish = false
 # breaks wgpu-hal. Two workspaces, two target dirs — daemon builds stay
 # untouched by nsh evolution (same isolation mdrv-oq uses).
 [workspace]
+members = ["kit"]
 
 [[bin]]
 name = "mdrv-ds-launcher"
 path = "src/bin/launcher.rs"
 
 [dependencies]
+mdrv-ds-kit = { path = "kit" }
 nsh-core = "0.11.1"
 nsh-base = "0.11.1"
 serde = { version = "1", features = ["derive"] }

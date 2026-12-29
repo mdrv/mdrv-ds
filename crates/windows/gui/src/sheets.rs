@@ -6,13 +6,13 @@
 
 use std::sync::Arc;
 
+use mdrv_ds_kit::sheets::{choice, closed, closer, confirm, frame, heading, help, value};
 use nsh_core::element::desktop::quit;
-use nsh_core::element::input;
 use nsh_core::prelude::*;
 
-use crate::nav::{CellSpec, Picker, Sheet, SheetData};
+use crate::nav::{Picker, Sheet, SheetData};
 use crate::ui::Ui;
-use crate::widgets::{Bands, Ctx, ERROR, colored, label, themed};
+use crate::widgets::{Bands, themed};
 use crate::{CHORD_BUTTONS, Cmd, chord_set_and_reload};
 
 /// Opens the picker of what PS + `button` does.
@@ -75,64 +75,17 @@ fn panel(ui: &Ui) -> AnyElement {
     let page = ui.nav.sheet_page().get();
     match ui.nav.sheet().get() {
         Some(Sheet::Menu) => menu(ui),
-        Some(Sheet::Help) => help(ui, page),
+        Some(Sheet::Help) => help(&ui.nav, page),
         Some(Sheet::Picker) => picker(ui, page),
-        Some(Sheet::Confirm) => confirm(ui),
-        Some(Sheet::Value) => value(ui),
-        None => closed(ui),
+        Some(Sheet::Confirm) => confirm(&ui.nav),
+        Some(Sheet::Value) => {
+            let ui = ui.clone();
+            let nav = ui.nav.clone();
+            let value_input = ui.value_input;
+            value(&nav, &value_input, move |m| ui.report(m))
+        }
+        None => closed(&ui.nav),
     }
-}
-
-/// The box a panel is: on the body, a step above the cards.
-fn frame() -> View {
-    view()
-        .w(px(460.0))
-        .flex_col()
-        .flex_shrink(0.0)
-        .gap(px(8.0))
-        .p(px(16.0))
-        .rounded(px(12.0))
-        .border_1()
-        .border_color(themed(|t| t.ring))
-        .bg(themed(|t| t.popover))
-}
-
-fn heading(text: impl Into<SharedString>) -> impl IntoElement {
-    let text: SharedString = text.into();
-    colored(move || text.clone(), 15.0, themed(|t| t.foreground))
-}
-
-/// One choice of a panel: a row of `height` that Cross runs `run` on.
-fn choice(
-    ui: &Ui,
-    b: &mut Bands,
-    band: usize,
-    text: impl Into<SharedString>,
-    help: impl Into<String>,
-    height: f32,
-    run: Arc<dyn Fn()>,
-) -> View {
-    let text: SharedString = text.into();
-    let ctx = Ctx::in_sheet(ui, b, band, CellSpec::pressable(help.into(), run));
-    ctx.shell(true, height)
-        .child(label(move || text.clone(), 13.0, false))
-}
-
-fn closer(ui: &Ui, b: &mut Bands) -> View {
-    let band = b.band();
-    let run: Arc<dyn Fn()> = {
-        let ui = ui.clone();
-        Arc::new(move || ui.nav.close())
-    };
-    let ctx = Ctx::in_sheet(
-        ui,
-        b,
-        band,
-        CellSpec::pressable("Closes the panel.".to_owned(), run),
-    );
-    ctx.shell(true, 40.0)
-        .justify_center()
-        .child(label("Close", 13.0, false))
 }
 
 /// The menu of a screen (Options).
@@ -191,9 +144,9 @@ fn menu(ui: &Ui) -> AnyElement {
     let mut list = Vec::new();
     for (text, help, run) in items {
         let band = b.band();
-        list.push(choice(ui, &mut b, band, text, help, 40.0, run));
+        list.push(choice(&ui.nav, &mut b, band, text, help, 40.0, run));
     }
-    let close = closer(ui, &mut b);
+    let close = closer(&ui.nav, &mut b);
     ui.nav.set_sheet_bands(0, b.take(), 1);
     let mut col = frame().child(heading("Menu"));
     for row in list {
@@ -202,31 +155,9 @@ fn menu(ui: &Ui) -> AnyElement {
     col.child(close).into_element()
 }
 
-/// The help: what is focused and what the screen holds, then the keys
-/// (two pages).
-fn help(ui: &Ui, page: usize) -> AnyElement {
-    let Some(SheetData::Help { title, lines }) = ui.nav.data() else {
-        return closed(ui);
-    };
-    let mut b = Bands::new(page);
-    let close = closer(ui, &mut b);
-    ui.nav.set_sheet_bands(page, b.take(), 2);
-    let mut col = frame().child(heading(title.clone()));
-    // Page 0: the control and the screen. Page 1: the keys.
-    let shown: Vec<&String> = if page == 0 {
-        lines.iter().take(3).collect()
-    } else {
-        lines.iter().skip(3).collect()
-    };
-    for line in shown {
-        col = col.child(label(line.clone(), 13.0, false));
-    }
-    col.child(close).into_element()
-}
-
 fn picker(ui: &Ui, page: usize) -> AnyElement {
     let Some(SheetData::Picker { kind, subject }) = ui.nav.data() else {
-        return closed(ui);
+        return closed(&ui.nav);
     };
     match kind {
         Picker::Action => actions(ui, page, &subject),
@@ -236,7 +167,7 @@ fn picker(ui: &Ui, page: usize) -> AnyElement {
 /// What PS + `subject` (a chord button) does.
 fn actions(ui: &Ui, page: usize, subject: &str) -> AnyElement {
     let Some(button) = CHORD_BUTTONS.iter().copied().find(|b| *b == subject) else {
-        return closed(ui);
+        return closed(&ui.nav);
     };
     let current = ui
         .chords
@@ -300,7 +231,7 @@ fn actions(ui: &Ui, page: usize, subject: &str) -> AnyElement {
             text.clone()
         };
         let help = format!("PS + {button}: {text}.");
-        rows.push(choice(ui, &mut b, band, shown, help, 34.0, run));
+        rows.push(choice(&ui.nav, &mut b, band, shown, help, 34.0, run));
     }
     ui.nav.set_sheet_bands(page, b.take(), pages);
     let mut col = frame().child(heading(format!("PS + {button}   {}/{}", page + 1, pages)));
@@ -308,150 +239,4 @@ fn actions(ui: &Ui, page: usize, subject: &str) -> AnyElement {
         col = col.child(row);
     }
     col.into_element()
-}
-
-/// A question with two ways: Cancel is the ring's place to start on.
-fn confirm(ui: &Ui) -> AnyElement {
-    let Some(SheetData::Confirm {
-        verb,
-        subject,
-        note,
-        run,
-    }) = ui.nav.data()
-    else {
-        return closed(ui);
-    };
-    let mut b = Bands::new(0);
-    let band = b.band();
-    let cancel: Arc<dyn Fn()> = {
-        let ui = ui.clone();
-        Arc::new(move || ui.nav.close())
-    };
-    let ctx = Ctx::in_sheet(
-        ui,
-        &mut b,
-        band,
-        CellSpec::pressable("Leaves it as it is.".to_owned(), cancel),
-    );
-    let cancel_row = ctx
-        .shell(true, 40.0)
-        .flex_1()
-        .justify_center()
-        .child(label("Cancel", 13.0, false));
-    let ctx = Ctx::in_sheet(ui, &mut b, band, CellSpec::pressable(note.clone(), run));
-    let go_row = ctx
-        .shell(true, 40.0)
-        .flex_1()
-        .justify_center()
-        .child(colored(verb, 13.0, themed(|_| ERROR)));
-    ui.nav.set_sheet_bands(0, b.take(), 1);
-    frame()
-        .child(heading(verb))
-        .child(label(note, 13.0, false))
-        .child(label(subject, 12.0, true))
-        .child(
-            view()
-                .flex_row()
-                .flex_shrink(0.0)
-                .gap(px(8.0))
-                .child(cancel_row)
-                .child(go_row),
-        )
-        .into_element()
-}
-
-/// A line to type (the one text field of the dashboard).
-fn value(ui: &Ui) -> AnyElement {
-    let Some(SheetData::Value {
-        label: what,
-        value,
-        save,
-    }) = ui.nav.data()
-    else {
-        return closed(ui);
-    };
-    let draft = signal(value);
-    let mut b = Bands::new(0);
-    let band = b.band();
-    // The ring starts on Save (the first cell): Cross and Enter keep what
-    // was typed, Circle leaves it as it was.
-    let run: Arc<dyn Fn()> = {
-        let save = save.clone();
-        let ui = ui.clone();
-        let draft = draft.clone();
-        Arc::new(move || {
-            let msg = save(&draft.get());
-            ui.nav.close();
-            ui.report(msg);
-        })
-    };
-    let ctx = Ctx::in_sheet(
-        ui,
-        &mut b,
-        band,
-        CellSpec::pressable("Keeps what was typed.".to_owned(), run),
-    );
-    let save_row = ctx
-        .shell(true, 40.0)
-        .flex_1()
-        .justify_center()
-        .child(label("Save", 13.0, false));
-    let cancel: Arc<dyn Fn()> = {
-        let ui = ui.clone();
-        Arc::new(move || ui.nav.close())
-    };
-    let ctx = Ctx::in_sheet(
-        ui,
-        &mut b,
-        band,
-        CellSpec::pressable("Leaves it as it was.".to_owned(), cancel),
-    );
-    let cancel_row = ctx
-        .shell(true, 40.0)
-        .flex_1()
-        .justify_center()
-        .child(label("Cancel", 13.0, false));
-    ui.nav.set_sheet_bands(0, b.take(), 1);
-    let typed = draft.clone();
-    frame()
-        .child(heading(what))
-        .child(
-            view()
-                .flex_row()
-                .flex_shrink(0.0)
-                .items_center()
-                .h(px(36.0))
-                .px(px(10.0))
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(themed(|t| t.ring))
-                .bg(themed(|t| t.background))
-                .child(
-                    input()
-                        .flex_1()
-                        .element_ref(&ui.value_input)
-                        .value(draft)
-                        .on_change(move |line: &str| typed.set(line.to_owned())),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .flex_shrink(0.0)
-                .gap(px(8.0))
-                .child(cancel_row)
-                .child(save_row),
-        )
-        .into_element()
-}
-
-/// The moment between a panel closing and the screen showing again.
-fn closed(ui: &Ui) -> AnyElement {
-    let mut b = Bands::new(0);
-    let close = closer(ui, &mut b);
-    ui.nav.set_sheet_bands(0, b.take(), 1);
-    frame()
-        .child(heading("Nothing is open"))
-        .child(close)
-        .into_element()
 }

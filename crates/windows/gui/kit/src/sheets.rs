@@ -1,0 +1,239 @@
+//! The chrome a panel is drawn with: the box (`frame`), its `heading`,
+//! the `choice` rows, the `closer`, and the help, question, value and
+//! closed panels. A panel traps the ring: its bands are the moment's
+//! until it closes (Circle), and the footer lists its keys. What a
+//! panel shows and what its rows run stay with the app: the chrome
+//! takes the navigation and the bands, the app the content.
+
+use std::sync::Arc;
+
+use nsh_core::element::input;
+use nsh_core::prelude::*;
+
+use crate::nav::{CellSpec, Nav, SheetData};
+use crate::widgets::{Bands, Ctx, ERROR, colored, label, themed};
+
+/// The box a panel is: on the body, a step above the cards.
+pub fn frame() -> View {
+    view()
+        .w(px(460.0))
+        .flex_col()
+        .flex_shrink(0.0)
+        .gap(px(8.0))
+        .p(px(16.0))
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(themed(|t| t.ring))
+        .bg(themed(|t| t.popover))
+}
+
+pub fn heading(text: impl Into<SharedString>) -> impl IntoElement {
+    let text: SharedString = text.into();
+    colored(move || text.clone(), 15.0, themed(|t| t.foreground))
+}
+
+/// One choice of a panel: a row of `height` that Cross runs `run` on.
+pub fn choice(
+    nav: &Arc<Nav>,
+    b: &mut Bands,
+    band: usize,
+    text: impl Into<SharedString>,
+    help: impl Into<String>,
+    height: f32,
+    run: Arc<dyn Fn()>,
+) -> View {
+    let text: SharedString = text.into();
+    let ctx = Ctx::in_sheet(nav, b, band, CellSpec::pressable(help.into(), run));
+    ctx.shell(true, height)
+        .child(label(move || text.clone(), 13.0, false))
+}
+
+pub fn closer(nav: &Arc<Nav>, b: &mut Bands) -> View {
+    let band = b.band();
+    let run: Arc<dyn Fn()> = {
+        let nav = nav.clone();
+        Arc::new(move || nav.close())
+    };
+    let ctx = Ctx::in_sheet(
+        nav,
+        b,
+        band,
+        CellSpec::pressable("Closes the panel.".to_owned(), run),
+    );
+    ctx.shell(true, 40.0)
+        .justify_center()
+        .child(label("Close", 13.0, false))
+}
+
+/// The help: what is focused and what the screen holds, then the keys
+/// (two pages).
+pub fn help(nav: &Arc<Nav>, page: usize) -> AnyElement {
+    let Some(SheetData::Help { title, lines }) = nav.data() else {
+        return closed(nav);
+    };
+    let mut b = Bands::new(page);
+    let close = closer(nav, &mut b);
+    nav.set_sheet_bands(page, b.take(), 2);
+    let mut col = frame().child(heading(title.clone()));
+    // Page 0: the control and the screen. Page 1: the keys.
+    let shown: Vec<&String> = if page == 0 {
+        lines.iter().take(3).collect()
+    } else {
+        lines.iter().skip(3).collect()
+    };
+    for line in shown {
+        col = col.child(label(line.clone(), 13.0, false));
+    }
+    col.child(close).into_element()
+}
+
+/// A question with two ways: Cancel is the ring's place to start on.
+pub fn confirm(nav: &Arc<Nav>) -> AnyElement {
+    let Some(SheetData::Confirm {
+        verb,
+        subject,
+        note,
+        run,
+    }) = nav.data()
+    else {
+        return closed(nav);
+    };
+    let mut b = Bands::new(0);
+    let band = b.band();
+    let cancel: Arc<dyn Fn()> = {
+        let nav = nav.clone();
+        Arc::new(move || nav.close())
+    };
+    let ctx = Ctx::in_sheet(
+        nav,
+        &mut b,
+        band,
+        CellSpec::pressable("Leaves it as it is.".to_owned(), cancel),
+    );
+    let cancel_row = ctx
+        .shell(true, 40.0)
+        .flex_1()
+        .justify_center()
+        .child(label("Cancel", 13.0, false));
+    let ctx = Ctx::in_sheet(nav, &mut b, band, CellSpec::pressable(note.clone(), run));
+    let go_row = ctx
+        .shell(true, 40.0)
+        .flex_1()
+        .justify_center()
+        .child(colored(verb, 13.0, themed(|_| ERROR)));
+    nav.set_sheet_bands(0, b.take(), 1);
+    frame()
+        .child(heading(verb))
+        .child(label(note, 13.0, false))
+        .child(label(subject, 12.0, true))
+        .child(
+            view()
+                .flex_row()
+                .flex_shrink(0.0)
+                .gap(px(8.0))
+                .child(cancel_row)
+                .child(go_row),
+        )
+        .into_element()
+}
+
+/// A line to type (the one text field of the dashboard). `report` says
+/// what keeping the typed line did.
+pub fn value(
+    nav: &Arc<Nav>,
+    value_input: &ElementRef,
+    report: impl Fn(String) + Clone + 'static,
+) -> AnyElement {
+    let Some(SheetData::Value {
+        label: what,
+        value,
+        save,
+    }) = nav.data()
+    else {
+        return closed(nav);
+    };
+    let draft = signal(value);
+    let mut b = Bands::new(0);
+    let band = b.band();
+    // The ring starts on Save (the first cell): Cross and Enter keep what
+    // was typed, Circle leaves it as it was.
+    let run: Arc<dyn Fn()> = {
+        let save = save.clone();
+        let nav = nav.clone();
+        let draft = draft.clone();
+        Arc::new(move || {
+            let msg = save(&draft.get());
+            nav.close();
+            report(msg);
+        })
+    };
+    let ctx = Ctx::in_sheet(
+        nav,
+        &mut b,
+        band,
+        CellSpec::pressable("Keeps what was typed.".to_owned(), run),
+    );
+    let save_row = ctx
+        .shell(true, 40.0)
+        .flex_1()
+        .justify_center()
+        .child(label("Save", 13.0, false));
+    let cancel: Arc<dyn Fn()> = {
+        let nav = nav.clone();
+        Arc::new(move || nav.close())
+    };
+    let ctx = Ctx::in_sheet(
+        nav,
+        &mut b,
+        band,
+        CellSpec::pressable("Leaves it as it was.".to_owned(), cancel),
+    );
+    let cancel_row = ctx
+        .shell(true, 40.0)
+        .flex_1()
+        .justify_center()
+        .child(label("Cancel", 13.0, false));
+    nav.set_sheet_bands(0, b.take(), 1);
+    let typed = draft.clone();
+    frame()
+        .child(heading(what))
+        .child(
+            view()
+                .flex_row()
+                .flex_shrink(0.0)
+                .items_center()
+                .h(px(36.0))
+                .px(px(10.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(themed(|t| t.ring))
+                .bg(themed(|t| t.background))
+                .child(
+                    input()
+                        .flex_1()
+                        .element_ref(value_input)
+                        .value(draft)
+                        .on_change(move |line: &str| typed.set(line.to_owned())),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .flex_shrink(0.0)
+                .gap(px(8.0))
+                .child(cancel_row)
+                .child(save_row),
+        )
+        .into_element()
+}
+
+/// The moment between a panel closing and the screen showing again.
+pub fn closed(nav: &Arc<Nav>) -> AnyElement {
+    let mut b = Bands::new(0);
+    let close = closer(nav, &mut b);
+    nav.set_sheet_bands(0, b.take(), 1);
+    frame()
+        .child(heading("Nothing is open"))
+        .child(close)
+        .into_element()
+}

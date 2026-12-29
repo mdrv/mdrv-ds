@@ -4,10 +4,11 @@
 //! Chords, Input, Pads, System) that a pad, the keyboard and the pointer
 //! all drive (the design is `docs/gui-gamepad-design.md`). Nothing
 //! scrolls: a screen that does not fit is paged, and a footer names the
-//! keys of the moment. `nav.rs` is the focus the dashboard keeps (the
-//! engine's own focus stays out of it), `screens.rs` the screens,
-//! `sheets.rs` the panels over them, `widgets.rs` the controls and
-//! `ui.rs` what they share and the bridge from the pad.
+//! keys of the moment. The kit crate (`mdrv-ds-kit`) holds the
+//! navigation (the focus the dashboard keeps; the engine's own focus
+//! stays out of it) and the styled widgets; `screens.rs` the screens,
+//! `sheets.rs` the panels over them, and `ui.rs` what they share and
+//! the bridge from the pad.
 //!
 //! A std::thread owns the blocking pipe I/O (`\\.\pipe\mdrv-ds`, JSON
 //! lines v2) and writes into a `Cell`; a 16 ms tick carries the cell
@@ -23,7 +24,9 @@
 //! reload reply lists them under `pending`, and the line above the
 //! footer says "restart the daemon for: ...".
 
-use nsh_base::theme;
+use mdrv_ds_kit::nav;
+use mdrv_ds_kit::theme::{card_bg, card_border, hover_bg};
+use mdrv_ds_kit::widgets;
 use nsh_core::desktop::{TrayTitleRun, WindowAttributes, WindowFrameStyle, WindowKind};
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{
@@ -43,14 +46,12 @@ use toml_edit::DocumentMut;
 pub mod background;
 pub mod launcher;
 mod legend;
-mod nav;
 pub mod notice;
 mod screens;
 mod sheets;
 pub mod toast;
 mod ui;
 pub mod volume_card;
-mod widgets;
 
 pub const PIPE_NAME: &str = "\\\\.\\pipe\\mdrv-ds";
 pub const PROTO: u32 = 2;
@@ -1213,31 +1214,6 @@ fn apply_tray(
                 }
             }),
     );
-}
-
-// ----------------------------------------------------- ui helpers
-
-/// Hover surface for a chip or a row: one subtle step (~8% of the
-/// lightness axis), derived from the theme's own `secondary` token so
-/// it follows any theme. The default theme's `accent` equals
-/// `secondary` exactly (shadcn neutral), so it is useless as a hover.
-pub(crate) fn hover_bg() -> AdaptiveColor {
-    let s = theme().secondary;
-    AdaptiveColor::new(s.light.darken(0.08), s.dark.lighten(0.08))
-}
-
-/// Card fill: a clear step off the page in light (white-on-white cards have
-/// no edge), exactly `card` in dark where the page is already dark.
-pub(crate) fn card_bg() -> AdaptiveColor {
-    let c = theme().card;
-    AdaptiveColor::new(c.light.darken(0.055), c.dark)
-}
-
-/// Card hairline: one step darker than the page border in light so the
-/// card reads as a surface even before its fill is noticed.
-pub(crate) fn card_border() -> AdaptiveColor {
-    let b = theme().border;
-    AdaptiveColor::new(b.light.darken(0.05), b.dark)
 }
 
 // ---------------------------------------------------------- app
