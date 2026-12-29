@@ -479,7 +479,7 @@ latency. Capture before/after `nsh test examples/counter/App.tsx --trace` is una
   dashboard's System tab; see `crates/windows/docs/70-gui.md` ("State-change notices").
 - **Lightbar tuning:** per-pad DualSense LED brightness (0 dim / 1 medium /
   2 bright, default 2) and player-LED override (auto = slot pattern, or 0–7)
-  steppers on the Pads detail; they write the `[pads.pad."id"]` keys
+  number rows on the Pads detail; they write the `[pads.pad."id"]` keys
   `brightness` / `pattern` and ride the 500 ms style tick.
 - **Still open:** §9 hardware pass (one DualSense + one DS4), item 8 remainder,
   item 10, the Later list.

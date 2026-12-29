@@ -212,6 +212,7 @@ fn actions(ui: &Ui, page: usize, subject: &str) -> AnyElement {
                     ui.nav.open(SheetData::Value {
                         label: format!("PS + {button}").to_owned(),
                         value: current.clone(),
+                        default: None,
                         save: Arc::new(move |typed| {
                             chord_set_and_reload(button, Some(typed.trim()), &cmds)
                         }),

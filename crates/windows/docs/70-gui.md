@@ -111,6 +111,25 @@ PlayStation / Asian (○ selects, ✕ goes back) when true, Xbox (✕ selects, �
 goes back) when false. The footer glyphs and help text follow it; the keyboard
 never swaps (Enter confirms, Esc goes back). Also a toggle on the System tab.
 
+## Number rows
+
+Every knob row - volumes, haptic gain, trigger threshold, touch
+sensitivity, tap/long-press windows, pointer margin, toast opacity,
+low-battery level, notice hold and the two per-pad light rows - is the
+kit's `NumberInput`: a `[ - value + ]` pill whose minus and plus are
+separate pointer targets (a press anywhere else on the row only moves
+the ring; the old caret rows stepped on any click) and which dims at
+its limit. Under the pointer the row scrubs like Blender: press the
+row or the value zone and drag sideways, 12 px per step (Shift for
+36 px fine steps); the value follows the drag and exactly one config
+write lands at release. A plain click on the value zone opens the
+type-in sheet, which carries a "Default" row that writes the knob's
+default. Pad and keyboard behavior is unchanged: Left/Right one step,
+L2/R2 five, Cross one up. Touchpad note: the synthetic press lands
+about 60 px into the finger's travel, so start an upward drag from the
+left part of the row. The component and the dashboard's other shared
+controls live in the `mdrv-ds-kit` crate (`crates/windows/gui/kit`).
+
 ## System tab: Start at logon
 
 The System tab's first page keeps its daemon rows together: under
@@ -190,7 +209,7 @@ lightbar color as an accent strip under the tiles. The Pads detail adds
 lightbar swatches (including White and Custom hex entry), a Rename value
 sheet and an in-place two-step Disconnect that reverts after 5 s. For
 DualSense pads it also shows LED brightness (0 dim / 1 medium / 2 bright,
-default 2) and player-LED override steppers (auto = slot pattern, or
+default 2) and player-LED override number rows (auto = slot pattern, or
 0 off / 1-5 standard patterns / 6-7 alternate patterns); both write
 `[pads.pad."id"]` keys of the same names and ride the 500 ms style tick.
 

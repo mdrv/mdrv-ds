@@ -14,10 +14,11 @@ use crate::nav::{CellSpec, Sheet, Tab};
 use crate::sheets;
 use crate::ui::Ui;
 use crate::widgets::{
-    Action, Bands, Ctx, Cycle, ERROR, Item, OK, Stepper, Swatch, Toggle, Unavailable, WARN, banner,
-    colored, keycap, label, meter, themed, tile, title_button,
+    Action, Bands, Ctx, Cycle, ERROR, Item, OK, Swatch, Toggle, Unavailable, WARN, banner, colored,
+    keycap, label, meter, themed, tile, title_button,
 };
 use crate::{CHORD_BUTTONS, Cmd, PadSnapshot, Status, restart_daemon, toast_set_and_reload};
+use mdrv_ds_kit::number_input::NumberInput;
 use nsh_base::theme;
 
 /// What a screen holds, for the help panel.
@@ -368,7 +369,8 @@ fn p1_line(s: &Status) -> String {
     }
 }
 
-/// A row that steps a whole number the config file holds.
+/// A row that changes a whole number the config file holds: the arrows
+/// step it, a drag on the row scrubs it, a click on the value types it.
 #[allow(clippy::too_many_arguments)]
 fn count(
     ui: &Ui,
@@ -387,22 +389,59 @@ fn count(
         let k = k.clone();
         move || SharedString::from(format!("{}{unit}", get(&k.get())))
     };
-    let ui_step = ui.clone();
-    Stepper::new(text)
+    let ui_change = ui.clone();
+    let ui_click = ui.clone();
+    NumberInput::new(text)
         .help(help)
         .value(value)
-        .step(move |d: i32| {
+        .anchor(move || get(&k.get()) as f64)
+        .range(range.0 as f64, range.1 as f64)
+        .step(step as f64)
+        .format(move |at: f64| SharedString::from(format!("{}{unit}", at.round() as u64)))
+        .on_change(move |at: f64| {
             let now = get(&k.get());
-            let next = (now as i64 + step as i64 * d as i64).clamp(range.0 as i64, range.1 as i64);
+            let next = (at.round() as i64).clamp(range.0 as i64, range.1 as i64);
             if next != now as i64 {
-                write(&ui_step, next as u64);
+                write(&ui_change, next as u64);
             }
+        })
+        .click(move || {
+            let now = get(&k.get());
+            let default = get(&crate::ui::Knobs::default()).to_string();
+            let ui_save = ui_click.clone();
+            let ui_open = ui_click.clone();
+            #[allow(clippy::arc_with_non_send_sync)]
+            let save: Arc<dyn Fn(&str) -> String> = Arc::new(move |typed| {
+                let typed = typed.trim();
+                if typed.is_empty() {
+                    return "Type a number.".to_owned();
+                }
+                let Ok(next) = typed.parse::<u64>() else {
+                    return format!("{typed} is not a number.");
+                };
+                let next = next.clamp(range.0, range.1);
+                if next != get(&k.get()) {
+                    write(&ui_save, next);
+                }
+                String::new()
+            });
+            ui_open.nav.open_at(
+                crate::nav::SheetData::Value {
+                    label: text.to_owned(),
+                    value: now.to_string(),
+                    default: Some(default),
+                    save,
+                },
+                0,
+            );
         })
         .band(band)
         .mount(&ui.nav, b)
 }
 
-/// A row that steps an amount with two decimals the config file holds.
+/// A row that changes an amount with two decimals the config file
+/// holds: the arrows step it, a drag on the row scrubs it, a click on
+/// the value types it.
 #[allow(clippy::too_many_arguments)]
 fn amount(
     ui: &Ui,
@@ -420,16 +459,51 @@ fn amount(
         let k = k.clone();
         move || SharedString::from(format!("{:.2}", get(&k.get())))
     };
-    let ui_step = ui.clone();
-    Stepper::new(text)
+    let ui_change = ui.clone();
+    let ui_click = ui.clone();
+    NumberInput::new(text)
         .help(help)
         .value(value)
-        .step(move |d: i32| {
+        .anchor(move || get(&k.get()))
+        .range(range.0, range.1)
+        .step(step)
+        .format(move |at: f64| SharedString::from(format!("{at:.2}")))
+        .on_change(move |at: f64| {
             let now = get(&k.get());
-            let next = (now + step * d as f64).clamp(range.0, range.1);
+            let next = at.clamp(range.0, range.1);
             if (next - now).abs() > 1e-9 {
-                write(&ui_step, format!("{next:.2}"));
+                write(&ui_change, format!("{next:.2}"));
             }
+        })
+        .click(move || {
+            let now = get(&k.get());
+            let default = format!("{:.2}", get(&crate::ui::Knobs::default()));
+            let ui_save = ui_click.clone();
+            let ui_open = ui_click.clone();
+            #[allow(clippy::arc_with_non_send_sync)]
+            let save: Arc<dyn Fn(&str) -> String> = Arc::new(move |typed| {
+                let typed = typed.trim();
+                if typed.is_empty() {
+                    return "Type a number.".to_owned();
+                }
+                let Ok(next) = typed.parse::<f64>() else {
+                    return format!("{typed} is not a number.");
+                };
+                let next = next.clamp(range.0, range.1);
+                if (next - get(&k.get())).abs() > 1e-9 {
+                    write(&ui_save, format!("{next:.2}"));
+                }
+                String::new()
+            });
+            ui_open.nav.open_at(
+                crate::nav::SheetData::Value {
+                    label: text.to_owned(),
+                    value: format!("{now:.2}"),
+                    default: Some(default),
+                    save,
+                },
+                0,
+            );
         })
         .band(band)
         .mount(&ui.nav, b)
@@ -1576,6 +1650,7 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
                             crate::nav::SheetData::Value {
                                 label: "Lightbar color (#rrggbb)".to_owned(),
                                 value: start,
+                                default: None,
                                 save,
                             },
                             0,
@@ -1612,22 +1687,63 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
     // off the wire, so the rows stay hidden until one answers.
     if live && pad.model == "dualsense" && pad.brightness.is_some() {
         col = col.child(
-            Stepper::new("LED brightness")
+            NumberInput::new("LED brightness")
                 .help("How bright this pad's small lights are: 0 dim, 2 bright.")
                 .value({
                     let ui = ui.clone();
                     let id = id.to_owned();
                     move || SharedString::from(pad_brightness(&ui, &id).to_string())
                 })
-                .step({
+                .anchor({
                     let ui = ui.clone();
                     let id = id.to_owned();
-                    move |d: i32| {
+                    move || pad_brightness(&ui, &id) as f64
+                })
+                .range(0.0, 2.0)
+                .step(1.0)
+                .format(move |at: f64| SharedString::from((at.round() as i64).to_string()))
+                .on_change({
+                    let ui = ui.clone();
+                    let id = id.to_owned();
+                    move |at: f64| {
                         let now = pad_brightness(&ui, &id);
-                        let next = (now + d as i64).clamp(0, 2);
+                        let next = (at.round() as i64).clamp(0, 2);
                         if next != now {
                             pad_cmd(&ui, "brightness", &id, &next.to_string());
                         }
+                    }
+                })
+                .click({
+                    let ui = ui.clone();
+                    let id = id.to_owned();
+                    move || {
+                        let now = pad_brightness(&ui, &id);
+                        let ui_save = ui.clone();
+                        let id_save = id.clone();
+                        #[allow(clippy::arc_with_non_send_sync)]
+                        let save: Arc<dyn Fn(&str) -> String> = Arc::new(move |typed| {
+                            let typed = typed.trim();
+                            if typed.is_empty() {
+                                return "Type a number.".to_owned();
+                            }
+                            let Ok(next) = typed.parse::<u64>() else {
+                                return format!("{typed} is not a number.");
+                            };
+                            let next = next.clamp(0, 2);
+                            if next as i64 != pad_brightness(&ui_save, &id_save) {
+                                pad_cmd(&ui_save, "brightness", &id_save, &next.to_string());
+                            }
+                            String::new()
+                        });
+                        ui.nav.open_at(
+                            crate::nav::SheetData::Value {
+                                label: "LED brightness".to_owned(),
+                                value: now.to_string(),
+                                default: Some("2".to_owned()),
+                                save,
+                            },
+                            0,
+                        );
                     }
                 })
                 .mount(&ui.nav, &mut b),
@@ -1635,7 +1751,7 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
     }
     if live && pad.model == "dualsense" && pad.pattern.is_some() {
         col = col.child(
-            Stepper::new("Player LEDs")
+            NumberInput::new("Player LEDs")
                 .help(
                     "The little lights under the touchpad: Auto follows the player number, 0 hides them, 1-7 pick a shape.",
                 )
@@ -1651,12 +1767,27 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
                         })
                     }
                 })
-                .step({
+                .anchor({
                     let ui = ui.clone();
                     let id = id.to_owned();
-                    move |d: i32| {
+                    move || pad_pattern(&ui, &id) as f64
+                })
+                .range(-1.0, 7.0)
+                .step(1.0)
+                .format(move |at: f64| {
+                    let v = at.round() as i64;
+                    SharedString::from(if v < 0 {
+                        "Auto".to_owned()
+                    } else {
+                        v.to_string()
+                    })
+                })
+                .on_change({
+                    let ui = ui.clone();
+                    let id = id.to_owned();
+                    move |at: f64| {
                         let now = pad_pattern(&ui, &id);
-                        let next = (now + d as i64).clamp(-1, 7);
+                        let next = (at.round() as i64).clamp(-1, 7);
                         if next != now {
                             let v = if next < 0 {
                                 "auto".to_owned()
@@ -1665,6 +1796,55 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
                             };
                             pad_cmd(&ui, "pattern", &id, &v);
                         }
+                    }
+                })
+                .click({
+                    let ui = ui.clone();
+                    let id = id.to_owned();
+                    move || {
+                        let now = pad_pattern(&ui, &id);
+                        let ui_save = ui.clone();
+                        let id_save = id.clone();
+                        #[allow(clippy::arc_with_non_send_sync)]
+                        let save: Arc<dyn Fn(&str) -> String> = Arc::new(move |typed| {
+                            let typed = typed.trim();
+                            if typed.eq_ignore_ascii_case("auto") {
+                                if pad_pattern(&ui_save, &id_save) != -1 {
+                                    pad_cmd(&ui_save, "pattern", &id_save, "auto");
+                                }
+                                return String::new();
+                            }
+                            if typed.is_empty() {
+                                return "Type a number, or \"auto\".".to_owned();
+                            }
+                            let Ok(next) = typed.parse::<i64>() else {
+                                return format!("{typed} is not a number.");
+                            };
+                            let next = next.clamp(-1, 7);
+                            if next != pad_pattern(&ui_save, &id_save) {
+                                let v = if next < 0 {
+                                    "auto".to_owned()
+                                } else {
+                                    next.to_string()
+                                };
+                                pad_cmd(&ui_save, "pattern", &id_save, &v);
+                            }
+                            String::new()
+                        });
+                        let shown = if now < 0 {
+                            "Auto".to_owned()
+                        } else {
+                            now.to_string()
+                        };
+                        ui.nav.open_at(
+                            crate::nav::SheetData::Value {
+                                label: "Player LEDs".to_owned(),
+                                value: shown,
+                                default: Some("auto".to_owned()),
+                                save,
+                            },
+                            0,
+                        );
                     }
                 })
                 .mount(&ui.nav, &mut b),
@@ -1708,6 +1888,7 @@ fn pads(ui: &Ui, page: usize, detail: Option<&str>) -> View {
                         crate::nav::SheetData::Value {
                             label: "Pad name".to_owned(),
                             value: start,
+                            default: None,
                             save,
                         },
                         0,

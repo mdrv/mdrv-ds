@@ -101,6 +101,9 @@ pub enum SheetData {
     Value {
         label: String,
         value: String,
+        /// What it is when nothing changed it yet (`None`: no
+        /// "Default" row). Pressing the row writes this.
+        default: Option<String>,
         /// Saves what was typed and answers the line to show ("" = saved).
         save: Arc<dyn Fn(&str) -> String>,
     },

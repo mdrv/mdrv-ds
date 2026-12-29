@@ -43,30 +43,30 @@ daemon applies within ~2 s of `reload`; "pending" = needs a daemon restart;
 | 1 | Battery % + charge state | `Status.battery/charging` | push | status tile (number + bolt icon + color band) |
 | 1 | Master volume / mute card | `Status.volume/muted/volume_seq` | push | existing `volume_card.rs` overlay (unchanged) |
 | 1 | Shot toast card | `Status.shot_seq/path/err` | push | existing `toast.rs` overlay (unchanged) |
-| 2 | BT volume (pad amp %) | `Status.bt_volume` / `[bt].volume` | live | stepper |
-| 2 | USB volume | `Status.usb_volume` / `[usb].volume` | live | stepper |
+| 2 | BT volume (pad amp %) | `Status.bt_volume` / `[bt].volume` | live | number row |
+| 2 | USB volume | `Status.usb_volume` / `[usb].volume` | live | number row |
 | 2 | Jack state (plugged) | `Status.jack` | push | suffix inside Route row |
 | 2 | Effective route | `Status.route` / `[bt].route` | pending (restart) | cycle + restart note |
 | 3 | Haptics on/off | `Status.haptics` / `[bt].haptics` | pending | toggle + restart note |
-| 3 | Haptic gain 0.00–3.00 | `Status.haptic_gain` / `[bt].haptic_gain` | live | stepper (0.25) |
+| 3 | Haptic gain 0.00–3.00 | `Status.haptic_gain` / `[bt].haptic_gain` | live | number row (0.25) |
 | 3 | Touchpad mouse mode | `Status.touch_mode` / `[daemon].touch_mode` | live | cycle (also toggled by PS+R3) |
 | 3 | Forward on → device | `Status.forward/forward_device` | — | read-only row (+ "restart to change") |
 | 3 | Config valid / error | `Status.config_valid/config_error` | push | alert banner when invalid |
 | 3 | Daemon reachable | GUI pipe state (`Cell.connected`) | reconnect loop | header dot + banner when off |
 | 4 | P1 selection / pad management | `Status.pads[]` + `[pads].p1` | live (Make-P1 flip) | Pads tab: list + detail (§1.4) |
 | 4 | Chord bindings (13 buttons) | `[chords]` map | live | chord rows + action picker |
-| 4 | Chord trigger threshold % | `[chords].trigger_threshold` | live | stepper (5) |
+| 4 | Chord trigger threshold % | `[chords].trigger_threshold` | live | number row (5) |
 | 4 | Per-binding hold-repeat | `@delay/repeat` suffix | live | picker preset inside the chord picker |
 | 4 | Daemon restart | GUI action (`restart_daemon`) | — | action row (confirm) |
 | 4 | Reload config now | `reload` cmd | — | action row |
 | 4 | Open config file | GUI action (`open_path`) | — | action row |
 | 4 | Restore config backup | `config.toml.bak` | — | action row (confirm; destructive) |
 | 4 | Daemon log (200-line ring) | `Status` push `log` | push | paginated log page |
-| 4 | Shot toast opacity / position | `[capture].toast_opacity/toast_pos` | live | stepper (5) / cycle |
-| 4 | State-change notices | `[notify]` master + per-event switches, `battery_low`, `hold_ms` | live | two Notifications pages (toggles + steppers) |
+| 4 | Shot toast opacity / position | `[capture].toast_opacity/toast_pos` | live | number row (5) / cycle |
+| 4 | State-change notices | `[notify]` master + per-event switches, `battery_low`, `hold_ms` | live | two Notifications pages (toggles + number rows) |
 | 5 | Theme system→light→dark | GUI-only (`theme_mode`) | instant | cycle |
 | 5 | PS mode pass/swallow | `[ps].mode` | shim | cycle + "next game load" note |
-| 5 | Touch sensitivity | `[daemon].touch_sens` | live | stepper (0.25) |
+| 5 | Touch sensitivity | `[daemon].touch_sens` | live | number row (0.25) |
 | 5 | Focus guard | `[daemon].focus_guard` | pending | toggle |
 | **cfg** | `[input]` dz/curve, `[calibration].block`, `[daemon].margin/tap_ms/long_ms`, `[bt].audio/bitrate/no_mic/curve/forward_buffer_ms/forward_device`, `[usb].curve/forward_buffer_ms`, `[capture].dir/sound/sound_file`, `[launcher].exe/bg_fade_ms/delay_ms/repeat_ms/stick_threshold` | config file | mixed | **config-file only**, reached via "Open config file". Justification below. |
 
@@ -90,7 +90,7 @@ player ever needs mid-game.**
 | 3 | **Chords** | 13 chord rows (glyph + name + action summary), trigger threshold, action picker with repeat presets |
 | 4 | **Input** | mouse mode, touch sensitivity, focus guard |
 | 5 | **Pads** | the pads manager: list of connected pads plus an "Ignored pads" section (Re-enable), per-pad detail (Make P1, Identify, Rumble test, Disconnect, lightbar color + brightness + player-LED override, name, battery bar, badges) — §1.4 |
-| 6 | **System** | daemon row (restart, reload), config row (open, restore backup), theme; pages 2–5 = paginated daemon log, shot toast opacity/position, `[notify]` event switches, low-battery threshold + notice-hold steppers |
+| 6 | **System** | daemon row (restart, reload), config row (open, restore backup), theme; pages 2–5 = paginated daemon log, shot toast opacity/position, `[notify]` event switches, low-battery threshold + notice-hold number rows |
 
 Volume rows appear on both Now and Audio deliberately (Now = the mid-game subset;
 Audio = complete). They are the same cells, same ids — no state to sync.
@@ -308,9 +308,9 @@ confirms the pad left the connected list.
 Log controls: Pause, Copy, Save are cells in the log header band (40 px), not a
 separate row. As shipped the sketch's page 1 splits in two and two Notifications
 pages join it, for five System pages: 1 daemon/config/theme, 2 the paginated
-daemon log, 3 shot toast opacity stepper, shot toast position cycle plus a
+daemon log, 3 shot toast opacity number row, shot toast position cycle plus a
 read-only "shot folder" line, 4 the `[notify]` master switch and one toggle per
-event, 5 the low-battery toggle, threshold stepper (1–100 %, step 5) and notice
+event, 5 the low-battery toggle, threshold number row (1–100 %, step 5) and notice
 hold (600–10000 ms, step 200). (Old "Appearance" tab dissolves here.)
 
 ### 1.5 Modals (sheets)
@@ -355,7 +355,7 @@ is a cell; tiles/headers/pagers are cells only when they act.
   never moves between bands (that is Up/Down's job only). This is the Xbox-guide
   pattern; mixing "right at the row end jumps down" was rejected: it makes
   stepping through a 3-cell band overshoot into the next band.
-- **Adjustable cells** (stepper, toggle, cycle): Left/Right *adjusts the value*
+- **Adjustable cells** (number row, toggle, cycle): Left/Right *adjusts the value*
   instead of moving. The band has a single cell, so nothing is lost. This is the
   PS5 settings slider idiom (highlight the row, tap ←/→ to change it) and kills the
   two-step focus dance entirely.
@@ -372,7 +372,7 @@ holds unconditionally.**
 
 ### 2.2 What is focusable
 
-Cells: steppers, toggles, cycles, action rows (Restart/Reload/Open/Restore/Make-P1),
+Cells: number rows, toggles, cycles, action rows (Restart/Reload/Open/Restore/Make-P1),
 chord rows, picker rows, pager chips, log header chips, theme cycle, text inputs in
 sheets. Non-cells: headers, read-only status rows/tiles, separators, the tab strip
 (§2.3), the footer.
@@ -388,10 +388,14 @@ band does nothing (clamp). This removes an entire scope and a whole class of
 
 ### 2.4 Value adjustment details
 
-- Stepper: tap ←/→ = −1/+1 step (volumes ±1 %, threshold ±5, gain ±0.25,
+- Number row: tap ←/→ = −1/+1 step (volumes ±1 %, threshold ±5, gain ±0.25,
   opacity ±5). **L2/R2 = coarse ±5 steps** (volumes ±5 %, gain ±0.25 → ±1.00);
   triggers are analog but arrive as discrete events here — one press = one coarse
   step, no analog ramp.
+- Pointer scrub: press anywhere on the row or its value zone and drag
+  horizontally — 12 px per step, 36 with Shift; the value follows the drag live
+  and commits once at release. A click on the value zone opens the type-in
+  sheet, which carries a "Default" row.
 - Hold-repeat on ←/→: **initial 350 ms, then every 90 ms** (a touch faster than the
   launcher's 400/110 because steps are small).
 - Toggle: ←/→ or cross flips. Cycle: ←/→ steps through the option list (wraps);
@@ -583,13 +587,18 @@ value-changed (on/on-state)` + `error` where values can be invalid.
 - Label: 14 px `foreground`; value: 14 px `muted_foreground` right-aligned,
   tabular numbers; long values ellipsize.
 
-### 4.2 Stepper (numeric)
+### 4.2 Number row (numeric)
 
-One cell, layout `[−] value [+]`, buttons 28 × 28 radius 8, value 14 px tabular,
-min width 96. Focused row shows the buttons in `secondary`; tapping ←/→ flashes
-the touched button `press_bg()` for 80 ms (which side moved is visible), value
-tweens 120 ms. Bounds clamp with a 60 ms shake (2 px × 2) on the pressed button.
-Coarse L2/R2 shows `±5` superscript for 400 ms.
+One cell, layout `[−] value [+]`: a 30 px pill (radius 8, 1 px border) whose
+minus and plus zones are 32 px wide taps that dim at their limit; the value
+zone is 84 px, 14 px tabular. Under the pointer the row scrubs like Blender's
+number fields: press the row or the value zone and drag horizontally, 12 px per
+step (36 with Shift for fine steps); the value follows the drag live and
+commits exactly once at release. A plain click on the value zone opens the
+type-in sheet, which carries a "Default" row that writes the knob's default.
+Tapping ←/→ flashes the touched zone `press_bg()` for 80 ms (which side moved
+is visible), value tweens 120 ms. Bounds clamp. Coarse L2/R2 shows `±5`
+superscript for 400 ms.
 
 ### 4.3 Toggle
 
@@ -688,7 +697,7 @@ scale; a chip row's cross always acts on the focused chip, not the row.
 | Role | Size/weight | Usage |
 |---|---|---|
 | Title | 15 px / 600 | header product name |
-| Body / value | 14 px / 400, tabular numerals | rows, steppers |
+| Body / value | 14 px / 400, tabular numerals | rows, number rows |
 | List item | 13 px | chords, pads |
 | Caps label | 12 px / 500, +0.5 px tracking, uppercase | section headers, tile labels |
 | Small | 12 px | footer verbs, pager, log lines (log may drop to 11 px monospace) |
@@ -739,7 +748,7 @@ and `secondary` fills, not just `background`. No meaning lives in color alone
 | Transition | Duration/easing | Notes |
 |---|---|---|
 | Focus move (fill/border/bar) | 80 ms ease-out | never blocks input |
-| Value change (stepper) | 120 ms ease-out | instant on repeat holds |
+| Value change (number row) | 120 ms ease-out | instant on repeat holds |
 | Toggle knob | 120 ms ease-out | |
 | Sheet open/close | 160 ms ease-out / 120 ms ease-in | body dims 45 %; first frame skips if a nav event is already queued |
 | Window reshow (chord toggle) | 150 ms fade | focus already in place |
@@ -760,7 +769,7 @@ fill+border+bar, not by animation.
   stays where it is, footer dims pad chips + shows the keyboard line, warn banner
   "pad disconnected — keyboard active". Nothing auto-moves.
 - **Daemon off / protocol mismatch:** info banner "daemon not reachable" +
-  `Restart daemon` action cell gets focus on the System tab; all steppers disable
+  `Restart daemon` action cell gets focus on the System tab; all number rows disable
   (40 %) because their values are unreadable — disabled controls show *why* in help.
 - **Invalid config:** error banner with the ellipsized parse error; cross opens the
   value sheet with the full text; `Open config file` one Options-press away. The
@@ -775,7 +784,7 @@ fill+border+bar, not by animation.
 - **First-run focus:** Now tab, first cell; works identically with zero pads and a
   valid daemon because tiles are non-focusable and the banner replaces nothing.
 - **Repeat tuning:** nav repeat 400/110 ms (matches `[launcher]` conventions);
-  stepper adjust 350/90 ms; coarse L2/R2 single-step per press. Numbers are
+  number row adjust 350/90 ms; coarse L2/R2 single-step per press. Numbers are
   constants in one place, tunable later without touching layout.
 - **P1 changes while navigating:** no reset; new P1's events flow in; badge updates.
 - **Tray:** stays mouse-first (a tray menu is a pointer UI; the gamepad never
@@ -877,13 +886,13 @@ M1+M2 alone are a shippable gamepad-usable dashboard (Now covers the mid-game
 | Triangle = help sheet | triangle = theme; triangle = unused | console UIs use △ for context info; knob explanations live in config comments today and are unreachable from the couch |
 | Nav ignored while PS held (needs `ps_held` flag) | let nav run (chords and nav both fire); timing heuristic | PS+Left is a real chord (vd-left) — double-firing into the dashboard is exactly the confusion gamepad-first must kill; a 250 ms heuristic is a hack, the flag is one bool |
 | Touchpad click = cross | touchpad = mouse-mode toggle; unused | PS+R3 already owns mouse-mode; pad-click-as-confirm is the PS5 convention and costs nothing |
-| Advanced knobs config-file-only with "Open config file" | an Advanced tab with steppers for everything | typed/array knobs can't be pad-edited; restart-pending rare knobs would each need a restart-note row; the file is hot-reloaded and one press away |
+| Advanced knobs config-file-only with "Open config file" | an Advanced tab with number rows for everything | typed/array knobs can't be pad-edited; restart-pending rare knobs would each need a restart-note row; the file is hot-reloaded and one press away |
 | Keyboard fallback always parallel | pad-only, enable keyboard only when no pad | a mouse/keyboard user must never hit a dead UI; the same focus model serves both for free |
 | Keep `volume_card`/`toast` overlays as-is | redesign them into the dashboard | they are daemon-driven OS overlays shown while gaming, independent of the dashboard window; already correct |
 | Status tiles non-focusable | tiles as buttons opening detail screens | mid-game glance targets must not cost presses; detail lives in the footer badge and help |
 | Dedicated Pads tab (6 tabs) | richer band inside Input; actions inline per card row | device management is a first-class console surface (Switch HOME → Controllers, PS5 → Accessories); 6+ actions × 4 pads cannot fit inline without scroll; six labels still fit the strip comfortably |
 | Pads list → detail (two levels) | every action as a chip on every card | the space math (§1.4); detail matches PS5 Accessories per-device screens; the ○ hierarchy gives one clean way back |
-| Color = 8-swatch palette + hue/tone sheet | free RGB steppers; hex via keyboard; single hue strip | no free text is the hard rule; the PS5 player palette is the familiar vocabulary; 24 × 15° hue + 3 fixed tones covers custom without a color-science UI |
+| Color = 8-swatch palette + hue/tone sheet | free RGB number rows; hex via keyboard; single hue strip | no free text is the hard rule; the PS5 player palette is the familiar vocabulary; 24 × 15° hue + 3 fixed tones covers custom without a color-science UI |
 | Rename = preset picker (Player 1–4) + keyboard fallback | on-screen alphabet grid; hex-like free text | an alphabet grid is 30+ presses per word; presets cover the real case; keyboard entry remains for the rare case |
 | Disconnect/Forget confirm names the pad; default focus Cancel; "stays in Remembered" copy | immediate action; un-recoverable remove | destructive-but-reversible — the sheet says precisely what happens; naming the pad prevents wrong-pad accidents |
 | Pad disconnecting while viewed: detail stays, actions disable | auto-jump back to the list | auto-navigation steals agency mid-press; disabled rows + a warn banner report the change without moving focus |

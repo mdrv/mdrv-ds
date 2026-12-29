@@ -2,8 +2,9 @@
 //! focus ring when the navigation's path is on it, and its cell says what
 //! Cross and the arrows do on it (the footer repeats that). Nothing here
 //! is a stop of the engine's own focus (the dashboard keeps its own), and
-//! a press reaches the innermost view that listens: a stepper's pill
-//! zones step on their own, and the row around them only takes the ring.
+//! a press reaches the innermost view that listens: a number row's
+//! pill zones step and its value zone scrubs on their own, and the
+//! row around them only takes the ring.
 
 use std::sync::Arc;
 
@@ -132,16 +133,16 @@ impl Ctx {
         }
     }
 
-    /// The press of a stepper's row: the ring comes here and nothing else
-    /// runs (its pill's zones do the stepping).
-    fn focus_press(&self) -> impl Fn() + Clone + 'static {
+    /// The press of a number row: the ring comes here and nothing else
+    /// runs (its pill's zones step, its value zone scrubs).
+    pub(crate) fn focus_press(&self) -> impl Fn() + Clone + 'static {
         let nav = self.nav.clone();
         let path = self.path;
         focus_only_press(move || nav.focus_on(path))
     }
 
     /// The row of a control with `press` on it where [`Self::shell`]
-    /// would put the cell's confirm (a stepper's row only takes the
+    /// would put the cell's confirm (a number row only takes the
     /// ring). The rest is the same: the ground of its state (the ring's
     /// fill and edge, the accent bar on its left, the pointer's).
     /// Disabled it is shown at 40 % and takes nothing.
@@ -319,151 +320,11 @@ fn chevron(left: bool) -> View {
         ))
 }
 
-/// A press that only moves the ring (`focus`): a stepper's row takes it
-/// and steps nowhere (its pill's zones do). Small and apart so a test
-/// can run it without a view.
+/// A press that only moves the ring (`focus`): a number row takes it
+/// and does nothing more (its responders do the work). Small and
+/// apart so a test can run it without a view.
 fn focus_only_press(focus: impl Fn() + Clone + 'static) -> impl Fn() + Clone + 'static {
     move || focus()
-}
-
-/// A press on a stepper's pill zone: the ring comes to the row
-/// (`focus`), then `step` takes `delta` (the minus zone `-1`, the plus
-/// one `1`). Small and apart so a test can run it without a view.
-fn step_press(
-    focus: impl Fn() + Clone + 'static,
-    step: impl Fn(i32) + Clone + 'static,
-    delta: i32,
-) -> impl Fn() + Clone + 'static {
-    move || {
-        focus();
-        step(delta);
-    }
-}
-
-/// A half of a stepper's pill: its glyph over the pointer's ground, and
-/// its own press (it never reaches the row's).
-fn step_zone(glyph: &'static str, press: impl Fn() + Clone + 'static) -> View {
-    view()
-        .flex_none()
-        .w(px(32.0))
-        .h_full()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .cursor(Cursor::Pointer)
-        .hover(|s| s.bg(hover_bg()))
-        .active(|s| s.bg(press_bg()))
-        .on_press(press)
-        .focusable(false)
-        .child(label(glyph, 16.0, true))
-}
-
-/// A row that steps a number: Left / Right one step, L2 / R2 five, Cross
-/// one up. The pill at its end steps under the pointer too (its minus
-/// and plus zones); a press on the row itself only moves the ring there.
-///
-/// Build one with [`Stepper::new`] and its setters, then [`Stepper::mount`]
-/// puts its cell in a band and hands back the row.
-#[non_exhaustive]
-pub struct Stepper {
-    text: SharedString,
-    help: String,
-    shown: Arc<dyn Fn() -> SharedString>,
-    step: Arc<dyn Fn(i32)>,
-    band: Option<usize>,
-}
-
-impl Stepper {
-    /// A stepper with `text` as its name; the value shows nothing and a
-    /// step does nothing until the setters say otherwise.
-    pub fn new(text: impl Into<SharedString>) -> Self {
-        Self {
-            text: text.into(),
-            help: String::new(),
-            shown: Arc::new(|| SharedString::from("")),
-            step: Arc::new(|_| {}),
-            band: None,
-        }
-    }
-
-    /// What the stepper does, for the help panel.
-    pub fn help(mut self, help: impl Into<String>) -> Self {
-        self.help = help.into();
-        self
-    }
-
-    /// The value it shows beside its pill (a closure over the app's
-    /// state, so a step shows at once).
-    pub fn value(mut self, shown: impl Fn() -> SharedString + Clone + 'static) -> Self {
-        self.shown = Arc::new(shown);
-        self
-    }
-
-    /// What one step does: it takes `-1` from the minus zone (and Left),
-    /// `1` from the plus one (and Right; L2 / R2 five).
-    pub fn step(mut self, step: impl Fn(i32) + Clone + 'static) -> Self {
-        self.step = Arc::new(step);
-        self
-    }
-
-    /// Joins an existing band of `bands` instead of starting one of its
-    /// own (the default): for the controls a row shares.
-    pub fn band(mut self, band: usize) -> Self {
-        self.band = Some(band);
-        self
-    }
-
-    /// Adds the stepper's cell to a band of `bands` (a fresh one unless
-    /// [`Self::band`] named one) and hands back its row.
-    pub fn mount(self, nav: &Arc<Nav>, bands: &mut Bands) -> View {
-        let Self {
-            text,
-            help,
-            shown,
-            step,
-            band,
-        } = self;
-        let band = band.unwrap_or_else(|| bands.band());
-        let step_cell = {
-            let s = step.clone();
-            move |d: i32| s(d)
-        };
-        let ctx = Ctx::new(nav, bands, band, CellSpec::adjust(help, step_cell));
-        let focus = ctx.focus_press();
-        let minus = step_press(
-            focus.clone(),
-            {
-                let s = step.clone();
-                move |d: i32| s(d)
-            },
-            -1,
-        );
-        let plus = step_press(focus.clone(), move |d: i32| step(d), 1);
-        ctx.shell_with(true, 44.0, focus)
-            .child(name(move || text.clone()))
-            .child(
-                view()
-                    .flex_none()
-                    .flex_row()
-                    .items_center()
-                    .h(px(30.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(card_border())
-                    .overflow_hidden()
-                    .child(step_zone("\u{2212}", minus))
-                    .child(
-                        view()
-                            .flex_none()
-                            .w(px(84.0))
-                            .flex_row()
-                            .items_center()
-                            .justify_center()
-                            .child(value(move || shown())),
-                    )
-                    .child(step_zone("+", plus)),
-            )
-    }
 }
 
 /// A row that switches something: Cross flips it, and the word says
@@ -1282,78 +1143,44 @@ mod tests {
 
     use super::*;
 
-    /// What a handler made under the test: the presses (the ring coming
-    /// to the row) and the deltas of the steps, in order. A stand-in for
-    /// the navigation and the row's step closure, which need the app's
-    /// reactive graph and cannot be built in a plain test.
+    /// What a handler made under the test: the presses (the ring
+    /// coming to the row). A stand-in for the navigation, which
+    /// needs the app's reactive graph and cannot be built in a
+    /// plain test.
     struct Recorder {
         presses: Rc<Cell<usize>>,
-        deltas: Rc<Cell<Vec<i32>>>,
     }
 
     impl Recorder {
         fn new() -> Self {
             Self {
                 presses: Rc::new(Cell::new(0)),
-                deltas: Rc::new(Cell::new(Vec::new())),
             }
         }
 
-        /// The focus-only press the row itself takes: the ring comes
-        /// here, nothing steps.
+        /// The focus-only press the row itself takes: the ring
+        /// comes here, nothing else runs.
         fn focus(&self) -> impl Fn() + Clone + 'static {
             let presses = self.presses.clone();
             move || presses.set(presses.get() + 1)
-        }
-
-        /// The step closure of a row.
-        fn step(&self) -> impl Fn(i32) + Clone + 'static {
-            let deltas = self.deltas.clone();
-            move |d| {
-                let mut seen = deltas.take();
-                seen.push(d);
-                deltas.set(seen);
-            }
         }
 
         /// How many presses came through.
         fn press_count(&self) -> usize {
             self.presses.get()
         }
-
-        /// The deltas stepped so far.
-        fn stepped(&self) -> Vec<i32> {
-            self.deltas.take()
-        }
-    }
-
-    #[test]
-    fn the_minus_zone_steps_minus_one_once() {
-        let recorder = Recorder::new();
-        let press = step_press(recorder.focus(), recorder.step(), -1);
-        press();
-        assert_eq!(recorder.stepped(), vec![-1]);
-        assert_eq!(recorder.press_count(), 1, "the ring came to the row first");
-    }
-
-    #[test]
-    fn the_plus_zone_steps_one_once() {
-        let recorder = Recorder::new();
-        let press = step_press(recorder.focus(), recorder.step(), 1);
-        press();
-        assert_eq!(recorder.stepped(), vec![1]);
-        assert_eq!(recorder.press_count(), 1, "the ring came to the row first");
     }
 
     #[test]
     fn the_rows_press_moves_only_the_ring() {
         let recorder = Recorder::new();
-        // The row's press, as `Ctx::focus_press` builds it: focus alone,
-        // never a step (the stand-in stands in for `ui.nav.focus_on`).
+        // The row's press, as `Ctx::focus_press` builds it: focus
+        // alone (the stand-in stands in for `ui.nav.focus_on`; the
+        // zones and the drag are responders, tested in
+        // `number_input`).
         let press = focus_only_press(recorder.focus());
         press();
         press();
-        assert_eq!(recorder.stepped(), Vec::<i32>::new(), "no step, ever");
         assert_eq!(recorder.press_count(), 2);
     }
 }

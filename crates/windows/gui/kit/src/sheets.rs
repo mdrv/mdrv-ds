@@ -205,8 +205,9 @@ pub fn confirm(nav: &Arc<Nav>) -> AnyElement {
         .into_element()
 }
 
-/// A line to type (the one text field of the dashboard). `report` says
-/// what keeping the typed line did.
+/// A line to type (the one text field of the dashboard), a "Default"
+/// row when the data names what it came as, and the Save / Cancel
+/// band. `report` says what keeping the typed line did.
 pub fn value(
     nav: &Arc<Nav>,
     value_input: &ElementRef,
@@ -215,6 +216,7 @@ pub fn value(
     let Some(SheetData::Value {
         label: what,
         value,
+        default,
         save,
     }) = nav.data()
     else {
@@ -229,6 +231,7 @@ pub fn value(
         let save = save.clone();
         let nav = nav.clone();
         let draft = draft.clone();
+        let report = report.clone();
         Arc::new(move || {
             let msg = save(&draft.get());
             nav.close();
@@ -261,29 +264,57 @@ pub fn value(
         .flex_1()
         .justify_center()
         .child(label("Cancel", 13.0, false));
+    // The "Default" row, when the data names one: between the field
+    // and the Save / Cancel band, on the band after theirs (the ring
+    // never starts there), its press running the same
+    // save-close-report as Save with the default string.
+    let default_row = default.map(|at: String| {
+        let run: Arc<dyn Fn()> = {
+            let save = save.clone();
+            let nav = nav.clone();
+            let report = report.clone();
+            Arc::new(move || {
+                let msg = save(&at);
+                nav.close();
+                report(msg);
+            })
+        };
+        let band = b.band();
+        let ctx = Ctx::in_sheet(
+            nav,
+            &mut b,
+            band,
+            CellSpec::pressable("Writes it as it came.".to_owned(), run),
+        );
+        ctx.shell(true, 36.0)
+            .justify_center()
+            .child(label("Default", 13.0, false))
+    });
     nav.set_sheet_bands(0, b.take(), 1);
     let typed = draft.clone();
-    frame()
-        .child(heading(what))
-        .child(
-            view()
-                .flex_row()
-                .flex_shrink(0.0)
-                .items_center()
-                .h(px(36.0))
-                .px(px(10.0))
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(themed(|t| t.ring))
-                .bg(themed(|t| t.background))
-                .child(
-                    input()
-                        .flex_1()
-                        .element_ref(value_input)
-                        .value(draft)
-                        .on_change(move |line: &str| typed.set(line.to_owned())),
-                ),
-        )
+    let mut sheet = frame().child(heading(what)).child(
+        view()
+            .flex_row()
+            .flex_shrink(0.0)
+            .items_center()
+            .h(px(36.0))
+            .px(px(10.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(themed(|t| t.ring))
+            .bg(themed(|t| t.background))
+            .child(
+                input()
+                    .flex_1()
+                    .element_ref(value_input)
+                    .value(draft)
+                    .on_change(move |line: &str| typed.set(line.to_owned())),
+            ),
+    );
+    if let Some(row) = default_row {
+        sheet = sheet.child(row);
+    }
+    sheet
         .child(
             view()
                 .flex_row()
