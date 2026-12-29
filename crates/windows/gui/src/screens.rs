@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use nsh_core::prelude::*;
 
-use crate::nav::{CellSpec, Sheet, Tab};
+use crate::nav::{CellSpec, NavKey, Sheet, Tab};
 use crate::sheets;
 use crate::ui::{NOTICE_FRESH, Ui};
 use crate::widgets::{
@@ -119,9 +119,9 @@ fn strip(ui: &Ui) -> View {
         .h(px(40.0))
         .px(px(10.0))
         .gap(px(8.0))
-        .child(keycap("L1"))
+        .child(cap_button(ui, "L1", NavKey::L1))
         .child(tabs)
-        .child(keycap("R1"))
+        .child(cap_button(ui, "R1", NavKey::R1))
 }
 
 fn tab_chip(tab: Tab, ui: &Ui) -> View {
@@ -183,6 +183,101 @@ fn body(ui: &Ui) -> View {
         }))
 }
 
+/// One mouse-clickable entry of the footer's legend. Every press feeds a
+/// pad key to [`Ui::key`], so the mouse does exactly what the pad button
+/// would do (the ring moves, panels open, the window hides — one path).
+enum Hint {
+    /// A keycap and what it does; pressing them presses that pad key.
+    Key(&'static str, &'static str, NavKey),
+    /// Two caps sharing one caption: the adjust arrows, the L2 / R2 ±5.
+    Pair(&'static str, NavKey, &'static str, NavKey, &'static str),
+    /// The four directions, drawn in the pad's own shape.
+    Move,
+}
+
+/// A legend entry: the keycap and its caption take a press together.
+fn hint_button(ui: &Ui, key: &'static str, does: &'static str, k: NavKey) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .flex_shrink(0.0)
+        .rounded(px(6.0))
+        .hover(|s| s.bg(crate::hover_bg()))
+        .cursor(Cursor::Pointer)
+        .on_press({
+            let ui = ui.clone();
+            move || ui.key(k)
+        })
+        .focusable(false)
+        .child(keycap(key))
+        .child(label(does, 12.0, false))
+}
+
+/// A bare keycap that takes a press (the strip's L1 / R1, the pairs).
+fn cap_button(ui: &Ui, key: &'static str, k: NavKey) -> View {
+    view()
+        .flex_shrink(0.0)
+        .rounded(px(5.0))
+        .hover(|s| s.bg(crate::hover_bg()))
+        .cursor(Cursor::Pointer)
+        .on_press({
+            let ui = ui.clone();
+            move || ui.key(k)
+        })
+        .focusable(false)
+        .child(keycap(key))
+}
+
+/// One cap of the direction cluster: small, so the pad fits the footer.
+fn small_cap(ui: &Ui, key: &'static str, k: NavKey) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .flex_shrink(0.0)
+        .w(px(18.0))
+        .h(px(16.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(themed(|t| t.border))
+        .bg(themed(|t| t.card))
+        .hover(|s| s.bg(crate::hover_bg()))
+        .cursor(Cursor::Pointer)
+        .on_press({
+            let ui = ui.clone();
+            move || ui.key(k)
+        })
+        .focusable(false)
+        .child(label(key, 10.0, false))
+}
+
+/// The four directions in the pad's own shape: up above, left, down and
+/// right under it (each cap takes its own press).
+fn move_cluster(ui: &Ui) -> View {
+    let spacer = || view().w(px(18.0));
+    view()
+        .flex_col()
+        .items_center()
+        .gap(px(2.0))
+        .flex_shrink(0.0)
+        .child(
+            view()
+                .flex_row()
+                .gap(px(2.0))
+                .child(spacer())
+                .child(small_cap(ui, "\u{2191}", NavKey::Up)),
+        )
+        .child(
+            view()
+                .flex_row()
+                .gap(px(2.0))
+                .child(small_cap(ui, "\u{2190}", NavKey::Left))
+                .child(small_cap(ui, "\u{2193}", NavKey::Down))
+                .child(small_cap(ui, "\u{2192}", NavKey::Right)),
+        )
+}
+
 /// The footer lists the keys of the moment; at its right, who is P1.
 fn footer(ui: &Ui) -> View {
     let keys = {
@@ -210,8 +305,19 @@ fn footer(ui: &Ui) -> View {
             if fresh && !note.is_empty() {
                 row = row.child(label(move || note.clone(), 12.0, false));
             } else {
-                for (key, does) in hints(&ui) {
-                    row = row.child(keycap(key)).child(label(does, 12.0, false));
+                for hint in hints(&ui) {
+                    match hint {
+                        Hint::Key(key, does, k) => {
+                            row = row.child(hint_button(&ui, key, does, k));
+                        }
+                        Hint::Pair(a, ak, b, bk, does) => {
+                            row = row
+                                .child(cap_button(&ui, a, ak))
+                                .child(cap_button(&ui, b, bk))
+                                .child(label(does, 12.0, false));
+                        }
+                        Hint::Move => row = row.child(move_cluster(&ui)),
+                    }
                 }
             }
             row
@@ -236,54 +342,59 @@ fn footer(ui: &Ui) -> View {
         ))
 }
 
-/// The keys of the moment and what they do. Nothing pages any more,
-/// so there is no "Page" hint; adjust cells keep L2 / R2 for ±5.
-fn hints(ui: &Ui) -> Vec<(&'static str, &'static str)> {
+/// The keys of the moment and what they do, each entry clickable: a press
+/// feeds the pad key to the nav. Nothing pages any more, so there is no
+/// "Page" hint; adjust cells keep L2 / R2 for ±5.
+fn hints(ui: &Ui) -> Vec<Hint> {
     let mut v = Vec::new();
     // PlayStation layout (the default): ○ selects, ✕ goes back. Off: the
-    // Xbox layout, ✕ selects and ○ goes back.
+    // Xbox layout, ✕ selects and ○ goes back. The daemon swaps the pad's
+    // physical buttons for that knob; the GUI only picks the glyphs here —
+    // the nav keys stand for the actions themselves.
     let circle_confirm = ui.knobs.get().circle_confirm;
-    let choose = if circle_confirm {
-        "\u{25cb}"
+    let (choose, back) = if circle_confirm {
+        ("\u{25cb}", "\u{2715}")
     } else {
-        "\u{2715}"
-    };
-    let back = if circle_confirm {
-        "\u{2715}"
-    } else {
-        "\u{25cb}"
+        ("\u{2715}", "\u{25cb}")
     };
     if let Some(kind) = ui.nav.sheet().get() {
         if kind == Sheet::Value {
-            v.push(("\u{23ce}", "Save"));
-            v.push((back, "Cancel"));
+            v.push(Hint::Key("\u{23ce}", "Save", NavKey::Confirm));
+            v.push(Hint::Key(back, "Cancel", NavKey::Circle));
             return v;
         }
-        v.push(("\u{2191}\u{2193}\u{2190}\u{2192}", "Move"));
-        v.push((choose, "Choose"));
-        v.push((back, "Close"));
+        v.push(Hint::Move);
+        v.push(Hint::Key(choose, "Choose", NavKey::Confirm));
+        v.push(Hint::Key(back, "Close", NavKey::Circle));
         return v;
     }
     let cell = ui.nav.cell();
     if cell.as_ref().is_some_and(|c| c.adjust.is_some()) {
-        v.push(("\u{2190}\u{2192}", "Adjust"));
-        v.push(("L2 R2", "\u{00b1}5"));
+        v.push(Hint::Pair(
+            "\u{2190}",
+            NavKey::Left,
+            "\u{2192}",
+            NavKey::Right,
+            "Adjust",
+        ));
+        v.push(Hint::Pair("L2", NavKey::L2, "R2", NavKey::R2, "\u{00b1}5"));
     } else {
-        v.push(("\u{2191}\u{2193}\u{2190}\u{2192}", "Move"));
+        v.push(Hint::Move);
         if cell.as_ref().is_some_and(|c| c.confirm.is_some()) {
-            v.push((choose, "Select"));
+            v.push(Hint::Key(choose, "Select", NavKey::Confirm));
         }
     }
-    v.push((
+    v.push(Hint::Key(
         back,
         if ui.nav.detail().get().is_some() {
             "Back"
         } else {
             "Hide"
         },
+        NavKey::Circle,
     ));
-    v.push(("\u{25b3}", "Help"));
-    v.push(("\u{2261}", "Menu"));
+    v.push(Hint::Key("\u{25b3}", "Help", NavKey::Triangle));
+    v.push(Hint::Key("\u{2261}", "Menu", NavKey::Options));
     v
 }
 
