@@ -110,6 +110,8 @@ needs a decimal point (`1.0`), bools `true`/`false`.
 PlayStation / Asian (○ selects, ✕ goes back) when true, Xbox (✕ selects, ○
 goes back) when false. The footer glyphs and help text follow it; the keyboard
 never swaps (Enter confirms, Esc goes back). Also a toggle on the System tab.
+The launcher grid follows it too: the selecting face button launches a game
+there, the other one backs out.
 
 ## Number rows
 

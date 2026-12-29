@@ -781,11 +781,12 @@ style = 'auto'
 #   pattern = 'auto'      # DualSense player LEDs: 'auto' | 0 (off) | 1-7
 
 [gui]
-# The dashboard's pad layout. 'circle_confirm = true' (default) is the
-# PlayStation / Asian layout: Circle (○) selects, Cross (✕) goes back.
-# false is the Xbox layout: Cross selects, Circle goes back. The keyboard
-# never swaps (Enter confirms, Esc goes back). Also a toggle on the
-# dashboard's System screen.
+# The dashboard's and launcher's pad layout. 'circle_confirm = true'
+# (default) is the PlayStation / Asian layout: Circle (○) selects,
+# Cross (✕) goes back - in the dashboard and in the launcher grid.
+# false is the Xbox layout: Cross selects, Circle goes back. The
+# keyboard never swaps (Enter confirms, Esc goes back). Also a toggle
+# on the dashboard's System screen.
 circle_confirm = true
 
 [notify]

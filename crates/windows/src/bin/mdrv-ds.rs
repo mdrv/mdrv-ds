@@ -1503,7 +1503,12 @@ fn pad_reader(
                     ));
                 }
                 if nav_on {
-                    for vk in nav.lock().unwrap().step(&buf[..n], shape, &cfg.launcher) {
+                    for vk in nav.lock().unwrap().step(
+                        &buf[..n],
+                        shape,
+                        &cfg.launcher,
+                        cfg.gui.circle_confirm,
+                    ) {
                         std::thread::spawn(move || mdrv_ds::ffi::send_key(vk));
                     }
                 }
