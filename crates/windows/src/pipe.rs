@@ -66,8 +66,10 @@ pub struct PadSnapshot {
 }
 
 /// Live snapshot of everything the GUI dashboard shows. Serialized as
-/// the `status` object of a `status` event.
-#[derive(Serialize, Clone, PartialEq)]
+/// the `status` object of a `status` event. `Deserialize` exists for
+/// the compat tests (older daemons push fewer fields); the daemon is
+/// the only wire sender.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct Status {
     pub pad: bool,
     /// "bt" | "usb" | "" (no pad)
@@ -130,6 +132,12 @@ pub struct Status {
     /// Daemon capabilities the dashboard can rely on (e.g. "pad").
     #[serde(default)]
     pub caps: Vec<String>,
+    /// True while the daemon's logon scheduled task is registered.
+    #[serde(default)]
+    pub autostart: bool,
+    /// True while the GUI's logon scheduled task is registered.
+    #[serde(default)]
+    pub autostart_gui: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -179,6 +187,8 @@ impl Default for Shared {
                 pads: Vec::new(),
                 ignored_pads: Vec::new(),
                 caps: Vec::new(),
+                autostart: false,
+                autostart_gui: false,
             }),
             version: AtomicU64::new(0),
         }
@@ -828,6 +838,7 @@ pub fn collect_status(cfg_path: &std::path::Path) -> Status {
     let charging = first.and_then(|p| p.charging.clone());
     let shot = last_shot();
     let vol = volume_state();
+    let auto = crate::autostart::cached();
     Status {
         pad,
         transport,
@@ -858,6 +869,8 @@ pub fn collect_status(cfg_path: &std::path::Path) -> Status {
         pads,
         ignored_pads: ignored_list(),
         caps: vec!["pad".to_owned()],
+        autostart: auto.daemon,
+        autostart_gui: auto.gui,
     }
 }
 
@@ -1370,6 +1383,9 @@ pub fn spawn(
     shot: Box<dyn Fn() + Send>,
     action: ActionCb,
 ) {
+    // One-time autostart query so the first status carries real flags
+    // (a schtasks spawn is fine here, never in the push loop).
+    crate::autostart::refresh();
     let srv = Arc::new(Srv {
         shared,
         reload: Mutex::new(reload),
@@ -1520,7 +1536,13 @@ fn pad_error(cmd: &str, what: &str, msg: &str) -> serde_json::Value {
 fn dispatch(srv: &Srv, m: &In) -> serde_json::Value {
     let cmd = m.cmd.as_str();
     match cmd {
-        "get-status" => out_status(&srv.shared.status.lock().unwrap()),
+        "get-status" => {
+            // Connect-time refresh: cheap enough here, and the reply
+            // carries live flags. The periodic push path keeps
+            // serving the cache spawn-free.
+            crate::autostart::refresh();
+            out_status(&srv.shared.status.lock().unwrap())
+        }
         "reload" => out_reload(&(srv.reload.lock().unwrap())()),
         "shot" => {
             // Same path the PS+Share chord takes (run_action's Capture
@@ -1541,6 +1563,31 @@ fn dispatch(srv: &Srv, m: &In) -> serde_json::Value {
                 "ok": true,
                 "spec": crate::chords::binding_spec(&a, rep)
             })
+        }
+        // `{"v":2,"cmd":"autostart","value":"on"|"off"|"status"}`:
+        // register/remove the logon tasks or report them. A change
+        // rebuilds + pushes the status through the same path the
+        // `reload` arm uses, so every connected GUI sees the new flags.
+        "autostart" => {
+            let r = match m.value.as_str() {
+                "on" => crate::autostart::enable().map(|_| ()),
+                "off" => crate::autostart::disable(),
+                "" | "status" => Ok(()),
+                _ => return pad_error(cmd, "bad-value", "usage: autostart on|off"),
+            };
+            match r {
+                Ok(()) => {
+                    let t = crate::autostart::refresh();
+                    (srv.reload.lock().unwrap())();
+                    serde_json::json!({
+                        "event": "autostart",
+                        "ok": true,
+                        "on": t.daemon,
+                        "gui": t.gui
+                    })
+                }
+                Err(e) => pad_error(cmd, "schtasks", &e),
+            }
         }
         "ping" => serde_json::json!({ "event": "pong" }),
         "nav-on" | "nav-off" => {
@@ -1837,6 +1884,8 @@ mod tests {
             pads: Vec::new(),
             ignored_pads: Vec::new(),
             caps: Vec::new(),
+            autostart: true,
+            autostart_gui: false,
         };
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v["transport"], "bt");
@@ -1850,6 +1899,8 @@ mod tests {
         assert_eq!(v["muted"], false);
         assert_eq!(v["shot_seq"], 1);
         assert!(v["pads"].as_array().unwrap().is_empty());
+        assert_eq!(v["autostart"], true);
+        assert_eq!(v["autostart_gui"], false);
         // Battery is absent (null) until the pad reports one.
         let empty = Status {
             battery: None,
@@ -1858,6 +1909,63 @@ mod tests {
         };
         let e = serde_json::to_value(&empty).unwrap();
         assert!(e["battery"].is_null() && e["charging"].is_null());
+    }
+
+    /// Autostart flags round-trip: an older daemon's status JSON
+    /// without the two keys deserializes with both false, and
+    /// collect_status always serializes both keys with the machine's
+    /// real (refreshed) registration state.
+    #[test]
+    fn status_autostart_round_trips() {
+        let s = Status {
+            pad: false,
+            transport: String::new(),
+            model: String::new(),
+            jack: false,
+            route: String::new(),
+            bt_volume: 0,
+            usb_volume: 0,
+            forward: false,
+            forward_device: String::new(),
+            haptics: false,
+            haptic_gain: 1.0,
+            config_valid: true,
+            config_error: String::new(),
+            battery: None,
+            charging: None,
+            touch_mode: String::new(),
+            shot_seq: 0,
+            shot_path: String::new(),
+            shot_err: String::new(),
+            volume_seq: 0,
+            volume: 0,
+            muted: false,
+            pads: Vec::new(),
+            ignored_pads: Vec::new(),
+            caps: Vec::new(),
+            autostart: true,
+            autostart_gui: true,
+        };
+        let mut v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["autostart"], true);
+        assert_eq!(v["autostart_gui"], true);
+        // An older daemon pushes neither key: serde defaults keep both
+        // false so updated GUIs stay whole.
+        v.as_object_mut().unwrap().remove("autostart");
+        v.as_object_mut().unwrap().remove("autostart_gui");
+        let back: Status = serde_json::from_value(v).unwrap();
+        assert!(!back.autostart);
+        assert!(!back.autostart_gui);
+
+        // collect_status carries the machine's real flags: a schtasks
+        // query is fine at connect time (get-status), never in the
+        // periodic push path, which reads the same cache.
+        crate::autostart::refresh();
+        let st = collect_status(std::path::Path::new("Z:\\nonexistent-mdrv-ds.toml"));
+        let sv = serde_json::to_value(&st).unwrap();
+        let t = crate::autostart::cached();
+        assert_eq!(sv["autostart"], t.daemon);
+        assert_eq!(sv["autostart_gui"], t.gui);
     }
 
     #[test]

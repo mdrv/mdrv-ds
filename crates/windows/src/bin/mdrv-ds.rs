@@ -121,8 +121,8 @@ fn usage() {
              native range               guided Sony range calibration (0x82)\n\
              reboot                     reboot the pad (applies pending NVS state)\n\
            selftest                   end-to-end hook verification\n\
-           autostart on|off|status    register/remove the daemon at logon\n\
-                                      (scheduled task, hidden, no time cap)\n\
+           autostart on|off|status    register the daemon and GUI at logon\n\
+                                      (hidden scheduled tasks, no time cap)\n\
            loopback-probe <pid> [--seconds N] [--channels N]\n\
                                       per-channel stats of a process's audio\n\
                                       (WASAPI process loopback; diagnoses\n\
@@ -139,171 +139,62 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
         .cloned()
 }
 
-// ---- logon autostart (scheduled task via schtasks XML) ---------------------
+// ---- logon autostart (thin wrapper; logic in mdrv_ds::autostart) -----------
 
-const AUTOSTART_TASK: &str = "mdrv-ds-daemon";
-
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-fn autostart_xml(exe: &str) -> String {
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo>
-    <Description>mdrv-ds daemon (DualSense toolkit for FF16)</Description>
-  </RegistrationInfo>
-  <Triggers>
-    <LogonTrigger>
-      <Enabled>true</Enabled>
-    </LogonTrigger>
-  </Triggers>
-  <Principals>
-    <Principal id="Author">
-      <LogonType>InteractiveToken</LogonType>
-      <RunLevel>LeastPrivilege</RunLevel>
-    </Principal>
-  </Principals>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <AllowHardTerminate>true</AllowHardTerminate>
-    <StartWhenAvailable>false</StartWhenAvailable>
-    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <Priority>7</Priority>
-    <Hidden>true</Hidden>
-  </Settings>
-  <Actions Context="Author">
-    <Exec>
-      <Command>{exe}</Command>
-      <Arguments>daemon --detach</Arguments>
-    </Exec>
-  </Actions>
-</Task>
-"#,
-        exe = xml_escape(exe),
-    )
-}
-
-fn schtasks(args: &[&str]) -> (i32, String) {
-    let out = Command::new("schtasks")
-        .args(args)
-        .output()
-        .expect("schtasks spawn");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    (out.status.code().unwrap_or(-1), text)
-}
-
-fn daemon_deploy_self() -> Result<std::path::PathBuf, String> {
-    let run = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let dir = std::path::Path::new(&run).join("mdrv-ds");
-    let _ = std::fs::create_dir_all(&dir);
-    let deployed = dir.join("mdrv-ds-daemon.exe");
-    let me = std::env::current_exe().unwrap_or(deployed.clone());
-    if me != deployed {
-        std::fs::copy(&me, &deployed).map_err(|e| {
-            format!("deploying daemon exe failed ({e}) - is the daemon running? daemon-stop first")
-        })?;
-    }
-    Ok(deployed)
-}
-
-/// `autostart on|off|status`: register/remove a hidden logon scheduled task
-/// running the daemon (with the intermediate-shell log pattern).
+/// `autostart on|off|status`: register/remove the hidden logon
+/// scheduled tasks running the daemon and (when deployed) the GUI.
+/// The real work lives in `mdrv_ds::autostart` so the pipe server
+/// drives the exact same code path.
 fn autostart_verb(args: &[String]) -> i32 {
     let mode = args.first().map(String::as_str).unwrap_or("status");
-    if mode == "status" {
-        let (code, _) = schtasks(&["/Query", "/TN", AUTOSTART_TASK]);
-        println!(
-            "autostart: {}",
-            if code == 0 {
-                "registered (logon, hidden)"
-            } else {
-                "not registered"
+    match mode {
+        "status" => {
+            let t = mdrv_ds::autostart::query();
+            let line = |name: &str, on: bool| {
+                if on {
+                    format!("autostart: registered (logon, hidden): {name}")
+                } else {
+                    format!("autostart: not registered: {name}")
+                }
+            };
+            println!("{}", line("daemon", t.daemon));
+            println!("{}", line("gui", t.gui));
+            0
+        }
+        "off" => match mdrv_ds::autostart::disable() {
+            Ok(()) => {
+                println!("autostart: removed");
+                0
             }
-        );
-        return 0;
-    }
-    if mode == "off" {
-        let (code, text) = schtasks(&["/Delete", "/TN", AUTOSTART_TASK, "/F"]);
-        if code == 0 {
-            println!("autostart: removed");
-        } else {
-            println!("autostart: not removed ({})", text.trim());
+            Err(e) => {
+                println!("autostart: not removed ({e})");
+                1
+            }
+        },
+        "on" => match mdrv_ds::autostart::enable() {
+            Ok(t) => {
+                let which = if t.gui { "daemon + gui" } else { "daemon only" };
+                let log = mdrv_ds::autostart::install_dir().join("daemon.log");
+                println!(
+                    "autostart: registered (logon, hidden; {which}; log: {})",
+                    log.display()
+                );
+                if mdrv_ds::autostart::start_now() {
+                    println!("daemon started now (subsequent runs at logon)");
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                eprintln!("(if access is denied, run once from an elevated prompt)");
+                1
+            }
+        },
+        _ => {
+            eprintln!("usage: autostart on|off|status");
+            2
         }
-        return 0;
     }
-    if mode != "on" {
-        eprintln!("usage: autostart on|off|status");
-        return 2;
-    }
-    let running = mdrv_ds::wasapi::find_process_pid("mdrv-ds-daemon.exe");
-    let deployed = match daemon_deploy_self() {
-        Ok(p) => p,
-        Err(_) if running.is_some() => {
-            // daemon holds the exe lock; registering still works
-            std::path::Path::new(&std::env::var("LOCALAPPDATA").unwrap_or_default())
-                .join("mdrv-ds")
-                .join("mdrv-ds-daemon.exe")
-        }
-        Err(e) => {
-            eprintln!("{e}");
-            return 1;
-        }
-    };
-    let log = deployed.parent().unwrap().join("daemon.log");
-    let xml = autostart_xml(&deployed.to_string_lossy());
-    let tmp = std::env::temp_dir().join("mdrv-ds-autostart-task.xml");
-    // schtasks demands UTF-16 for task XML (UTF-8 fails with "unable to
-    // switch the encoding"); BOM + LE, declaration must match.
-    let mut xml16: Vec<u8> = vec![0xFF, 0xFE];
-    for u in xml.encode_utf16() {
-        xml16.extend_from_slice(&u.to_le_bytes());
-    }
-    if let Err(e) = std::fs::write(&tmp, xml16) {
-        eprintln!("writing task xml failed: {e}");
-        return 1;
-    }
-    let (code, text) = schtasks(&[
-        "/Create",
-        "/TN",
-        AUTOSTART_TASK,
-        "/XML",
-        &tmp.to_string_lossy(),
-        "/F",
-    ]);
-    if code != 0 {
-        eprintln!("schtasks failed: {}", text.trim());
-        eprintln!("(if access is denied, run once from an elevated prompt)");
-        return 1;
-    }
-    println!(
-        "autostart: registered (logon, hidden; log: {})",
-        log.display()
-    );
-    // Convenience: start it now if not already running.
-    if running.is_none() {
-        let _ = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &format!("& '{}' daemon *> '{}'", deployed.display(), log.display()),
-            ])
-            .spawn();
-        println!("daemon started now (subsequent runs at logon)");
-    }
-    0
 }
 
 /// Play a 440 Hz test tone through the ForwardRender path (the exact

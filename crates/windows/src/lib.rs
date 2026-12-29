@@ -1,4 +1,5 @@
 pub mod asi;
+pub mod autostart;
 pub mod bt;
 pub mod buttons;
 pub mod calibration;
