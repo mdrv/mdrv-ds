@@ -17,8 +17,8 @@ path = "src/bin/launcher.rs"
 
 [dependencies]
 mdrv-ds-kit = { path = "kit" }
-nsh-core = "0.11.1"
-nsh-base = "0.11.1"
+nsh-core = "0.12.0"
+nsh-base = "0.12.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Typed reads of the launcher's games.toml (the dashboard edits
@@ -48,7 +48,7 @@ image = { version = "0.25", default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "0.11.1", default-features = false, features = [
+nsh-platform-windows = { version = "0.12.0", default-features = false, features = [
     "shader",
     "editor",
     "emoji-picker",
@@ -68,12 +68,12 @@ nsh-platform-windows = { version = "0.11.1", default-features = false, features 
 # crates use workspace deps, so patching only the platform crate would
 # create a second, distinct nsh-core and break the Component impl.
 [patch.crates-io]
-nsh-core = { git = "https://github.com/mdrv/nsh", rev = "d383396c0" }
-nsh-base = { git = "https://github.com/mdrv/nsh", rev = "d383396c0" }
-nsh-engine = { git = "https://github.com/mdrv/nsh", rev = "d383396c0" }
-nsh-macros = { git = "https://github.com/mdrv/nsh", rev = "d383396c0" }
-nsh-platform-linux = { git = "https://github.com/mdrv/nsh", rev = "d383396c0" }
-nsh-platform-windows = { git = "https://github.com/mdrv/nsh", rev = "d383396c0" }
+nsh-core = { git = "https://github.com/mdrv/nsh", rev = "00aa367f8" }
+nsh-base = { git = "https://github.com/mdrv/nsh", rev = "00aa367f8" }
+nsh-engine = { git = "https://github.com/mdrv/nsh", rev = "00aa367f8" }
+nsh-macros = { git = "https://github.com/mdrv/nsh", rev = "00aa367f8" }
+nsh-platform-linux = { git = "https://github.com/mdrv/nsh", rev = "00aa367f8" }
+nsh-platform-windows = { git = "https://github.com/mdrv/nsh", rev = "00aa367f8" }
 
 # The GUI's bins ride the same archive as the daemon's (binstall).
 [package.metadata.binstall]

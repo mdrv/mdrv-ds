@@ -1979,8 +1979,8 @@ dependencies = [
 
 [[package]]
 name = "nsh-base"
-version = "0.11.1"
-source = "git+https://github.com/mdrv/nsh?rev=d383396c0#d383396c05172297f1803cd2b14593b3ede26577"
+version = "0.12.0"
+source = "git+https://github.com/mdrv/nsh?rev=00aa367f8#00aa367f8af6a11b453c4cab0fdce590d023fbae"
 dependencies = [
  "chrono",
  "html5ever",
@@ -2012,8 +2012,8 @@ dependencies = [
 
 [[package]]
 name = "nsh-core"
-version = "0.11.1"
-source = "git+https://github.com/mdrv/nsh?rev=d383396c0#d383396c05172297f1803cd2b14593b3ede26577"
+version = "0.12.0"
+source = "git+https://github.com/mdrv/nsh?rev=00aa367f8#00aa367f8af6a11b453c4cab0fdce590d023fbae"
 dependencies = [
  "cap-std",
  "crc32fast",
@@ -2042,6 +2042,7 @@ dependencies = [
  "tokio",
  "unicode-linebreak",
  "unicode-properties",
+ "unicode-segmentation",
  "ureq",
  "url",
  "windows-sys 0.61.2",
@@ -2050,8 +2051,8 @@ dependencies = [
 
 [[package]]
 name = "nsh-engine"
-version = "0.11.1"
-source = "git+https://github.com/mdrv/nsh?rev=d383396c0#d383396c05172297f1803cd2b14593b3ede26577"
+version = "0.12.0"
+source = "git+https://github.com/mdrv/nsh?rev=00aa367f8#00aa367f8af6a11b453c4cab0fdce590d023fbae"
 dependencies = [
  "block2",
  "crossbeam-channel",
@@ -2076,8 +2077,8 @@ dependencies = [
 
 [[package]]
 name = "nsh-gpu"
-version = "0.11.1"
-source = "git+https://github.com/mdrv/nsh?rev=d383396c0#d383396c05172297f1803cd2b14593b3ede26577"
+version = "0.12.0"
+source = "git+https://github.com/mdrv/nsh?rev=00aa367f8#00aa367f8af6a11b453c4cab0fdce590d023fbae"
 dependencies = [
  "js-sys",
  "log",
@@ -2091,8 +2092,8 @@ dependencies = [
 
 [[package]]
 name = "nsh-macros"
-version = "0.11.1"
-source = "git+https://github.com/mdrv/nsh?rev=d383396c0#d383396c05172297f1803cd2b14593b3ede26577"
+version = "0.12.0"
+source = "git+https://github.com/mdrv/nsh?rev=00aa367f8#00aa367f8af6a11b453c4cab0fdce590d023fbae"
 dependencies = [
  "imagesize 0.15.0",
  "proc-macro2",
@@ -2104,8 +2105,8 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-windows"
-version = "0.11.1"
-source = "git+https://github.com/mdrv/nsh?rev=d383396c0#d383396c05172297f1803cd2b14593b3ede26577"
+version = "0.12.0"
+source = "git+https://github.com/mdrv/nsh?rev=00aa367f8#00aa367f8af6a11b453c4cab0fdce590d023fbae"
 dependencies = [
  "cc",
  "crossbeam-channel",
@@ -4735,5 +4736,5 @@ dependencies = [
 
 [[patch.unused]]
 name = "nsh-platform-linux"
-version = "0.11.1"
-source = "git+https://github.com/mdrv/nsh?rev=d383396c0#d383396c05172297f1803cd2b14593b3ede26577"
+version = "0.12.0"
+source = "git+https://github.com/mdrv/nsh?rev=00aa367f8#00aa367f8af6a11b453c4cab0fdce590d023fbae"
