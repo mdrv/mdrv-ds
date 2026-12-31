@@ -8,6 +8,7 @@
 
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -52,6 +53,35 @@ fn hash_file(path: &Path) -> std::io::Result<String> {
         hasher.update(&buf[..n]);
     }
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Distinguishes concurrent encodes of one hash: another mdrv-ds
+/// process, or two parallel test threads, must not share one scratch
+/// file or the second rename finds it already moved.
+static PART_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Best-effort cleanup of `.part` scratch files no live encode can
+/// still be writing: with per-call names a crashed encode would
+/// otherwise litter the cache forever. An hour-old part is orphaned
+/// (a 1080p encode takes seconds), so removal is safe.
+fn sweep_stale_parts(dir: &Path) {
+    const STALE: Duration = Duration::from_secs(3600);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().ends_with(".part") {
+            continue;
+        }
+        let fresh = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|m| now.duration_since(m).unwrap_or_default() < STALE);
+        if !fresh {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// One finished piece of work: which source it came from and where the
@@ -161,8 +191,12 @@ fn process(source: &str) -> Result<String, String> {
     let img = image::open(source).map_err(|e| e.to_string())?;
     let scaled = transform(img);
     // Encode into a sibling and move into place when complete: a crash
-    // mid-encode leaves a .part, never a truncated cache hit.
-    let part = dir.join(format!("{hash}.avif.part"));
+    // mid-encode leaves a .part, never a truncated cache hit. The part
+    // is unique per call so a concurrent encode of the same hash moves
+    // its own file, not this one.
+    sweep_stale_parts(&dir);
+    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let part = dir.join(format!("{hash}.{}-{seq}.avif.part", std::process::id()));
     let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
     use image::ImageEncoder as _;
     // Speed 9: a 1080p encode takes seconds instead of minutes; these
